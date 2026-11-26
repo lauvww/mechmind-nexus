@@ -1,0 +1,501 @@
+"""机理智枢：个性化学习路径 Agent。
+
+输入：学习者画像 + 课程知识点树 + 已有掌握度。
+输出：有序步骤（每步绑定真实知识点），写 ``LearningPath`` + ``LearningPathStep``。
+
+校验要点（决定"能不能用"，不是演示）：
+- 每一步的 ``kp_id``/``kp_code`` 必须解析到本课程真实存在的知识点；
+- ``est_minutes`` 必须在 1~120；
+- 同一知识点最多出现两次（学习 + 复习），不得重复灌水；
+- 至少 2 步、至多 20 步。
+
+LLM 不可用时走确定性规则：薄弱点优先 → 未学知识点按课程顺序 →
+每步时长按难度估算。规则路径同样标注 ``degraded=True``。
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Optional
+
+from sqlmodel import Session, select
+
+from app.models import (
+    KnowledgePoint,
+    LearningPath,
+    LearningPathStep,
+    LearningProfile,
+    MasteryRecord,
+)
+from app.models.user import utcnow
+from app.services import gateway
+from app.services.agents.orchestrator import (
+    RunContext,
+    begin,
+    finish_run,
+    profile_summary,
+)
+from app.services.async_bridge import run_async
+from app.services.trace import StepTimer
+from app.services.validators import ValidationFailure, extract_json, validate_path
+
+logger = logging.getLogger(__name__)
+
+# 掌握度低于该值视为薄弱，优先安排
+WEAK_MASTERY = 0.6
+# 按难度给出默认时长（分钟）
+_DIFFICULTY_MINUTES = {"easy": 20, "medium": 35, "hard": 50}
+
+PATH_SYSTEM_PROMPT = (
+    "你是一名学习路径规划师。请根据学习者画像、课程知识点与掌握度，输出一条有序学习路径。\n"
+    "严格要求：\n"
+    "1) 只能使用给定知识点列表中的 kp_code，不得虚构；\n"
+    "2) 每步 est_minutes 必须在 1~120 之间；\n"
+    "3) 同一知识点最多出现两次（学习 + 复习）；\n"
+    "4) 薄弱知识点优先、并安排 review/practice；\n"
+    "5) 只输出 JSON，结构：\n"
+    '{"goal": "路径目标", "rationale": "规划理由（引用画像与掌握度）", '
+    '"steps": [{"kp_code": "1.1", "action": "learn|practice|review|assess", '
+    '"est_minutes": 30, "reason": "本步理由"}]}'
+)
+
+
+def load_points(session: Session, course_uuid: str) -> list[KnowledgePoint]:
+    """取本课程全部知识点（按 order_index、code 排序）。"""
+    return list(
+        session.exec(
+            select(KnowledgePoint)
+            .where(KnowledgePoint.course_uuid == course_uuid)
+            .order_by(KnowledgePoint.order_index.asc(), KnowledgePoint.code.asc())
+        ).all()
+    )
+
+
+def load_mastery(session: Session, user_id: int) -> dict[int, MasteryRecord]:
+    """取用户的全部掌握度记录。"""
+    rows = session.exec(
+        select(MasteryRecord).where(MasteryRecord.user_id == user_id)
+    ).all()
+    return {row.kp_id: row for row in rows}
+
+
+def build_rule_plan(
+    points: list[KnowledgePoint],
+    mastery: dict[int, MasteryRecord],
+    profile: Optional[LearningProfile],
+    goal: str = "",
+) -> dict:
+    """确定性路径：薄弱点 → 目标相关 → 未学点。
+
+    ``goal`` 是本次请求里的学习目标（``run_path_generation`` 的入参）。
+    早期只从画像里取 goal，LLM 不可用时学生说的"我想学齿轮"完全不生效。
+    """
+    if not points:
+        raise ValueError("课程没有知识点，无法规划路径")
+
+    dimensions = (profile.dimensions if profile else {}) or {}
+    weaknesses = dimensions.get("weaknesses")
+    weakness_text = " ".join(weaknesses) if isinstance(weaknesses, list) else str(weaknesses or "")
+
+    # 目标关键词：用户说"想掌握齿轮传动"时，含"齿轮/传动"的知识点优先。
+    # 早期实现完全忽略 goal，无论学生说想学什么，都返回课程前 12 个知识点。
+    goal_text = (goal or "").strip()
+    if not goal_text and profile is not None:
+        dimensions_all = profile.dimensions or {}
+        goal_value = dimensions_all.get("goal")
+        if isinstance(goal_value, list):
+            goal_text = " ".join(str(item) for item in goal_value)
+        else:
+            goal_text = str(goal_value or "")
+    goal_terms = [term for term in re.split(r"[\s,，、;；/]+", goal_text) if len(term) >= 2]
+
+    def priority(point: KnowledgePoint) -> tuple[int, int, float, int]:
+        record = mastery.get(int(point.id or 0))
+        score = record.mastery if record else 0.0
+        # 画像里明确提到薄弱 → 最高优先级
+        hinted = 0 if (weakness_text and point.title and point.title in weakness_text) else 1
+        matched_goal = (
+            0
+            if goal_terms and point.title and any(term in point.title for term in goal_terms)
+            else 1
+        )
+        return (hinted, matched_goal, score, point.order_index)
+
+    ordered = sorted(points, key=priority)
+
+    # 章级知识点与其子节不要同时成为"学习"步骤：
+    # 旧路径会给出 c1 第一章 + 1-1 + 1-2 三条，内容重复。
+    # 规则：某章有子节时，只保留子节，章级节点作为"整章回顾"可选步骤省略。
+    child_parents = {point.parent_code for point in points if point.parent_code}
+    # 注意：必须从**已排序**的 ordered 里过滤。早期写成从 points 过滤，
+    # 排序结果被整个丢弃，路径永远是课程原始顺序。
+    candidates = [
+        point for point in ordered if not (point.parent_code is None and point.code in child_parents)
+    ]
+
+    steps = []
+    for point in candidates:
+        if len(steps) >= 12:
+            break
+        record = mastery.get(int(point.id or 0))
+        score = record.mastery if record else 0.0
+        if score >= 0.8:
+            continue
+        action = "review" if score >= WEAK_MASTERY else ("practice" if score > 0 else "learn")
+        minutes = _DIFFICULTY_MINUTES.get(point.difficulty, 35)
+        steps.append(
+            {
+                "kp_code": point.code,
+                "kp_id": point.id,
+                "action": action,
+                "est_minutes": minutes,
+                "reason": (
+                    f"当前掌握度 {score:.2f}，"
+                    + ("属于薄弱环节，安排复习与练习" if score < WEAK_MASTERY else "需巩固提升")
+                ),
+            }
+        )
+
+    if len(steps) < 2:
+        # 全部已掌握（或知识点太少）：给出复习 + 测评两步，保证路径可执行
+        steps = [
+            {
+                "kp_code": points[0].code,
+                "kp_id": points[0].id,
+                "action": "review",
+                "est_minutes": 20,
+                "reason": "整体掌握良好，安排一次系统复习",
+            },
+            {
+                "kp_code": points[-1].code,
+                "kp_id": points[-1].id,
+                "action": "assess",
+                "est_minutes": 30,
+                "reason": "通过测评确认掌握度是否稳定",
+            },
+        ]
+
+    return {
+        "goal": f"完成《{points[0].title}》等 {len(steps)} 个知识点的学习与巩固",
+        "rationale": "依据掌握度由低到高排序，优先补齐薄弱环节（规则规划，未调用 LLM）。",
+        "steps": steps,
+    }
+
+
+def _path_payload(
+    path: LearningPath, steps: list[LearningPathStep], point_map: dict[int, KnowledgePoint]
+) -> dict:
+    """路径的对外结构（含知识点标题与完成进度）。"""
+    return {
+        "id": path.id,
+        "user_id": path.user_id,
+        "course_uuid": path.course_uuid,
+        "goal": path.goal,
+        "rationale": path.rationale,
+        "status": path.status,
+        "degraded": path.degraded,
+        "agent_run_id": path.agent_run_id,
+        "created_at": path.created_at.isoformat() if path.created_at else None,
+        "steps": [
+            {
+                "id": step.id,
+                "order_index": step.order_index,
+                "kp_id": step.kp_id,
+                "kp_code": point_map[step.kp_id].code if step.kp_id in point_map else "",
+                "kp_title": point_map[step.kp_id].title if step.kp_id in point_map else "",
+                "action": step.action,
+                "est_minutes": step.est_minutes,
+                "reason": step.reason,
+                "resource_id": step.resource_id,
+                "status": step.status,
+                "completed_at": step.completed_at.isoformat() if step.completed_at else None,
+            }
+            for step in sorted(steps, key=lambda row: row.order_index)
+        ],
+        "completed_steps": sum(1 for step in steps if step.status == "completed"),
+        "total_steps": len(steps),
+    }
+
+
+def load_path_payload(session: Session, path: LearningPath) -> dict:
+    """加载路径详情（步骤 + 知识点标题）。"""
+    steps = list(
+        session.exec(
+            select(LearningPathStep)
+            .where(LearningPathStep.path_id == path.id)
+            .order_by(LearningPathStep.order_index.asc())
+        ).all()
+    )
+    kp_ids = {step.kp_id for step in steps}
+    points: list[KnowledgePoint] = []
+    if kp_ids:
+        points = list(
+            session.exec(
+                select(KnowledgePoint).where(KnowledgePoint.id.in_(kp_ids))  # type: ignore[attr-defined]
+            ).all()
+        )
+    return _path_payload(path, steps, {int(p.id): p for p in points if p.id})
+
+
+def run_path_generation(
+    session: Session,
+    *,
+    user_id: int,
+    course_uuid: str,
+    goal: str = "",
+    queue=None,
+) -> dict:
+    """生成并落库一条学习路径。"""
+    ctx: RunContext = begin(
+        session,
+        user_id=user_id,
+        agent_type="path",
+        course_uuid=course_uuid,
+        input_payload={"goal": goal},
+        queue=queue,
+    )
+    try:
+        timer = StepTimer()
+        points = load_points(session, course_uuid)
+        if not points:
+            finish_run(
+                session,
+                ctx.run,
+                status="failed",
+                trace=ctx.trace.events,
+                error="课程没有知识点",
+            )
+            return {
+                "path": None,
+                "degraded": False,
+                "reason": "该课程还没有知识点，请先创建知识点",
+                "run_id": ctx.run_id,
+                "trace": ctx.trace.events,
+            }
+
+        mastery = load_mastery(session, user_id)
+        profile = session.exec(
+            select(LearningProfile).where(LearningProfile.user_id == user_id)
+        ).first()
+
+        valid_ids = {int(point.id) for point in points if point.id is not None}
+        code_to_id = {
+            point.code: int(point.id)
+            for point in points
+            if point.id is not None and point.code
+        }
+
+        ctx.trace.emit_sync(
+            "retrieval",
+            f"加载 {len(points)} 个知识点、{len(mastery)} 条掌握度记录",
+            step_ms=timer.ms(),
+        )
+
+        mastery_lines = "\n".join(
+            (
+                f"- {point.code} {point.title}：掌握度 "
+                f"{mastery[int(point.id or 0)].mastery:.2f}"
+                if int(point.id or 0) in mastery
+                else f"- {point.code} {point.title}：未测评"
+            )
+            for point in points
+        )
+        prompt = [
+            {"role": "system", "content": PATH_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    "【学习者画像】\n"
+                    + (
+                        profile_summary(profile.dimensions, profile.confidence)
+                        if profile
+                        else "（未采集）"
+                    )
+                    + f"\n\n【目标】{goal or '系统默认：按课程大纲推进'}\n\n"
+                    + f"【知识点与掌握度】\n{mastery_lines}"
+                ),
+            },
+        ]
+
+        timer = StepTimer()
+        ctx.trace.emit_sync("llm_call", "规划学习路径", run_id=ctx.run_id)
+        llm_result = run_async(
+            gateway.generate(
+                session,
+                user_id=user_id,
+                messages=prompt,
+                model_tier="pro",
+                json_schema={"type": "object"},
+                agent_run=ctx.run,
+            )
+        )
+
+        degraded = llm_result.degraded
+        plan: Optional[dict] = None
+        validation_error: Optional[str] = None
+
+        if llm_result.degraded:
+            plan = validate_path(
+                build_rule_plan(points, mastery, profile, goal), valid_ids, code_to_id
+            ).model_dump()
+            ctx.trace.emit_sync(
+                "degraded", f"LLM 不可用，改用规则规划：{llm_result.reason}", step_ms=timer.ms()
+            )
+        else:
+            try:
+                plan = validate_path(
+                    extract_json(llm_result.text), valid_ids, code_to_id
+                ).model_dump()
+            except ValidationFailure as first_error:
+                ctx.trace.emit_sync(
+                    "validation",
+                    f"路径校验失败，重试一次：{first_error.reason}",
+                    step_ms=timer.ms(),
+                )
+                retry = run_async(
+                    gateway.generate(
+                        session,
+                        user_id=user_id,
+                        messages=prompt
+                        + [
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"上次输出不合法：{first_error.reason}。"
+                                    "请只使用给定 kp_code 重新输出 JSON。"
+                                ),
+                            }
+                        ],
+                        model_tier="pro",
+                        json_schema={"type": "object"},
+                        agent_run=ctx.run,
+                    )
+                )
+                if retry.degraded:
+                    degraded = True
+                    plan = validate_path(
+                        build_rule_plan(points, mastery, profile, goal), valid_ids, code_to_id
+                    ).model_dump()
+                else:
+                    try:
+                        plan = validate_path(
+                            extract_json(retry.text), valid_ids, code_to_id
+                        ).model_dump()
+                    except ValidationFailure as second_error:
+                        validation_error = second_error.reason
+                        plan = validate_path(
+                            build_rule_plan(points, mastery, profile, goal), valid_ids, code_to_id
+                        ).model_dump()
+                        degraded = True
+                        ctx.trace.emit_sync(
+                            "validation",
+                            f"重试仍不合格，改用规则规划：{validation_error}",
+                            step_ms=timer.ms(),
+                        )
+
+        assert plan is not None
+        ctx.trace.emit_sync("validation", f"路径校验通过，共 {len(plan['steps'])} 步")
+
+        path = LearningPath(
+            user_id=user_id,
+            course_uuid=course_uuid,
+            goal=plan.get("goal") or goal or "课程学习路径",
+            rationale=plan.get("rationale", ""),
+            status="active",
+            degraded=degraded,
+            agent_run_id=ctx.run_id,
+            created_at=utcnow(),
+            updated_at=utcnow(),
+        )
+        session.add(path)
+        session.commit()
+        session.refresh(path)
+
+        # 旧路径归档，保证 /paths/current 唯一
+        others = list(
+            session.exec(
+                select(LearningPath).where(
+                    LearningPath.user_id == user_id,
+                    LearningPath.course_uuid == course_uuid,
+                    LearningPath.id != path.id,
+                    LearningPath.status == "active",
+                )
+            ).all()
+        )
+        for other in others:
+            other.status = "archived"
+            other.updated_at = utcnow()
+            session.add(other)
+        session.commit()
+
+        step_rows: list[LearningPathStep] = []
+        for order, step in enumerate(plan["steps"], start=1):
+            row = LearningPathStep(
+                path_id=int(path.id),
+                order_index=order,
+                kp_id=int(step["kp_id"]),
+                action=step.get("action", "learn"),
+                est_minutes=int(step.get("est_minutes", 30)),
+                status="pending",
+                reason=str(step.get("reason", ""))[:500],
+                created_at=utcnow(),
+            )
+            session.add(row)
+            step_rows.append(row)
+        session.commit()
+        for row in step_rows:
+            session.refresh(row)
+
+        point_map = {int(point.id): point for point in points if point.id is not None}
+        steps_payload = [
+            {
+                "id": row.id,
+                "order_index": row.order_index,
+                "kp_id": row.kp_id,
+                "kp_code": point_map[row.kp_id].code if row.kp_id in point_map else "",
+                "kp_title": point_map[row.kp_id].title if row.kp_id in point_map else "",
+                "action": row.action,
+                "est_minutes": row.est_minutes,
+                "resource_id": row.resource_id,
+                "status": row.status,
+                "reason": plan["steps"][index].get("reason", ""),
+            }
+            for index, row in enumerate(step_rows)
+        ]
+
+        output = {
+            "path_id": path.id,
+            "goal": path.goal,
+            "rationale": path.rationale,
+            "degraded": degraded,
+            "steps": steps_payload,
+        }
+        ctx.trace.emit_sync("agent_end", "路径生成完成", path_id=path.id)
+        finish_run(
+            session,
+            ctx.run,
+            status="degraded" if degraded else "succeeded",
+            output=output,
+            trace=ctx.trace.events,
+            error=validation_error,
+        )
+        return {**output, "run_id": ctx.run_id, "trace": ctx.trace.events}
+    except Exception as exc:  # pragma: no cover
+        logger.exception("路径 Agent 执行失败")
+        ctx.trace.emit_sync("error", f"路径生成失败：{exc}")
+        finish_run(
+            session, ctx.run, status="failed", trace=ctx.trace.events, error=str(exc)[:900]
+        )
+        raise
+
+
+__all__ = [
+    "PATH_SYSTEM_PROMPT",
+    "WEAK_MASTERY",
+    "build_rule_plan",
+    "load_mastery",
+    "load_path_payload",
+    "load_points",
+    "run_path_generation",
+]

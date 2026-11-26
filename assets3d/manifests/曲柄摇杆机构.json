@@ -1,0 +1,136 @@
+{
+  "model_id": "crank_rocker",
+  "dimensions_mm": [
+    462.26,
+    312.74,
+    205.0
+  ],
+  "scale_to_unit": 0.002163284731536365,
+  "nodes": {
+    "frame": {
+      "label": "机架"
+    },
+    "crank": {
+      "label": "曲柄"
+    },
+    "coupler": {
+      "label": "连杆"
+    },
+    "rocker": {
+      "label": "摇杆"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "radial",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "frame",
+    "crank",
+    "coupler",
+    "rocker"
+  ],
+  "kinematics": {
+    "kind": "constraint_graph",
+    "bodies": [
+      {
+        "id": "frame",
+        "node": "frame",
+        "ground": true
+      },
+      {
+        "id": "crank",
+        "node": "crank"
+      },
+      {
+        "id": "coupler",
+        "node": "coupler"
+      },
+      {
+        "id": "rocker",
+        "node": "rocker"
+      }
+    ],
+    "points": {
+      "frame": {
+        "A": [
+          225.0,
+          44.9,
+          0.0
+        ],
+        "D": [
+          -125.0,
+          44.9,
+          0.0
+        ]
+      },
+      "crank": {
+        "D": [
+          -125.0,
+          44.9,
+          0.0
+        ],
+        "C": [
+          -163.7,
+          137.1,
+          0.0
+        ]
+      },
+      "coupler": {
+        "C": [
+          -163.7,
+          137.1,
+          0.0
+        ],
+        "B": [
+          258.5,
+          292.6,
+          0.0
+        ]
+      },
+      "rocker": {
+        "B": [
+          258.5,
+          292.6,
+          0.0
+        ],
+        "A": [
+          225.0,
+          44.9,
+          0.0
+        ]
+      }
+    },
+    "constraints": [
+      {
+        "type": "revolute",
+        "a": "frame.D",
+        "b": "crank.D"
+      },
+      {
+        "type": "revolute",
+        "a": "crank.C",
+        "b": "coupler.C"
+      },
+      {
+        "type": "revolute",
+        "a": "coupler.B",
+        "b": "rocker.B"
+      },
+      {
+        "type": "revolute",
+        "a": "rocker.A",
+        "b": "frame.A"
+      }
+    ],
+    "drivers": [
+      {
+        "type": "angle",
+        "body": "crank",
+        "rpm": 25
+      }
+    ]
+  },
+  "notes": "四杆机构：曲柄 100 mm、连杆 450 mm、摇杆 250 mm、机架 350 mm。s+l=550 ≤ p+q=600 满足 Grashof，最短杆是与机架相邻的曲柄 → 曲柄整周回转、摇杆往复摆动。铰点由各零件中截面销孔圆心实测，不是估的。"
+}

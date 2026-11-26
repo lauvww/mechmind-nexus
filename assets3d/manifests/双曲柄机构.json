@@ -1,0 +1,139 @@
+{
+  "model_id": "double_crank",
+  "dimensions_mm": [
+    87.129,
+    139.163,
+    15.0
+  ],
+  "scale_to_unit": 0.007186,
+  "nodes": {
+    "机架": {
+      "label": "机架",
+      "kp_id": 326
+    },
+    "连杆": {
+      "label": "连杆",
+      "kp_id": 326
+    },
+    "主动曲柄": {
+      "label": "主动曲柄",
+      "kp_id": 326
+    },
+    "从动曲柄": {
+      "label": "从动曲柄",
+      "kp_id": 326
+    }
+  },
+  "motions": [],
+  "explode": {
+    "direction": "y",
+    "distance": 0.5
+  },
+  "assembly_steps": [
+    "机架",
+    "连杆",
+    "主动曲柄",
+    "从动曲柄"
+  ],
+  "kinematics": {
+    "bodies": [
+      {
+        "id": "crank",
+        "node": "主动曲柄"
+      },
+      {
+        "id": "coupler",
+        "node": "连杆"
+      },
+      {
+        "id": "follower",
+        "node": "从动曲柄"
+      },
+      {
+        "id": "frame",
+        "node": "机架",
+        "ground": true
+      }
+    ],
+    "points": {
+      "crank": {
+        "A": [
+          -25.5,
+          -59.75,
+          0
+        ],
+        "B": [
+          -33.58,
+          39.92,
+          0
+        ]
+      },
+      "coupler": {
+        "B": [
+          -33.58,
+          39.92,
+          0
+        ],
+        "C": [
+          33.65,
+          59.75,
+          0
+        ]
+      },
+      "follower": {
+        "D": [
+          19.51,
+          -59.41,
+          0
+        ],
+        "C": [
+          33.65,
+          59.75,
+          0
+        ]
+      },
+      "frame": {
+        "A": [
+          -25.5,
+          -59.75,
+          0
+        ],
+        "D": [
+          19.51,
+          -59.41,
+          0
+        ]
+      }
+    },
+    "constraints": [
+      {
+        "type": "revolute",
+        "a": "frame.A",
+        "b": "crank.A"
+      },
+      {
+        "type": "revolute",
+        "a": "frame.D",
+        "b": "follower.D"
+      },
+      {
+        "type": "revolute",
+        "a": "crank.B",
+        "b": "coupler.B"
+      },
+      {
+        "type": "revolute",
+        "a": "coupler.C",
+        "b": "follower.C"
+      }
+    ],
+    "drivers": [
+      {
+        "type": "angle",
+        "body": "crank",
+        "rpm": 30
+      }
+    ]
+  },
+  "notes": "铰链位置由源 STL 几何实测（截面折线取销孔中心）：主动曲柄 100 mm、连杆 70 mm、从动曲柄 120 mm、机架 45 mm。最短杆是机架（45）+ 最长杆 120 = 165 ≤ 100+70 = 170，满足 Grashof → 双曲柄机构，两曲柄均可整周回转。运动由通用平面约束图实时求解，从动曲柄的角速度随转角变化，这正是四杆机构的真实运动。同一组重复铰点取同一坐标（frame.A / frame.D 分别取两曲柄的 A / D，coupler.B / coupler.C 取两曲柄的 B / C）。"
+}

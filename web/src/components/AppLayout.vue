@@ -1,0 +1,160 @@
+<script setup lang="ts">
+/**
+ * 主布局：左侧导航 + 顶栏 + 内容区。
+ * 课程内的二级导航在 CourseDetailView 里，这里只放全局入口。
+ */
+import { computed } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
+
+const auth = useAuthStore()
+const route = useRoute()
+const router = useRouter()
+
+const activeMenu = computed(() => {
+  // 三维模型是全局页（/assets），课程内二级页（knowledge/resources/…）统一高亮「课程」。
+  if (route.path === '/assets' || route.path.startsWith('/assets')) return '/assets'
+  if (route.path.startsWith('/courses')) return '/courses'
+  if (route.path.startsWith('/profile')) return '/profile'
+  if (route.path.startsWith('/runs')) return '/runs'
+  if (route.path.startsWith('/admin')) return '/admin'
+  return route.path
+})
+
+function logout(): void {
+  auth.logout()
+  router.push({ name: 'login' })
+}
+</script>
+
+<template>
+  <el-container class="layout">
+    <el-aside width="212px" class="aside">
+      <div class="brand">
+        <span class="brand-mark">智</span>
+        <div>
+          <div class="brand-title">机理智枢</div>
+          <div class="brand-sub">机械职教多智能体平台</div>
+        </div>
+      </div>
+
+      <el-menu :default-active="activeMenu" router class="menu">
+        <el-menu-item index="/courses">
+          <el-icon><Collection /></el-icon>
+          <span>课程</span>
+        </el-menu-item>
+        <el-menu-item index="/assets">
+          <el-icon><Box /></el-icon>
+          <span>三维模型</span>
+        </el-menu-item>
+        <el-menu-item index="/profile">
+          <el-icon><UserFilled /></el-icon>
+          <span>学习画像</span>
+        </el-menu-item>
+        <el-menu-item index="/runs">
+          <el-icon><DataLine /></el-icon>
+          <span>执行轨迹</span>
+        </el-menu-item>
+        <el-menu-item v-if="auth.isAdmin" index="/admin">
+          <el-icon><Setting /></el-icon>
+          <span>系统管理</span>
+        </el-menu-item>
+      </el-menu>
+    </el-aside>
+
+    <el-container>
+      <el-header class="header">
+        <div class="header-left mm-muted">
+          大模型驱动的个性化资源生成与学习多智能体系统
+        </div>
+        <div class="header-right">
+          <el-tag size="small" :type="auth.isAdmin ? 'danger' : auth.isTeacher ? 'warning' : 'info'">
+            {{ auth.isAdmin ? '管理员' : auth.isTeacher ? '教师' : '学生' }}
+          </el-tag>
+          <span class="username">{{ auth.displayName }}</span>
+          <el-button text size="small" @click="logout">退出</el-button>
+        </div>
+      </el-header>
+
+      <el-main class="main">
+        <RouterView />
+      </el-main>
+    </el-container>
+  </el-container>
+</template>
+
+<style scoped>
+.layout {
+  height: 100vh;
+}
+
+.aside {
+  background: #fff;
+  border-right: 1px solid var(--mm-border);
+  display: flex;
+  flex-direction: column;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 16px 12px;
+}
+
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #1f6feb, #4f46e5);
+  color: #fff;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+}
+
+.brand-title {
+  font-weight: 600;
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.brand-sub {
+  font-size: 11px;
+  color: var(--mm-muted);
+}
+
+.menu {
+  border-right: none;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #fff;
+  border-bottom: 1px solid var(--mm-border);
+  height: 52px;
+}
+
+.header-left {
+  font-size: 13px;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.username {
+  font-size: 13px;
+}
+
+.main {
+  padding: 0;
+  overflow-y: auto;
+}
+</style>

@@ -1,0 +1,747 @@
+<script setup lang="ts">
+/**
+ * 学习资源：生成（同步/流式）、列表、审核。
+ *
+ * 产品化呈现：
+ * 1. 五类资源全部按 `resource_type` 渲染成结构化卡片（讲义分节 / 导图 / 答题卡 /
+ *    阅读清单 / 分镜时间轴），不再输出 JSON；
+ * 2. 降级资源必须显著提示「无 LLM 降级模式，内容为知识库原文汇编」；
+ * 3. 生成失败被拒答时明确展示原因（而不是给一个空资源）；
+ * 4. 每个资源都展示完整 citations 与 license。
+ */
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import * as mech from '@/api/mechmind'
+import { useAuthStore } from '@/stores/auth'
+import { useCourseStore } from '@/stores/course'
+import CitationList from '@/components/CitationList.vue'
+import ResourceContent from '@/components/ResourceContent.vue'
+import TracePanel from '@/components/TracePanel.vue'
+import type { Resource, TraceEvent } from '@/api/types'
+import {
+  normalizeAnimation,
+  normalizeDoc,
+  normalizeMindmap,
+  normalizeQuiz,
+  normalizeReading,
+  type MindmapNodeData,
+} from '@/utils/resourceContent'
+
+const auth = useAuthStore()
+const route = useRoute()
+const store = useCourseStore()
+const courseUuid = computed(() => String(route.params.courseUuid))
+
+const resources = ref<Resource[]>([])
+const loading = ref(false)
+const filterType = ref('')
+const filterStatus = ref('')
+const keyword = ref('')
+
+const generating = ref(false)
+const streamMode = ref(true)
+const trace = ref<TraceEvent[]>([])
+const lastResult = ref<Resource | null>(null)
+const refusedReason = ref('')
+/** 服务端执行错误（与"知识库无依据"分开显示） */
+const streamError = ref('')
+const generateForm = reactive({ kp_id: null as number | null, resource_type: 'doc' })
+
+const detailDialog = ref(false)
+const detail = ref<Resource | null>(null)
+
+const TYPES = [
+  { value: 'doc', label: '图文讲义' },
+  { value: 'mindmap', label: '思维导图' },
+  { value: 'quiz', label: '随堂测验' },
+  { value: 'reading', label: '拓展阅读' },
+  { value: 'animation', label: '动画脚本' },
+]
+const TYPE_LABEL: Record<string, string> = Object.fromEntries(TYPES.map((t) => [t.value, t.label]))
+const STATUS_LABEL: Record<string, string> = { draft: '待审核', approved: '已通过', rejected: '已驳回' }
+
+const points = computed(() => store.current?.knowledge_points ?? [])
+const kpTitle = computed(() => {
+  const kpId = generateForm.kp_id
+  return points.value.find((point) => point.id === kpId)?.title ?? ''
+})
+
+/** 列表按关键字过滤：类型/状态走服务端筛选，关键字本地过滤标题。 */
+const visibleResources = computed(() => {
+  const text = keyword.value.trim().toLowerCase()
+  if (!text) return resources.value
+  return resources.value.filter((row) => row.title.toLowerCase().includes(text))
+})
+
+onMounted(async () => {
+  await store.loadCourse(courseUuid.value)
+  if (points.value.length) generateForm.kp_id = points.value[0].id
+  await refresh()
+})
+
+/** 请求序号：切换筛选时先发的慢请求不能覆盖后发的结果（实测筛选"测验"仍显示讲义）。 */
+let listSeq = 0
+
+async function refresh(): Promise<void> {
+  const request = ++listSeq
+  loading.value = true
+  try {
+    const rows = await mech.listResources({
+      course_uuid: courseUuid.value,
+      resource_type: filterType.value || undefined,
+      status: filterStatus.value || undefined,
+    })
+    if (request !== listSeq) return
+    resources.value = rows
+  } finally {
+    if (request === listSeq) loading.value = false
+  }
+}
+
+async function generate(): Promise<void> {
+  if (!generateForm.kp_id) {
+    ElMessage.warning('请先选择知识点')
+    return
+  }
+  generating.value = true
+  trace.value = []
+  lastResult.value = null
+  refusedReason.value = ''
+  streamError.value = ''
+  const typeLabel = TYPE_LABEL[generateForm.resource_type] ?? generateForm.resource_type
+  try {
+    if (streamMode.value) {
+      let pending: Resource | null = null
+      await mech.generateResourceStream(
+        {
+          course_uuid: courseUuid.value,
+          kp_id: generateForm.kp_id,
+          resource_type: generateForm.resource_type,
+        },
+        (event) => {
+          if (event.event === 'trace') {
+            const payload = event.data as { event: TraceEvent }
+            trace.value.push(payload.event)
+          } else if (event.event === 'result') {
+            const payload = event.data as { resource: Resource }
+            pending = payload.resource
+          } else if (event.event === 'refused') {
+            const payload = event.data as { reason: string }
+            refusedReason.value = payload.reason
+          } else if (event.event === 'error') {
+            // 服务端执行失败 ≠ 知识库无依据：不能塞进 refusedReason 显示"已拒绝生成"
+            const payload = event.data as { message: string }
+            streamError.value = payload.message
+          }
+        },
+      )
+      if (pending) {
+        lastResult.value = pending
+        ElMessage.success(`${typeLabel}生成完成`)
+      } else if (streamError.value) {
+        ElMessage.error(`生成失败：${streamError.value}`)
+      } else if (refusedReason.value) {
+        ElMessage.warning('已拒绝生成：知识库无依据')
+      }
+    } else {
+      const result = await mech.generateResource({
+        course_uuid: courseUuid.value,
+        kp_id: generateForm.kp_id,
+        resource_type: generateForm.resource_type,
+      })
+      trace.value = result.trace ?? []
+      if (result.refused) {
+        refusedReason.value = result.reason ?? '知识库无依据，已拒绝生成'
+        ElMessage.warning('已拒绝生成')
+      } else if (result.resource) {
+        lastResult.value = result.resource
+        ElMessage.success(`${typeLabel}生成完成`)
+      }
+    }
+    await refresh()
+  } catch (error) {
+    // 流式 fetch 不走 axios 拦截器：401/网络错误必须自己兜住，否则只有空气泡
+    const message = error instanceof Error ? error.message : String(error)
+    ElMessage.error(`生成失败：${message.slice(0, 200)}`)
+  } finally {
+    generating.value = false
+  }
+}
+
+async function review(row: Resource, decision: 'approve' | 'reject'): Promise<void> {
+  let note = ''
+  if (decision === 'reject') {
+    try {
+      const result = await ElMessageBox.prompt('请填写驳回原因（会展示给生成者）', '驳回资源', {
+        inputType: 'textarea',
+        inputValidator: (value) => (value && value.trim() ? true : '必须填写原因'),
+      })
+      note = result.value
+    } catch {
+      return
+    }
+  }
+  await mech.reviewResource(row.id, decision, note)
+  ElMessage.success(decision === 'approve' ? '已通过' : '已驳回')
+  await refresh()
+  if (detail.value?.id === row.id) {
+    detail.value = await mech.getResource(row.id)
+  }
+}
+
+async function remove(row: Resource): Promise<void> {
+  try {
+    await ElMessageBox.confirm(`删除资源「${row.title}」？`, '确认删除', { type: 'warning' })
+  } catch {
+    return
+  }
+  await mech.deleteResource(row.id)
+  ElMessage.success('已删除')
+  if (detail.value?.id === row.id) detailDialog.value = false
+  await refresh()
+}
+
+function openDetail(row: Resource): void {
+  detail.value = row
+  detailDialog.value = true
+}
+
+function typeIcon(type: string): string {
+  return (
+    { doc: 'Document', mindmap: 'Share', quiz: 'EditPen', reading: 'Reading', animation: 'VideoPlay' }[
+      type
+    ] ?? 'Document'
+  )
+}
+
+function countNodes(nodes: MindmapNodeData[]): number {
+  return nodes.reduce((total, node) => total + 1 + countNodes(node.children), 0)
+}
+
+/** 卡片上的一句话规模描述：让列表阶段就能看出内容类型与体量。 */
+function summaryOf(row: Resource): string {
+  const content = row.content ?? {}
+  switch (row.resource_type) {
+    case 'doc': {
+      const doc = normalizeDoc(content)
+      return `摘要 + ${doc.sections.length} 节正文`
+    }
+    case 'mindmap': {
+      const map = normalizeMindmap(content)
+      return `${countNodes(map.children)} 个节点`
+    }
+    case 'quiz': {
+      const quiz = normalizeQuiz(content)
+      const types = new Set(quiz.questions.map((question) => question.question_type))
+      return `${quiz.questions.length} 题 · ${[...types].length} 种题型`
+    }
+    case 'reading': {
+      const reading = normalizeReading(content)
+      return `${reading.items.length} 条推荐`
+    }
+    case 'animation': {
+      const animation = normalizeAnimation(content)
+      const seconds = animation.scenes.reduce((total, scene) => total + scene.duration_seconds, 0)
+      return `${animation.scenes.length} 个分镜 · ${seconds} 秒`
+    }
+    default:
+      return ''
+  }
+}
+</script>
+
+<template>
+  <div class="mm-page">
+    <div class="mm-page-title">
+      <div>
+        <h2>学习资源</h2>
+        <div class="mm-muted sub">检索 → 生成 → 结构校验 → 教师审核；所有内容必须带引用</div>
+      </div>
+      <el-tag effect="plain" round>{{ resources.length }} 份资源</el-tag>
+    </div>
+
+    <el-card v-if="auth.isTeacher" shadow="never" class="block">
+      <template #header>
+        <div class="card-head">
+          <span>生成资源</span>
+          <span class="mm-muted hint">五类资源：讲义 / 导图 / 测验 / 阅读 / 动画脚本</span>
+        </div>
+      </template>
+      <div class="gen-row">
+        <el-select
+          v-model="generateForm.kp_id"
+          filterable
+          placeholder="选择知识点"
+          style="width: 320px"
+          class="kp-select"
+        >
+          <el-option
+            v-for="point in points"
+            :key="point.id"
+            :label="`${point.code} ${point.title}`"
+            :value="point.id"
+          />
+        </el-select>
+        <el-select v-model="generateForm.resource_type" style="width: 150px">
+          <el-option v-for="type in TYPES" :key="type.value" :label="type.label" :value="type.value" />
+        </el-select>
+        <el-checkbox v-model="streamMode">流式（SSE 实时轨迹）</el-checkbox>
+        <el-button type="primary" :loading="generating" @click="generate">
+          {{ generating ? '生成中…' : '生成' }}
+        </el-button>
+        <span v-if="kpTitle" class="mm-muted current-kp">当前知识点：{{ kpTitle }}</span>
+      </div>
+
+      <el-alert
+        v-if="refusedReason"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="refused"
+        title="已拒绝生成"
+        :description="refusedReason"
+      />
+
+      <div v-if="trace.length || generating" class="trace-wrap">
+        <TracePanel :events="trace" :running="generating" />
+      </div>
+
+      <div v-if="lastResult" class="preview">
+        <div class="preview-head">
+          <div class="preview-title-wrap">
+            <span class="preview-title">{{ lastResult.title }}</span>
+            <el-tag size="small" effect="plain" :type="lastResult.status === 'approved' ? 'success' : 'info'">
+              {{ STATUS_LABEL[lastResult.status] }}
+            </el-tag>
+            <el-tag size="small" effect="plain">v{{ lastResult.id }}</el-tag>
+          </div>
+          <el-button text size="small" @click="openDetail(lastResult)">在弹窗中查看</el-button>
+        </div>
+
+        <el-alert
+          v-if="lastResult.degraded"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="degraded-note"
+          title="本次为无 LLM 降级模式，内容为知识库原文汇编"
+          description="未配置可用的大模型供应商：系统未调用模型，以下文字直接摘自本课程知识库，并已标记 degraded。"
+        />
+        <el-alert
+          v-if="lastResult.validation_error"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="`结构校验未通过：${lastResult.validation_error}`"
+          class="degraded-note"
+        />
+
+        <ResourceContent :resource="lastResult" class="preview-body" />
+        <CitationList :citations="lastResult.citations" />
+      </div>
+    </el-card>
+
+    <el-card shadow="never" class="block">
+      <template #header>
+        <div class="card-head">
+          <span>资源列表</span>
+          <div class="filters">
+            <el-input
+              v-model="keyword"
+              placeholder="搜索标题"
+              clearable
+              size="small"
+              style="width: 160px"
+            />
+            <el-select
+              v-model="filterType"
+              clearable
+              placeholder="全部类型"
+              size="small"
+              style="width: 130px"
+              @change="refresh"
+            >
+              <el-option v-for="type in TYPES" :key="type.value" :label="type.label" :value="type.value" />
+            </el-select>
+            <el-select
+              v-model="filterStatus"
+              clearable
+              placeholder="全部状态"
+              size="small"
+              style="width: 120px"
+              @change="refresh"
+            >
+              <el-option label="待审核" value="draft" />
+              <el-option label="已通过" value="approved" />
+              <el-option label="已驳回" value="rejected" />
+            </el-select>
+          </div>
+        </div>
+      </template>
+
+      <div v-loading="loading" class="resource-grid">
+        <div
+          v-for="row in visibleResources"
+          :key="row.id"
+          class="resource-card"
+          :class="`tone-${row.resource_type}`"
+          @click="openDetail(row)"
+        >
+          <div class="card-top">
+            <span class="type-icon">
+              <el-icon><component :is="typeIcon(row.resource_type)" /></el-icon>
+            </span>
+            <div class="card-title">
+              <div class="title-text">{{ row.title }}</div>
+              <div class="mm-muted card-summary">{{ summaryOf(row) }}</div>
+            </div>
+            <el-tag
+              size="small"
+              :type="row.status === 'approved' ? 'success' : row.status === 'rejected' ? 'danger' : 'info'"
+              effect="plain"
+            >
+              {{ STATUS_LABEL[row.status] }}
+            </el-tag>
+          </div>
+
+          <div class="badge-row">
+            <el-tag size="small" effect="plain">{{ TYPE_LABEL[row.resource_type] ?? row.resource_type }}</el-tag>
+            <el-tag v-if="row.degraded" size="small" type="warning" effect="plain">降级 · 原文汇编</el-tag>
+            <el-tag v-if="row.validation_error" size="small" type="danger" effect="plain">校验失败</el-tag>
+            <span class="mm-muted citation-count">
+              <el-icon><Link /></el-icon>
+              {{ (row.citations || []).length }} 条引用
+            </span>
+          </div>
+
+          <div class="card-actions" @click.stop>
+            <el-button text size="small" @click="openDetail(row)">查看</el-button>
+            <el-button
+              v-if="auth.isTeacher && row.status !== 'approved'"
+              text
+              size="small"
+              type="success"
+              @click="review(row, 'approve')"
+            >
+              通过
+            </el-button>
+            <el-button
+              v-if="auth.isTeacher && row.status !== 'rejected'"
+              text
+              size="small"
+              type="warning"
+              @click="review(row, 'reject')"
+            >
+              驳回
+            </el-button>
+            <el-button v-if="auth.isTeacher" text size="small" type="danger" @click="remove(row)">
+              删除
+            </el-button>
+          </div>
+        </div>
+      </div>
+
+      <el-empty
+        v-if="!loading && !visibleResources.length"
+        :description="keyword ? '没有匹配的资源' : '还没有资源，先在上面生成一份'"
+      />
+    </el-card>
+
+    <el-dialog v-model="detailDialog" width="900px" top="5vh" class="resource-dialog">
+      <template #header>
+        <div class="dialog-head">
+          <span class="dialog-title">{{ detail?.title }}</span>
+          <el-tag v-if="detail" size="small" effect="plain">{{ TYPE_LABEL[detail.resource_type] }}</el-tag>
+        </div>
+      </template>
+      <template v-if="detail">
+        <div class="detail-meta">
+          <el-tag size="small" effect="plain">{{ STATUS_LABEL[detail.status] }}</el-tag>
+          <el-tag v-if="detail.degraded" size="small" type="warning" effect="plain">降级生成</el-tag>
+          <el-tag v-if="detail.validation_error" size="small" type="danger" effect="plain">校验失败</el-tag>
+          <span class="mm-muted">资源 #{{ detail.id }}</span>
+          <span v-if="detail.review_note" class="mm-muted">审核意见：{{ detail.review_note }}</span>
+        </div>
+
+        <el-alert
+          v-if="detail.degraded"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="degraded-note"
+          title="本次为无 LLM 降级模式，内容为知识库原文汇编"
+          description="未配置可用的大模型供应商：系统未调用模型，以下文字直接摘自本课程知识库，并已标记 degraded。"
+        />
+        <el-alert
+          v-if="detail.validation_error"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="`结构校验未通过：${detail.validation_error}`"
+          class="degraded-note"
+        />
+
+        <div class="dialog-body">
+          <ResourceContent :resource="detail" />
+          <CitationList :citations="detail.citations" />
+        </div>
+
+        <div v-if="auth.isTeacher" class="dialog-actions">
+          <el-button
+            v-if="detail.status !== 'approved'"
+            type="success"
+            size="small"
+            @click="review(detail, 'approve')"
+          >
+            审核通过
+          </el-button>
+          <el-button
+            v-if="detail.status !== 'rejected'"
+            type="warning"
+            size="small"
+            @click="review(detail, 'reject')"
+          >
+            驳回
+          </el-button>
+        </div>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.sub {
+  font-size: 13px;
+  margin-top: 4px;
+}
+
+.block {
+  margin-bottom: 16px;
+  border-radius: var(--mm-radius);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hint {
+  font-size: 12px;
+}
+
+.gen-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.kp-select {
+  max-width: 100%;
+}
+
+.current-kp {
+  font-size: 12px;
+}
+
+.refused {
+  margin-top: 12px;
+}
+
+.trace-wrap {
+  margin-top: 12px;
+}
+
+.preview {
+  margin-top: 14px;
+  border: 1px solid var(--mm-border);
+  border-radius: 8px;
+  padding: 14px;
+  background: #fff;
+}
+
+.preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.preview-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.preview-title {
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.degraded-note {
+  margin-bottom: 10px;
+}
+
+.preview-body {
+  /* 留够高度，导图（460px）在预览里也能完整显示；再长则内部滚动。 */
+  max-height: 780px;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.filters {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.resource-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+  min-height: 60px;
+}
+
+.resource-card {
+  border: 1px solid var(--mm-border);
+  border-left-width: 4px;
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: #fff;
+  cursor: pointer;
+  transition: 0.15s;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.resource-card:hover {
+  border-color: var(--mm-primary);
+  box-shadow: 0 6px 18px rgba(31, 111, 235, 0.08);
+}
+
+.tone-doc {
+  border-left-color: #1f6feb;
+}
+
+.tone-mindmap {
+  border-left-color: #7c3aed;
+}
+
+.tone-quiz {
+  border-left-color: #d97706;
+}
+
+.tone-reading {
+  border-left-color: #059669;
+}
+
+.tone-animation {
+  border-left-color: #db2777;
+}
+
+.card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.type-icon {
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #eef2ff;
+  color: var(--mm-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+}
+
+.card-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.title-text {
+  font-weight: 600;
+  font-size: 14px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.card-summary {
+  font-size: 12px;
+  margin-top: 3px;
+}
+
+.badge-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.citation-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  margin-left: auto;
+}
+
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-top: 1px dashed var(--mm-border);
+  padding-top: 6px;
+}
+
+.dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dialog-title {
+  font-weight: 600;
+  font-size: 16px;
+}
+
+.detail-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.dialog-body {
+  max-height: 64vh;
+  overflow: auto;
+  padding-right: 6px;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--mm-border);
+}
+</style>

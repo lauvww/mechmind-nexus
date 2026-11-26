@@ -1,0 +1,167 @@
+"""机理智枢：作业批改与掌握度接口。
+
+- ``POST /assess/attempts``：提交作答 → 批改 → 更新掌握度 → 返回薄弱点
+- ``GET /assess/mastery``：查询掌握度总览
+- ``GET /assess/attempts``：历史作答
+
+校验要点：所有提交的题必须属于指定资源（或至少存在），防止跨课程提交
+套取批改结果；资源必须属于该课程。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlmodel import Session, select
+
+from app.core.deps import ensure_can_view, get_course_or_404
+from app.core.security import get_current_user
+from app.db import get_session
+from app.models import LearningResource, QuizAttempt, QuizItem, User, UserRole
+from app.services.agents import assess as assess_agent
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+class AnswerItem(BaseModel):
+    """单题作答。"""
+
+    quiz_item_id: int
+    answer: str = Field(default="", max_length=4000)
+
+
+class AttemptRequest(BaseModel):
+    """提交一次作答。"""
+
+    course_uuid: str = Field(min_length=1)
+    resource_id: Optional[int] = None
+    answers: list[AnswerItem] = Field(min_length=1)
+
+
+@router.post("/assess/attempts", summary="提交作答并批改")
+def submit_attempt(
+    body: AttemptRequest,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """批改作答，更新掌握度（EMA），返回逐题结果与薄弱知识点。"""
+    course = get_course_or_404(session, body.course_uuid)
+    ensure_can_view(user, course)
+
+    if body.resource_id is not None:
+        resource = session.get(LearningResource, body.resource_id)
+        if resource is None:
+            raise HTTPException(status_code=404, detail="资源不存在")
+        if resource.course_uuid != course.course_uuid:
+            raise HTTPException(status_code=422, detail="资源不属于该课程")
+        if resource.resource_type != "quiz":
+            raise HTTPException(status_code=422, detail="只有测验资源可以提交作答")
+        # 与资源详情/取题接口一致：学生不能提交尚未审核的测验
+        if user.role == UserRole.STUDENT and resource.status != "approved":
+            raise HTTPException(status_code=403, detail="该测验尚未通过审核")
+
+    # 题目归属校验：所有提交的题都必须属于本资源（若指定）且存在
+    item_ids = [answer.quiz_item_id for answer in body.answers]
+    if len(item_ids) != len(set(item_ids)):
+        # 同一题重复提交会被重复计分：1 道题重复 3 次就能把 1/3 刷成 3/3
+        raise HTTPException(status_code=422, detail="同一题不能在一次提交里重复作答")
+    statement = select(QuizItem).where(QuizItem.id.in_(item_ids))  # type: ignore[attr-defined]
+    if body.resource_id is not None:
+        statement = statement.where(QuizItem.resource_id == body.resource_id)
+    found = list(session.exec(statement).all())
+    found_ids = {int(item.id) for item in found if item.id is not None}
+    missing = sorted(set(item_ids) - found_ids)
+    if missing:
+        raise HTTPException(status_code=422, detail=f"以下题目不存在或不属于本资源：{missing}")
+
+    return assess_agent.run_assessment(
+        session,
+        user_id=int(user.id),
+        course_uuid=course.course_uuid,
+        resource_id=body.resource_id,
+        answers=[answer.model_dump() for answer in body.answers],
+    )
+
+
+@router.get("/assess/mastery", summary="掌握度总览")
+def get_mastery(
+    course_uuid: Optional[str] = Query(default=None),
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """返回当前用户知识点的掌握度与薄弱点列表（可按课程过滤）。"""
+    records = assess_agent.list_mastery(
+        session, user_id=int(user.id), course_uuid=course_uuid
+    )
+    return {
+        "count": len(records),
+        "mastery": records,
+        "weak_knowledge_points": [row for row in records if row["weak"]],
+    }
+
+
+@router.get("/assess/attempts", summary="历史作答记录")
+def list_attempts(
+    course_uuid: Optional[str] = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """返回当前用户的历史作答（按时间倒序）。"""
+    statement = select(QuizAttempt).where(QuizAttempt.user_id == user.id)
+    if course_uuid:
+        statement = statement.where(QuizAttempt.course_uuid == course_uuid)
+    rows = list(
+        session.exec(statement.order_by(QuizAttempt.id.desc()).limit(limit)).all()  # type: ignore[attr-defined]
+    )
+    return {
+        "count": len(rows),
+        "attempts": [
+            {
+                "id": row.id,
+                "resource_id": row.resource_id,
+                "course_uuid": row.course_uuid,
+                "score": row.score,
+                "total": row.total,
+                "correct": row.correct,
+                "weak_kp_ids": row.weak_kp_ids,
+                "degraded": row.degraded,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+            for row in rows
+        ],
+    }
+
+
+@router.get("/assess/attempts/{attempt_id}", summary="作答详情（逐题结果）")
+def get_attempt(
+    attempt_id: int,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """返回一次作答的逐题批改结果；学生只能看自己的。"""
+    row = session.get(QuizAttempt, attempt_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="作答记录不存在")
+    if row.user_id != user.id and user.role == "student":
+        raise HTTPException(status_code=403, detail="无权查看他人的作答")
+    return {
+        "id": row.id,
+        "resource_id": row.resource_id,
+        "course_uuid": row.course_uuid,
+        "score": row.score,
+        "total": row.total,
+        "correct": row.correct,
+        "details": row.details,
+        "weak_kp_ids": row.weak_kp_ids,
+        "degraded": row.degraded,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+__all__ = ["router"]

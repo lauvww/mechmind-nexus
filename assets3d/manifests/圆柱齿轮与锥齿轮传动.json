@@ -1,0 +1,68 @@
+{
+  "model_id": "spur_helical_gears",
+  "dimensions_mm": [
+    289.0,
+    168.0,
+    96.57
+  ],
+  "scale_to_unit": 0.00346,
+  "nodes": {
+    "straight_bevel_pinion_48t": {
+      "label": "小锥齿轮（48 齿）",
+      "kp_id": 345
+    },
+    "straight_bevel_gear_48t": {
+      "label": "大锥齿轮（48 齿）",
+      "kp_id": 345
+    },
+    "spur_gear_20t": {
+      "label": "直齿圆柱齿轮（20 齿）",
+      "kp_id": 338
+    },
+    "spur_gear_40t": {
+      "label": "直齿圆柱齿轮（40 齿）",
+      "kp_id": 338
+    }
+  },
+  "motions": [
+    {
+      "type": "spin",
+      "node": "straight_bevel_pinion_48t",
+      "axis": "x",
+      "rpm": 60,
+      "label": "主动锥齿轮 48 齿（轴沿 X）"
+    },
+    {
+      "type": "spin",
+      "node": "straight_bevel_gear_48t",
+      "axis": "z",
+      "rpm": 60,
+      "label": "从动锥齿轮 48 齿（轴沿 Z，与主动轴交 90°，i=1）"
+    },
+    {
+      "type": "spin",
+      "node": "spur_gear_20t",
+      "axis": "z",
+      "rpm": 60,
+      "label": "主动圆柱齿轮 20 齿（轴沿 Z）"
+    },
+    {
+      "type": "spin",
+      "node": "spur_gear_40t",
+      "axis": "z",
+      "rpm": -30,
+      "label": "从动圆柱齿轮 40 齿（轴沿 Z，i=2，反向）"
+    }
+  ],
+  "explode": {
+    "direction": "x",
+    "distance": 0.5
+  },
+  "assembly_steps": [
+    "straight_bevel_pinion_48t",
+    "straight_bevel_gear_48t",
+    "spur_gear_20t",
+    "spur_gear_40t"
+  ],
+  "notes": "几何全部来自源装配体 Assembly.STEP，未作任何改动。实测：小锥齿轮轴沿 X、大锥齿轮轴沿 Z，两轴交于 (0.294,0,0)，是标准的轴交 90° 锥齿轮副；圆柱齿轮 20t/40t 轴均沿 Z，中心距 0.4152、节圆半径和 0.4146（模数 m=4，齿顶圆 62.6/120.3 mm），为精确啮合。此前 manifest 把圆柱齿轮对的轴错写成 x，已按实测改为 z。"
+}

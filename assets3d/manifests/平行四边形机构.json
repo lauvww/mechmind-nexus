@@ -1,0 +1,394 @@
+{
+  "model_id": "double_crank_primitive",
+  "nodes": {
+    "link1": {
+      "label": "主动曲柄",
+      "kp_id": 326
+    },
+    "link2": {
+      "label": "连杆",
+      "kp_id": 326
+    },
+    "link3": {
+      "label": "从动曲柄",
+      "kp_id": 326
+    },
+    "frame": {
+      "label": "机架",
+      "kp_id": 326
+    }
+  },
+  "motions": [],
+  "explode": {
+    "direction": "y",
+    "distance": 0.5
+  },
+  "assembly_steps": [
+    "frame",
+    "link1",
+    "link3",
+    "link2"
+  ],
+  "primitive": {
+    "unit": "mm",
+    "root": {
+      "id": "double_crank",
+      "geometry": {
+        "type": "assembly",
+        "children": [
+          {
+            "id": "link1",
+            "name": "主动曲柄",
+            "material": "steel45",
+            "position": [
+              -150,
+              0,
+              14
+            ],
+            "geometry": {
+              "type": "assembly",
+              "children": [
+                {
+                  "id": "crank_hub",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 26,
+                    "height": 40,
+                    "axis": "z",
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "crank_arm",
+                  "rotation": [
+                    0,
+                    0,
+                    60
+                  ],
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      170,
+                      22,
+                      14
+                    ],
+                    "center": [
+                      85,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "crank_pin",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 9,
+                    "height": 24,
+                    "axis": "z",
+                    "center": [
+                      85,
+                      147.224,
+                      0
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "link2",
+            "name": "连杆",
+            "material": "steel45",
+            "position": [
+              -65,
+              147.224,
+              14
+            ],
+            "geometry": {
+              "type": "assembly",
+              "children": [
+                {
+                  "id": "rod",
+                  "rotation": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      300,
+                      20,
+                      14
+                    ],
+                    "center": [
+                      150,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "rod_b",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 11,
+                    "height": 22,
+                    "axis": "z",
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "rod_c",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 11,
+                    "height": 22,
+                    "axis": "z",
+                    "center": [
+                      300,
+                      0,
+                      0
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "link3",
+            "name": "从动曲柄",
+            "material": "steel45",
+            "position": [
+              150,
+              0,
+              14
+            ],
+            "geometry": {
+              "type": "assembly",
+              "children": [
+                {
+                  "id": "follower_hub",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 26,
+                    "height": 40,
+                    "axis": "z",
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "follower_arm",
+                  "rotation": [
+                    0,
+                    0,
+                    60
+                  ],
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      170,
+                      22,
+                      14
+                    ],
+                    "center": [
+                      85,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "follower_pin",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 9,
+                    "height": 24,
+                    "axis": "z",
+                    "center": [
+                      85,
+                      147.224,
+                      0
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "frame",
+            "name": "机架",
+            "material": "q235",
+            "geometry": {
+              "type": "assembly",
+              "children": [
+                {
+                  "id": "beam",
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      420,
+                      24,
+                      14
+                    ],
+                    "center": [
+                      0,
+                      -150,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "seat_a",
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      52,
+                      160,
+                      38
+                    ],
+                    "center": [
+                      -150,
+                      -60,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "seat_d",
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      52,
+                      160,
+                      38
+                    ],
+                    "center": [
+                      150,
+                      -60,
+                      0
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "kinematics": {
+    "bodies": [
+      {
+        "id": "link1",
+        "node": "link1"
+      },
+      {
+        "id": "link2",
+        "node": "link2"
+      },
+      {
+        "id": "link3",
+        "node": "link3"
+      },
+      {
+        "id": "frame",
+        "node": "frame",
+        "ground": true
+      }
+    ],
+    "points": {
+      "link1": {
+        "A": [
+          -150,
+          0,
+          14
+        ],
+        "B": [
+          -65,
+          147.224,
+          14
+        ]
+      },
+      "link2": {
+        "B": [
+          -65,
+          147.224,
+          14
+        ],
+        "C": [
+          235,
+          147.224,
+          14
+        ]
+      },
+      "link3": {
+        "D": [
+          150,
+          0,
+          14
+        ],
+        "C": [
+          235,
+          147.224,
+          14
+        ]
+      },
+      "frame": {
+        "A": [
+          -150,
+          0,
+          14
+        ],
+        "D": [
+          150,
+          0,
+          14
+        ]
+      }
+    },
+    "constraints": [
+      {
+        "type": "revolute",
+        "a": "frame.A",
+        "b": "link1.A"
+      },
+      {
+        "type": "revolute",
+        "a": "frame.D",
+        "b": "link3.D"
+      },
+      {
+        "type": "revolute",
+        "a": "link1.B",
+        "b": "link2.B"
+      },
+      {
+        "type": "revolute",
+        "a": "link2.C",
+        "b": "link3.C"
+      }
+    ],
+    "drivers": [
+      {
+        "type": "angle",
+        "body": "link1",
+        "rpm": 30
+      }
+    ]
+  },
+  "notes": "平行四边形双曲柄机构：两曲柄 170 mm 是最短杆，机架与连杆各 300 mm，满足 Grashof 条件（s+l=170+300=470=p+q，临界），两曲柄均能整周转动且角速度相同（ω₁=ω₃），连杆作平移运动。运动由通用平面约束图 + Newton 求解器实时求解。该机构在任务书的自由度公式下是 0（4 个 revolute ×2 + 1 个驱动 = 9 = 3×3）；若把两条杆长再写成冗余 distance 约束才会得到 −2，这里按迁移数据不加。求解器只读 kinematics.points；改几何时要同步改 primitive 与 points。"
+}

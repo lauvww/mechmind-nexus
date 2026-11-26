@@ -1,0 +1,62 @@
+"""机理智枢数据模型包。
+
+集中导入全部模型，保证 ``SQLModel.metadata.create_all()`` 能看到所有表。
+新增模型文件后必须在这里 import 一次，否则 ``init_db`` 不会建表。
+"""
+
+from app.models.asset_category import AssetCategory
+from app.models.content import BlockType, ContentBlock, MediaFile
+from app.models.course import Chapter, Course, CourseStatus, KnowledgePoint, new_uuid
+from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
+from app.models.vector import ChunkVector, EmbeddingMeta
+from app.models.profile import PROFILE_DIMENSIONS, LearningProfile, ProfileMessage
+from app.models.resources import (
+    RESOURCE_TYPES,
+    Asset3D,
+    LearningPath,
+    LearningPathStep,
+    LearningResource,
+    MasteryRecord,
+    QuizAttempt,
+    QuizItem,
+)
+from app.models.runs import AgentRun, LLMProvider, TokenUsage
+from app.models.user import User, UserRole, utcnow
+
+__all__ = [
+    # 用户 / 课程 / 内容
+    "User",
+    "UserRole",
+    "Course",
+    "CourseStatus",
+    "Chapter",
+    "KnowledgePoint",
+    "new_uuid",
+    "ContentBlock",
+    "BlockType",
+    "MediaFile",
+    # 知识库
+    "KnowledgeDocument",
+    "KnowledgeChunk",
+    "ChunkVector",
+    "EmbeddingMeta",
+    # 画像
+    "LearningProfile",
+    "ProfileMessage",
+    "PROFILE_DIMENSIONS",
+    # 运行与 LLM
+    "AgentRun",
+    "TokenUsage",
+    "LLMProvider",
+    # 资源 / 路径 / 测评 / 3D
+    "LearningResource",
+    "LearningPath",
+    "LearningPathStep",
+    "QuizItem",
+    "QuizAttempt",
+    "MasteryRecord",
+    "Asset3D",
+    "AssetCategory",
+    "RESOURCE_TYPES",
+    "utcnow",
+]

@@ -1,0 +1,640 @@
+<script setup lang="ts">
+/**
+ * 通用三维装配查看器。
+ *
+ * 能力（任何 GLB 都可用，不针对齿轮写死）：
+ * - 零件清单：从 scene graph 自动抽取顶层零件（只列顶层，不展开内部网格）；点节点 emissive 高亮
+ * - 爆炸视图：radial / axis / custom，滑块 0..1，归零精确还原 position
+ * - 运动播放：manifest motions（rotate / fixed + 公转补偿）
+ * - 装配演示：按 assembly_steps 逐件回位
+ * - 视角预设（恒按归一化显示）
+ *
+ * 性能：Three.js 由调用方动态 import 本组件；内核只有一个 rAF 循环；
+ * 切换模型时 geometry/material/texture 全部 dispose。
+ */
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import type { Hotspot } from '@/api/types'
+import {
+  parseManifest,
+  ManifestError,
+  type AssemblyManifest,
+} from '@/three/assemblyModel'
+import type { AssemblyViewer, ViewPreset } from '@/three/assemblyViewer'
+const props = defineProps<{
+  /** GLB 地址；留空显示占位几何体 */
+  glbPath: string
+  /** manifest：对象、JSON 字符串或 null（字段可选，容错解析） */
+  manifest?: Record<string, unknown> | string | null
+  hotspots?: Hotspot[]
+  /** 组件高度（px） */
+  height?: number
+  /** 标题（资产名）。留空则不渲染标题栏——标题栏与工具区共用一个卡片，
+   *  避免"查看器 + 下面一条名称栏"两个块叠在一起。 */
+  title?: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'loaded', parts: string[]): void
+}>()
+
+const container = ref<HTMLDivElement | null>(null)
+const partsOpen = ref(false)
+const rootEl = ref<HTMLDivElement | null>(null)
+const viewer = shallowRef<AssemblyViewer | null>(null)
+
+const status = ref<'loading' | 'ready' | 'placeholder' | 'error'>('loading')
+const message = ref('')
+const messageKind = ref<'info' | 'warn' | 'error'>('info')
+const manifestError = ref('')
+
+const parts = ref<string[]>([])
+/** el-tree 需要带 key 的对象数组；这里只是把节点名包一层，没有层级 */
+const partRows = computed(() => parts.value.map((name) => ({ name })))
+const activeNode = ref('')
+
+const explode = ref(0)
+const playing = ref(false)
+const assemblyDone = ref(0)
+const assemblyTotal = ref(0)
+
+const parsedManifest = ref<AssemblyManifest | null>(null)
+
+/** 传了 height 就用固定像素（预览弹窗）；否则填满父容器（列表页让画布尽量大）。 */
+const viewerHeight = computed(() => (props.height ? `${props.height}px` : '100%'))
+const hasAssembly = computed(() => assemblyTotal.value > 0)
+/**
+ * 参数化机构的当前驱动角（度）；非参数化资产为空串。
+ *
+ * 用 ref + 轮询而不是 computed：驱动角来自 three.js 内部的 motionTime，
+ * 不是响应式状态，computed 不会因为它变化而重算。
+ */
+const driverAngleDeg = ref<number | null>(null)
+const driverAngleText = computed(() =>
+  driverAngleDeg.value == null ? '' : `${driverAngleDeg.value.toFixed(1)}°`,
+)
+let driverAngleTimer = 0
+const nodeIndex = computed(() => {
+  const map = new Map<string, string>()
+  for (const [name, info] of Object.entries(parsedManifest.value?.nodes ?? {})) {
+    if (info.label) map.set(name, info.label)
+  }
+  return map
+})
+
+let loadSeq = 0
+
+function setStatus(text: string, kind: 'info' | 'warn' | 'error' = 'info'): void {
+  if (!text) {
+    message.value = ''
+    return
+  }
+  message.value = text
+  messageKind.value = kind
+  if (kind === 'warn') ElMessage.warning(text)
+}
+
+async function ensureViewer(): Promise<AssemblyViewer | null> {
+  if (viewer.value) return viewer.value
+  if (!container.value) return null
+  const module = await import('@/three/assemblyViewer')
+  if (!container.value) return null
+  const instance = new module.AssemblyViewer(container.value, {
+    onStatus: (text, kind) => setStatus(text, kind),
+    onSelection: (name) => {
+      activeNode.value = name
+    },
+  })
+  viewer.value = instance
+  return instance
+}
+
+function readManifest(): AssemblyManifest | null {
+  manifestError.value = ''
+  try {
+    return parseManifest(props.manifest ?? null)
+  } catch (error) {
+    const reason = error instanceof ManifestError ? error.message : String(error)
+    manifestError.value = reason
+    return null
+  }
+}
+
+async function load(): Promise<void> {
+  // 换模型时收起零件面板：否则面板里还列着上一个模型的零件名
+  partsOpen.value = false
+  const request = ++loadSeq
+  const manifest = readManifest()
+  parsedManifest.value = manifest
+  explode.value = 0
+  playing.value = false
+  activeNode.value = ''
+  assemblyDone.value = 0
+  assemblyTotal.value = 0
+
+  // 没有 GLB 时：若 manifest 带 primitive（参数化图元）则程序化生成几何，
+  // 否则才退化成占位示意——后者省一次 canvas/context 初始化
+  if (!props.glbPath) {
+    if (!manifest?.primitive) {
+      viewer.value?.dispose()
+      viewer.value = null
+      status.value = 'placeholder'
+      loadedGlbPath = ''
+      message.value = '未绑定 GLB 模型，此处为占位示意几何体'
+      parts.value = []
+      emit('loaded', [])
+      return
+    }
+    const instance = await ensureViewer()
+    if (!instance) return
+    status.value = 'loading'
+    message.value = '正在生成参数化模型…'
+    try {
+      instance.loadPrimitive(manifest)
+      if (request !== loadSeq) return
+      loadedGlbPath = props.glbPath
+      parts.value = instance.partList()
+      assemblyTotal.value = instance.assemblyProgress().total
+      status.value = 'ready'
+      message.value = manifestError.value
+      emit('loaded', parts.value)
+    } catch (error) {
+      if (request !== loadSeq) return
+      status.value = 'error'
+      message.value = `参数化模型生成失败：${(error as Error).message || String(error)}`
+    }
+    return
+  }
+
+  const instance = await ensureViewer()
+  if (!instance) return
+  status.value = 'loading'
+  message.value = '正在加载模型…'
+  try {
+    await instance.load(props.glbPath, manifest)
+    if (request !== loadSeq) return
+    loadedGlbPath = props.glbPath
+    parts.value = instance.partList()
+    assemblyTotal.value = instance.assemblyProgress().total
+    status.value = 'ready'
+    message.value = manifestError.value
+    if (manifestError.value) {
+      messageKind.value = 'warn'
+      ElMessage.warning(manifestError.value)
+    }
+    emit('loaded', parts.value)
+  } catch (error) {
+    if (request !== loadSeq) return
+    status.value = 'error'
+    loadedGlbPath = ''
+    message.value = `模型加载失败：${(error as Error).message || String(error)}`
+    messageKind.value = 'error'
+    parts.value = []
+  }
+}
+
+function onRowClick(row: { name: string }): void {
+  selectNode(row.name)
+}
+
+function selectNode(name: string): void {
+  const instance = viewer.value
+  if (!instance) return
+  instance.highlight(name)
+  activeNode.value = name
+}
+
+function onHotspot(spot: Hotspot): void {
+  if (!spot.node) return
+  // GLB 里是否存在该节点由内核判定；不存在时它自己会 emit「未找到节点」
+  viewer.value?.highlight(spot.node)
+}
+
+function setExplode(value: number | number[]): void {
+  const next = Array.isArray(value) ? value[0] : value
+  explode.value = next
+  viewer.value?.setExplode(next)
+}
+
+function togglePlay(): void {
+  const instance = viewer.value
+  if (!instance) return
+  // 运动来源有两种：manifest.motions（GLB 资产的固定转速）与
+  // manifest.kinematics（参数化图元资产的几何约束求解）。两者有其一即可播放。
+  if (!parsedManifest.value?.motions?.length && !parsedManifest.value?.kinematics) {
+    ElMessage.info('manifest 未配置 motions / kinematics，无运动可播放')
+    return
+  }
+  playing.value = !playing.value
+  instance.setPlaying(playing.value)
+}
+
+function setView(preset: ViewPreset): void {
+  viewer.value?.setView(preset)
+}
+
+/** 视角下拉是"即时动作"：选完立刻执行，不保留选中态。 */
+function onViewSelect(value: string): void {
+  if (value === 'reset') {
+    resetView()
+    return
+  }
+  setView(value as 'front' | 'side' | 'top' | 'iso')
+}
+
+function resetView(): void {
+  viewer.value?.resetView()
+}
+
+function startAssembly(): void {
+  const instance = viewer.value
+  if (!instance) return
+  if (!instance.assemblyProgress().total) {
+    ElMessage.info('manifest 未配置 assembly_steps，无法演示装配')
+    return
+  }
+  instance.startAssembly()
+  explode.value = 1
+  assemblyDone.value = 0
+  assemblyTotal.value = instance.assemblyProgress().total
+}
+
+function nextAssembly(): void {
+  const instance = viewer.value
+  if (!instance) return
+  const result = instance.nextAssemblyStep()
+  if (!result) {
+    const progress = instance.assemblyProgress()
+    assemblyDone.value = progress.done
+    if (progress.done >= progress.total) ElMessage.success('装配演示完成')
+    return
+  }
+  assemblyDone.value = instance.assemblyProgress().done
+  activeNode.value = result.node
+}
+
+/** 供外部（如 Assets3DView 的"预览"按钮）调用：返回当前快照，验收也用。 */
+function snapshot() {
+  return viewer.value?.snapshot() ?? null
+}
+
+function homeSnapshot() {
+  return viewer.value?.homeSnapshot() ?? []
+}
+
+function highlightNode(name: string | null): void {
+  viewer.value?.highlight(name)
+}
+
+/** GPU 资源计数（验收用）：切换模型后应回落，不随次数线性增长。 */
+function memoryInfo() {
+  return viewer.value?.memoryInfo() ?? null
+}
+
+/** 参数化机构各关节的当前世界坐标（验收运动学用）。 */
+function joints() {
+  return viewer.value?.jointWorldPositions() ?? {}
+}
+
+// 零件面板收起后不再保留高亮：面板都关了还亮着一个零件，看不出是"选中"还是"残留"
+watch(partsOpen, (open) => {
+  if (open) return
+  viewer.value?.highlight(null)
+  activeNode.value = ''
+})
+
+onMounted(() => {
+  load()
+  // 播放期间每 100 ms 读一次驱动角（停止后停在最后角度，不清零）
+  driverAngleTimer = window.setInterval(() => {
+    driverAngleDeg.value = viewer.value?.driverAngleDeg() ?? null
+  }, 100)
+  // 只读诊断接口挂在本组件根节点上（不进 window、不参与渲染），
+  // 供自动化测试读取真实 position/quaternion，核对"归零精确还原"。
+  const root = rootEl.value as (HTMLDivElement & { mmViewer?: unknown }) | null
+  if (root) {
+    root.mmViewer = {
+      snapshot,
+      homeSnapshot,
+      highlightNode,
+      memoryInfo,
+      joints,
+      driverAngle: () => viewer.value?.driverAngleDeg() ?? null,
+      materialInfo: () => viewer.value?.materialInfo() ?? null,
+      highlightStats: () => viewer.value?.highlightStats()
+        ?? { litMeshes: 0, totalMeshes: 0, litParts: [] },
+    }
+  }
+})
+
+// 记录"已加载完成"的 glbPath：切资产时它用于判断 Viewer 里当前是哪一件的几何
+let loadedGlbPath = ''
+
+watch(
+  () => props.glbPath,
+  () => {
+    load()
+  },
+)
+
+// manifest 改动（可视化编辑器边改边看）只热更新配置，不重新下载 GLB
+watch(
+  () => props.manifest,
+  () => {
+    const next = readManifest()
+    parsedManifest.value = next
+    if (manifestError.value) {
+      ElMessage.warning(manifestError.value)
+      return
+    }
+    const instance = viewer.value
+    if (!instance || status.value !== 'ready') {
+      if (!props.glbPath) return
+      load()
+      return
+    }
+    // 参数化资产的几何由 manifest.primitive 生成：换了资产就是换了几何，
+    // 必须整体重建。只调 updateManifest 会沿用上一件的几何（两个参数化资产的
+    // glb_path 都是空串，watch(glbPath) 也不会触发，实测切资产后零件不动）。
+    if (next?.primitive) {
+      load()
+      return
+    }
+    // 切 GLB 资产时 glbPath 也会变，watch(glbPath) 先触发并开始异步 load()。
+    // 但 load() 要等下载完，此刻 Viewer 里还是**上一件**的 root；此时拿新 manifest
+    // 去 updateManifest，collectUnits 会对着旧 root 找新节点，21 个全判"不存在"，
+    // 刷出几十条假警告（实测切资产时必现，零件清单却是对的，极易误判成模型坏了）。
+    // 所以只要检测到"该加载的还没加载完"，就直接让给 load()。
+    if (props.glbPath !== loadedGlbPath) return
+    instance.updateManifest(next)
+    explode.value = 0
+    playing.value = false
+    assemblyDone.value = 0
+    assemblyTotal.value = instance.assemblyProgress().total
+    parts.value = instance.partList()
+  },
+  { deep: false },
+)
+
+onBeforeUnmount(() => {
+  loadSeq += 1
+  if (driverAngleTimer) window.clearInterval(driverAngleTimer)
+  viewer.value?.dispose()
+  viewer.value = null
+})
+
+</script>
+
+<template>
+  <div ref="rootEl" class="viewer">
+    <div class="viewer-head">
+      <span v-if="props.title" class="viewer-title">{{ props.title }}</span>
+
+      <section class="ctl">
+        <span class="ctl-label">爆炸</span>
+        <el-slider
+          class="ctl-slider"
+          :model-value="explode"
+          :min="0"
+          :max="1"
+          :step="0.01"
+          :format-tooltip="(v: number) => v.toFixed(2)"
+          @update:model-value="setExplode"
+        />
+        <el-button size="small" @click="setExplode(0)">归零</el-button>
+        <el-button size="small" @click="setExplode(1)">全部散开</el-button>
+      </section>
+
+      <section class="ctl">
+        <span class="ctl-label">运动</span>
+        <el-button size="small" :type="playing ? 'danger' : 'primary'" @click="togglePlay">
+          {{ playing ? '暂停' : '播放' }}
+        </el-button>
+        <el-button size="small" :disabled="!hasAssembly" @click="startAssembly">开始装配</el-button>
+        <el-button size="small" :disabled="!hasAssembly" @click="nextAssembly">下一步</el-button>
+        <span v-if="hasAssembly" class="ctl-note">{{ assemblyDone }} / {{ assemblyTotal }}</span>
+        <span v-if="driverAngleText" class="ctl-note">驱动角 {{ driverAngleText }}</span>
+      </section>
+
+      <section class="ctl">
+        <el-select
+          class="view-select"
+          :model-value="''"
+          placeholder="视角"
+          size="small"
+          @change="onViewSelect"
+        >
+          <el-option label="正视" value="front" />
+          <el-option label="侧视" value="side" />
+          <el-option label="俯视" value="top" />
+          <el-option label="等轴" value="iso" />
+          <el-option label="复位" value="reset" />
+        </el-select>
+      </section>
+
+      <section v-if="props.hotspots?.length" class="ctl">
+        <span class="ctl-label">热点</span>
+        <el-button
+          v-for="(spot, index) in props.hotspots"
+          :key="index"
+          size="small"
+          @click="onHotspot(spot)"
+        >
+          {{ spot.label ?? spot.node ?? `热点 ${index + 1}` }}
+        </el-button>
+      </section>
+
+      <div class="head-actions">
+        <el-button size="small" :type="partsOpen ? 'primary' : ''" @click="partsOpen = !partsOpen">
+          零件清单
+        </el-button>
+        <slot name="actions" />
+      </div>
+    </div>
+
+    <div class="canvas-wrap">
+      <slot name="panel-left" />
+      <div ref="container" class="canvas" :style="{ height: viewerHeight }"></div>
+    <aside v-if="partsOpen" class="side-panel right">
+      <div class="side-head">
+        <span>零件清单</span>
+        <el-button text size="small" @click="partsOpen = false">收起</el-button>
+      </div>
+      <div class="side-body">
+        <el-tree
+          v-if="partRows.length"
+          :data="partRows"
+          node-key="name"
+          :props="{ label: 'name' }"
+          :expand-on-click-node="false"
+          @node-click="onRowClick"
+        >
+          <template #default="{ data }">
+            <span class="tree-node" :class="{ active: data.name === activeNode }">
+              <span class="tree-label">{{ nodeIndex.get(data.name) || data.name }}</span>
+            </span>
+          </template>
+        </el-tree>
+        <div v-else class="muted small">未从模型中识别到零件节点</div>
+      </div>
+    </aside>
+
+      <div v-if="status === 'loading'" class="center-hint">
+        <el-icon class="is-loading"><Loading /></el-icon>
+        <span>正在加载模型…</span>
+      </div>
+      <div v-else-if="status === 'placeholder'" class="center-hint muted">
+        <span>{{ message }}</span>
+      </div>
+
+      <div v-if="message && status !== 'placeholder'" class="overlay" :class="messageKind">
+        <el-tag v-if="status === 'error'" type="danger" effect="plain" size="small">加载失败</el-tag>
+        <el-tag v-else-if="messageKind === 'warn'" type="warning" effect="plain" size="small">提示</el-tag>
+        <span class="overlay-text">{{ message }}</span>
+        <el-button v-if="status === 'error'" text size="small" @click="load">重试</el-button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.viewer {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  border: 1px solid var(--mm-border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #f3f4f6;
+}
+
+.canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #f3f4f6;
+}
+
+.canvas {
+  width: 100%;
+  min-height: 260px;
+  height: 100%;
+}
+
+.canvas-wrap :deep(canvas) {
+  display: block;
+}
+
+.center-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
+  pointer-events: none;
+  background: rgba(243, 244, 246, 0.72);
+}
+
+.center-hint.muted {
+  color: var(--mm-muted);
+}
+
+.overlay {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid var(--mm-border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  max-width: calc(100% - 24px);
+}
+
+.overlay.error {
+  border-color: #fca5a5;
+}
+
+.overlay.warn {
+  border-color: #fcd34d;
+}
+
+.overlay-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+  padding: 4px 6px;
+  background: #fff;
+  border-bottom: 1px solid var(--mm-border);
+  font-size: 13px;
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* 页眉要挤成一行：按钮内边距收窄，字号降到 12 */
+.viewer-head :deep(.el-button) {
+  padding: 4px 7px;
+  font-size: 12px;
+}
+
+.viewer-head :deep(.el-button span) {
+  font-size: 12px;
+}
+
+.viewer-title {
+  padding-right: 12px;
+  margin-right: 2px;
+  border-right: 1px solid var(--mm-border);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-node {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  font-size: 13px;
+}
+
+.tree-node.active .tree-label {
+  color: var(--mm-primary);
+  font-weight: 600;
+}
+
+.tree-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
+.muted {
+  color: var(--mm-muted);
+}
+
+.small {
+  font-size: 12px;
+}
+</style>

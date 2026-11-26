@@ -1,0 +1,141 @@
+{
+  "model_id": "crank_slider",
+  "dimensions_mm": [
+    830.0,
+    201.142,
+    30.0
+  ],
+  "scale_to_unit": 0.001205,
+  "nodes": {
+    "曲柄": {
+      "label": "曲柄",
+      "kp_id": 326
+    },
+    "连杆": {
+      "label": "连杆",
+      "kp_id": 326
+    },
+    "机架与导轨": {
+      "label": "机架",
+      "kp_id": 326
+    },
+    "滑块": {
+      "label": "滑块",
+      "kp_id": 326
+    }
+  },
+  "motions": [],
+  "explode": {
+    "direction": "x",
+    "distance": 0.5
+  },
+  "assembly_steps": [
+    "曲柄",
+    "连杆",
+    "机架与导轨",
+    "滑块"
+  ],
+  "kinematics": {
+    "bodies": [
+      {
+        "id": "crank",
+        "node": "曲柄"
+      },
+      {
+        "id": "rod",
+        "node": "连杆"
+      },
+      {
+        "id": "slider",
+        "node": "滑块"
+      },
+      {
+        "id": "frame",
+        "node": "机架与导轨",
+        "ground": true
+      }
+    ],
+    "points": {
+      "crank": {
+        "A": [
+          -400.06,
+          -75.91,
+          0
+        ],
+        "B": [
+          -281.72,
+          85.32,
+          0
+        ]
+      },
+      "rod": {
+        "B": [
+          -281.72,
+          85.32,
+          0
+        ],
+        "C": [
+          84.45,
+          -75.97,
+          0
+        ]
+      },
+      "slider": {
+        "C": [
+          84.45,
+          -75.97,
+          0
+        ]
+      },
+      "frame": {
+        "A": [
+          -400.06,
+          -75.91,
+          0
+        ]
+      }
+    },
+    "constraints": [
+      {
+        "type": "revolute",
+        "a": "frame.A",
+        "b": "crank.A"
+      },
+      {
+        "type": "revolute",
+        "a": "crank.B",
+        "b": "rod.B"
+      },
+      {
+        "type": "revolute",
+        "a": "rod.C",
+        "b": "slider.C"
+      },
+      {
+        "type": "prismatic",
+        "body": "slider",
+        "point": "C",
+        "line": {
+          "through": [
+            84.45,
+            -75.97,
+            0
+          ],
+          "axis": [
+            1,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "drivers": [
+      {
+        "type": "angle",
+        "body": "crank",
+        "rpm": 40
+      }
+    ]
+  },
+  "notes": "铰链位置由源 STL 几何实测（截面折线取销孔中心）：曲柄 200 mm、连杆 400 mm，导路过滑块铰点 C、方向 +X，属零偏置曲柄滑块机构。运动由通用平面约束图实时求解（曲柄绕机架铰 A 整周转，连杆长度恒定，滑块被约束在导路上），不是拍转速。同一组重复铰点取同一坐标（frame.A 取曲柄 A、rod.B 取曲柄 B、rod.C 取滑块 C），使驱动角 0 的位姿严格等于建模位姿。"
+}

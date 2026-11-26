@@ -1,0 +1,299 @@
+"""认证接口：注册、登录、当前用户、修改密码、用户管理（管理员）。
+
+- 注册默认 ``student`` 角色；教师/管理员由管理员在后台提升，避免自助提权；
+- 登录返回 JWT + 用户信息，前端把它存进 Pinia/localStorage；
+- 修改密码需要旧密码，管理员重置他人密码不需要。
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, select
+
+from app.config import settings
+from app.core.security import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    require_admin,
+    verify_password,
+)
+from app.db import get_session
+from app.models import User, UserRole
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# 登录失败限速（进程内，单机部署足够）
+# ---------------------------------------------------------------------------
+
+_login_failures: dict[str, list[float]] = {}
+_login_lock = threading.Lock()
+
+
+def _assert_login_allowed(email: str) -> None:
+    """窗口内失败次数过多则拒绝，返回 429。"""
+    now = time.time()
+    window = settings.login_lock_seconds
+    with _login_lock:
+        stamps = [t for t in _login_failures.get(email, []) if now - t < window]
+        _login_failures[email] = stamps
+        if len(stamps) >= settings.login_max_failures:
+            retry = int(window - (now - stamps[0])) + 1
+            raise HTTPException(
+                status_code=429,
+                detail=f"失败次数过多，请 {retry} 秒后再试",
+                headers={"Retry-After": str(retry)},
+            )
+
+
+def _record_failure(email: str) -> None:
+    with _login_lock:
+        _login_failures.setdefault(email, []).append(time.time())
+
+
+def _clear_failures(email: str) -> None:
+    with _login_lock:
+        _login_failures.pop(email, None)
+
+
+# 固定的假哈希：用户不存在时也跑一次 bcrypt，避免用响应时间枚举账号。
+_DUMMY_HASH = hash_password("mechmind-dummy-password-for-timing")
+
+# bcrypt 只使用前 72 字节，超长密码会被静默截断（"密"*24 与 "密"*40 等价）。
+# 这里按 UTF-8 字节数限制，而不是字符数。
+_MAX_PASSWORD_BYTES = 72
+
+
+def _check_password_bytes(value: str) -> str:
+    if len(value.encode("utf-8")) > _MAX_PASSWORD_BYTES:
+        raise ValueError(f"密码过长（UTF-8 编码后不能超过 {_MAX_PASSWORD_BYTES} 字节）")
+    return value
+
+
+# 邮箱校验用轻量正则而不是 EmailStr：内部部署常用 ``admin@mechmind.local``
+# 这类保留域名，email-validator 会直接拒绝，反而挡住正常的本地账号。
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
+
+
+class RegisterRequest(BaseModel):
+    """注册请求。"""
+
+    email: str = Field(max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+    username: str = Field(default="", max_length=60)
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        return _check_password_bytes(value)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, value: str) -> str:
+        """归一化并校验邮箱格式（统一小写，去首尾空白）。"""
+        value = value.strip().lower()
+        if not _EMAIL_RE.match(value):
+            raise ValueError("邮箱格式不正确")
+        return value
+
+
+class LoginRequest(BaseModel):
+    """登录请求。"""
+
+    email: str = Field(max_length=255)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not _EMAIL_RE.match(value):
+            raise ValueError("邮箱格式不正确")
+        return value
+
+
+class ChangePasswordRequest(BaseModel):
+    """修改密码请求。"""
+
+    old_password: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        return _check_password_bytes(value)
+
+
+class UserUpdateRequest(BaseModel):
+    """管理员更新用户（角色/启用状态/昵称）。"""
+
+    role: Optional[str] = Field(default=None, pattern="^(student|teacher|admin)$")
+    is_active: Optional[bool] = None
+    username: Optional[str] = Field(default=None, max_length=60)
+    new_password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_password(cls, value: Optional[str]) -> Optional[str]:
+        return None if value is None else _check_password_bytes(value)
+
+
+def user_payload(user: User) -> dict:
+    """用户的对外结构（绝不含 password_hash）。"""
+    return {
+        "id": user.id,
+        "email": user.email,
+        "username": user.username,
+        "role": user.role,
+        "is_active": user.is_active,
+        "avatar": user.avatar,
+        "bio": user.bio,
+        "created_at": user.created_at.isoformat() if user.created_at else None,
+    }
+
+
+@router.post("/register", summary="注册（默认学生）")
+def register(payload: RegisterRequest, session: Session = Depends(get_session)) -> dict:
+    """注册新账号并直接返回令牌，省去一次登录。"""
+    email = payload.email.strip().lower()
+    exists = session.exec(select(User).where(User.email == email)).first()
+    if exists is not None:
+        raise HTTPException(status_code=409, detail="该邮箱已注册")
+    user = User(
+        email=email,
+        username=payload.username.strip() or email.split("@")[0],
+        password_hash=hash_password(payload.password),
+        role=UserRole.STUDENT,
+    )
+    session.add(user)
+    try:
+        session.commit()
+    except IntegrityError:
+        # 并发注册同一邮箱时，先查后插会漏；这里兜住数据库唯一约束。
+        session.rollback()
+        raise HTTPException(status_code=409, detail="该邮箱已注册") from None
+    session.refresh(user)
+    return {"access_token": create_access_token(user), "token_type": "bearer", "user": user_payload(user)}
+
+
+@router.post("/login", summary="登录")
+def login(payload: LoginRequest, session: Session = Depends(get_session)) -> dict:
+    """邮箱 + 密码登录。
+
+    三重防护：失败限速（429）、用户不存在时也跑一次 bcrypt（防时序枚举）、
+    统一错误文案（不区分"无此账号"与"密码错误"）。
+    """
+    email = payload.email.strip().lower()
+    _assert_login_allowed(email)
+
+    user = session.exec(select(User).where(User.email == email)).first()
+    if user is None:
+        # 让不存在的账号也消耗一次 bcrypt，响应时间与真实账号一致。
+        verify_password(payload.password, _DUMMY_HASH)
+        _record_failure(email)
+        raise HTTPException(status_code=401, detail="邮箱或密码错误")
+    if not verify_password(payload.password, user.password_hash):
+        _record_failure(email)
+        raise HTTPException(status_code=401, detail="邮箱或密码错误")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="账号已被禁用")
+    _clear_failures(email)
+    return {"access_token": create_access_token(user), "token_type": "bearer", "user": user_payload(user)}
+
+
+@router.get("/me", summary="当前用户")
+def me(user: User = Depends(get_current_user)) -> dict:
+    """返回当前登录用户。"""
+    return user_payload(user)
+
+
+@router.post("/change-password", summary="修改密码")
+def change_password(
+    payload: ChangePasswordRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    """校验旧密码后更新。"""
+    if not verify_password(payload.old_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="原密码错误")
+    user.password_hash = hash_password(payload.new_password)
+    user.token_version += 1
+    session.add(user)
+    session.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 用户管理（管理员）
+# ---------------------------------------------------------------------------
+
+
+@router.get("/users", summary="用户列表（管理员）")
+def list_users(
+    session: Session = Depends(get_session),
+    admin: User = Depends(require_admin),
+) -> dict:
+    """管理员查看全部用户。"""
+    users = list(session.exec(select(User).order_by(User.id.asc())).all())  # type: ignore[attr-defined]
+    return {"count": len(users), "users": [user_payload(u) for u in users]}
+
+
+@router.patch("/users/{user_id}", summary="更新用户（管理员）")
+def update_user(
+    user_id: int,
+    payload: UserUpdateRequest,
+    session: Session = Depends(get_session),
+    admin: User = Depends(require_admin),
+) -> dict:
+    """改角色 / 启用停用 / 重置密码。"""
+    user = session.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if payload.role is not None and payload.role != UserRole.ADMIN:
+        admin_count = len(
+            session.exec(select(User).where(User.role == UserRole.ADMIN)).all()
+        )
+        if user.id == admin.id:
+            # 自己降级后立刻失去 /admin 权限，且没有"撤销"入口
+            raise HTTPException(status_code=400, detail="不能修改自己的角色，请让另一位管理员操作")
+        if user.role == UserRole.ADMIN and admin_count <= 1:
+            raise HTTPException(status_code=400, detail="不能降级最后一个管理员，否则将无法登录后台")
+        user.role = payload.role
+    if payload.is_active is not None:
+        if user.id == admin.id and not payload.is_active:
+            raise HTTPException(status_code=400, detail="不能禁用自己的账号")
+        if user.role == UserRole.ADMIN and not payload.is_active:
+            active_admins = len(
+                session.exec(
+                    select(User).where(
+                        User.role == UserRole.ADMIN, User.is_active == True  # noqa: E712
+                    )
+                ).all()
+            )
+            if active_admins <= 1:
+                raise HTTPException(status_code=400, detail="不能禁用最后一个可用管理员")
+        user.is_active = payload.is_active
+    if payload.username is not None:
+        user.username = payload.username
+    if payload.new_password:
+        user.password_hash = hash_password(payload.new_password)
+        user.token_version += 1
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    return user_payload(user)
+
+
+__all__ = ["router", "user_payload"]

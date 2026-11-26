@@ -1,0 +1,326 @@
+"""机理智枢：3D 教学资源接口。
+
+``manifest`` 与 ``hotspots`` 按原始 JSON 原样存取（不做结构假设），
+因为不同建模工具导出的清单字段差异很大；只校验类型必须是对象/数组，
+并对 ``status`` 做枚举约束。
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlmodel import Session, select
+
+from app.core.deps import (
+    can_edit,
+    ensure_can_edit,
+    ensure_can_view,
+    get_course_or_404,
+)
+from app.core.security import get_current_user, get_optional_user
+from app.db import get_session
+from app.models import Asset3D, AssetCategory, KnowledgePoint, MediaFile, User
+from app.models.user import UserRole, utcnow
+
+router = APIRouter()
+
+
+class Asset3DCreate(BaseModel):
+    """创建 3D 资源。"""
+
+    course_uuid: Optional[str] = None
+    kp_id: Optional[int] = None
+    category_id: Optional[int] = None
+    name: str = Field(min_length=1, max_length=255)
+    glb_path: str = Field(default="", max_length=1000)
+    manifest: dict = Field(default_factory=dict)
+    hotspots: list = Field(default_factory=list)
+    status: str = Field(default="draft", pattern="^(draft|published|archived)$")
+
+
+class Asset3DUpdate(BaseModel):
+    """更新 3D 资源（全部字段可选）。"""
+
+    name: Optional[str] = None
+    glb_path: Optional[str] = None
+    manifest: Optional[dict] = None
+    hotspots: Optional[list] = None
+    status: Optional[str] = Field(default=None, pattern="^(draft|published|archived)$")
+    kp_id: Optional[int] = None
+    category_id: Optional[int] = None
+
+
+def can_manage(asset: Asset3D, user: Optional[User]) -> bool:
+    """能否改/删这个模型。
+
+    规则：管理员可以改全部；教师只能改**自己上传**的（``owner_id == user.id``）；
+    历史数据 ``owner_id`` 为空、无法判定归属，只有管理员能动——宁可让管理员代劳，
+    也不要让任意教师改到别人的模型。
+    """
+    if user is None:
+        return False
+    if user.role == UserRole.ADMIN:
+        return True
+    return asset.owner_id is not None and asset.owner_id == user.id
+
+
+def payload(asset: Asset3D, user: Optional[User] = None) -> dict:
+    """3D 资源的对外结构。``can_edit`` 由服务端算，前端不自行推断权限。"""
+    return {
+        "id": asset.id,
+        "course_uuid": asset.course_uuid,
+        "kp_id": asset.kp_id,
+        "category_id": asset.category_id,
+        "owner_id": asset.owner_id,
+        "can_edit": can_manage(asset, user),
+        "name": asset.name,
+        "glb_path": asset.glb_path,
+        "manifest": asset.manifest or {},
+        "hotspots": asset.hotspots or [],
+        "status": asset.status,
+        "created_at": asset.created_at.isoformat() if asset.created_at else None,
+        "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
+    }
+
+
+def _validate_glb(session: Session, glb_path: str) -> None:
+    """校验 ``glb_path`` 指向一个真实存在的媒体文件（若不是 UUID 则原样放行）。
+
+    约定：``glb_path`` 填 ``MediaFile.media_uuid``（前端据此拼 ``/api/media/{uuid}``）。
+    允许填任意非 UUID 字符串是为了兼容外部 CDN 地址；但如果是 UUID 形式，
+    必须能在媒体库查到，避免存了指向不存在文件的悬空引用。
+    """
+    if not glb_path:
+        return
+    looks_like_uuid = glb_path.startswith("media_") or (
+        len(glb_path) >= 24 and "-" not in glb_path and "/" not in glb_path
+    )
+    if not looks_like_uuid:
+        return
+    media = session.exec(select(MediaFile).where(MediaFile.media_uuid == glb_path)).first()
+    if media is None:
+        raise HTTPException(status_code=422, detail=f"GLB 媒体不存在：{glb_path}")
+
+
+def _validate_category(session: Session, category_id: Optional[int]) -> None:
+    """目录必须存在（NULL 表示未分类，合法）。"""
+    if category_id is None:
+        return
+    if session.get(AssetCategory, category_id) is None:
+        raise HTTPException(status_code=404, detail="目录不存在")
+
+
+def _validate_kp(session: Session, kp_id: Optional[int], course_uuid: Optional[str]) -> None:
+    """校验知识点存在（并可选校验课程一致）。"""
+    if kp_id is None:
+        return
+    point = session.get(KnowledgePoint, kp_id)
+    if point is None:
+        raise HTTPException(status_code=404, detail="知识点不存在")
+    if course_uuid and point.course_uuid != course_uuid:
+        raise HTTPException(status_code=422, detail="知识点不属于该课程")
+
+
+@router.get("/assets3d/categories", summary="3D 资源目录树")
+def list_categories(session: Session = Depends(get_session)) -> dict:
+    """返回全部目录（含没有资产的），前端据此建树。
+
+    ``count`` 是**该目录及其所有子目录**的资产数：点顶级目录时能看出总共有几件。
+    """
+    rows = list(session.exec(select(AssetCategory)).all())
+    assets = list(session.exec(select(Asset3D.category_id)).all())
+    direct: dict[int, int] = {}
+    for category_id in assets:
+        if category_id is not None:
+            direct[category_id] = direct.get(category_id, 0) + 1
+
+    children: dict[int, list[int]] = {}
+    for row in rows:
+        if row.parent_id is not None:
+            children.setdefault(row.parent_id, []).append(row.id or 0)
+
+    def total(node_id: int) -> int:
+        return direct.get(node_id, 0) + sum(total(child) for child in children.get(node_id, []))
+
+    categories = [
+        {
+            "id": row.id,
+            "parent_id": row.parent_id,
+            "name": row.name,
+            "sort": row.sort,
+            "count": total(row.id or 0),
+        }
+        for row in rows
+    ]
+    categories.sort(key=lambda item: (item["parent_id"] is not None, item["parent_id"] or 0, item["sort"], item["id"] or 0))
+    return {
+        "count": len(categories),
+        "total_assets": len(assets),
+        "unclassified": sum(1 for a in assets if a is None),
+        "categories": categories,
+    }
+
+
+@router.get("/assets3d", summary="列出 3D 资源")
+def list_assets(
+    course_uuid: Optional[str] = Query(default=None),
+    kp_id: Optional[int] = Query(default=None),
+    include_drafts: bool = Query(default=False, description="是否包含未发布资产（仅编辑者）"),
+    session: Session = Depends(get_session),
+    user: Optional[User] = Depends(get_optional_user),
+) -> dict:
+    """按课程/知识点筛选 3D 资源。
+
+    权限：登录用户的默认视图是"只看已发布"；``include_drafts=true`` 时
+    额外返回草稿，但仅限该课程的编辑者或管理员。早期版本用
+    ``user is None`` 判断，而路由本身要求登录，导致草稿对全体学生可见；
+    不传 ``course_uuid`` 时还会返回全库资产。
+    """
+    statement = select(Asset3D)
+    if course_uuid:
+        course = get_course_or_404(session, course_uuid)
+        ensure_can_view(user, course)
+        statement = statement.where(Asset3D.course_uuid == course_uuid)
+    if kp_id is not None:
+        statement = statement.where(Asset3D.kp_id == kp_id)
+
+    rows = list(session.exec(statement.order_by(Asset3D.id.desc())).all())  # type: ignore[attr-defined]
+
+    if not include_drafts:
+        rows = [row for row in rows if row.status == "published"]
+    elif course_uuid:
+        # 课程内：能编辑这门课的人（教师本人 / 管理员）可以看到草稿
+        if not (user and can_edit(user, course)):
+            rows = [row for row in rows if row.status == "published"]
+    elif user is None:
+        rows = [row for row in rows if row.status == "published"]
+    elif user.role != UserRole.ADMIN:
+        # 全局入口没有课程上下文：教师只能看到「已发布 + 自己上传的草稿」，
+        # 不能借此看到别的教师的草稿（旧实现把教师整体排除，刚建的草稿建完就消失）。
+        rows = [
+            row
+            for row in rows
+            if row.status == "published" or row.owner_id == user.id
+        ]
+    return {"count": len(rows), "assets": [payload(row, user) for row in rows]}
+
+
+@router.post("/assets3d", summary="创建 3D 资源")
+def create_asset(
+    body: Asset3DCreate,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """写入 manifest 与 hotspots（原样存取）。"""
+    if body.course_uuid:
+        course = get_course_or_404(session, body.course_uuid)
+        ensure_can_edit(user, course)
+    else:
+        if user.role == "student":
+            raise HTTPException(status_code=403, detail="只有教师或管理员可以创建 3D 资源")
+    _validate_kp(session, body.kp_id, body.course_uuid)
+    _validate_category(session, body.category_id)
+    _validate_glb(session, body.glb_path)
+
+    asset = Asset3D(
+        course_uuid=body.course_uuid,
+        kp_id=body.kp_id,
+        category_id=body.category_id,
+        owner_id=user.id,
+        name=body.name,
+        glb_path=body.glb_path,
+        manifest=body.manifest,
+        hotspots=body.hotspots,
+        status=body.status,
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
+    session.add(asset)
+    session.commit()
+    session.refresh(asset)
+    return payload(asset, user)
+
+
+@router.get("/assets3d/{asset_id}", summary="3D 资源详情")
+def get_asset(
+    asset_id: int,
+    session: Session = Depends(get_session),
+    user: Optional[User] = Depends(get_optional_user),
+) -> dict:
+    """读取单个 3D 资源（含 manifest 与热点）。"""
+    asset = session.get(Asset3D, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="3D 资源不存在")
+    if asset.status != "published":
+        visible = False
+        if user is not None:
+            if user.role == UserRole.ADMIN:
+                visible = True
+            elif asset.course_uuid:
+                course = get_course_or_404(session, asset.course_uuid)
+                visible = can_edit(user, course)
+        if not visible:
+            raise HTTPException(status_code=404, detail="3D 资源不存在")
+    return payload(asset, user)
+
+
+@router.patch("/assets3d/{asset_id}", summary="更新 3D 资源")
+def update_asset(
+    asset_id: int,
+    body: Asset3DUpdate,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """局部更新；``manifest``/``hotspots`` 整体替换。"""
+    asset = session.get(Asset3D, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="3D 资源不存在")
+    if asset.course_uuid:
+        course = get_course_or_404(session, asset.course_uuid)
+        ensure_can_edit(user, course)
+    elif user.role == "student":
+        raise HTTPException(status_code=403, detail="只有教师或管理员可以维护 3D 资源")
+    if not can_manage(asset, user):
+        raise HTTPException(status_code=403, detail="只能修改自己上传的模型")
+
+    data = body.model_dump(exclude_unset=True)
+    if "kp_id" in data:
+        _validate_kp(session, data["kp_id"], asset.course_uuid)
+    if "category_id" in data:
+        _validate_category(session, data["category_id"])
+    if data.get("glb_path"):
+        _validate_glb(session, data["glb_path"])
+    for field, value in data.items():
+        setattr(asset, field, value)
+    asset.updated_at = utcnow()
+    session.add(asset)
+    session.commit()
+    session.refresh(asset)
+    return payload(asset, user)
+
+
+@router.delete("/assets3d/{asset_id}", summary="删除 3D 资源")
+def delete_asset(
+    asset_id: int,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """删除 3D 资源记录（GLB 文件本身走媒体接口删除）。"""
+    asset = session.get(Asset3D, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="3D 资源不存在")
+    if asset.course_uuid:
+        course = get_course_or_404(session, asset.course_uuid)
+        ensure_can_edit(user, course)
+    elif user.role == "student":
+        raise HTTPException(status_code=403, detail="只有教师或管理员可以维护 3D 资源")
+    if not can_manage(asset, user):
+        raise HTTPException(status_code=403, detail="只能删除自己上传的模型")
+    session.delete(asset)
+    session.commit()
+    return {"deleted": asset_id}
+
+
+__all__ = ["router"]

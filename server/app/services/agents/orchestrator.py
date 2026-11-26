@@ -1,0 +1,171 @@
+"""机理智枢：Agent 编排公共层。
+
+五个 Agent 共用同一套"开始运行 → 记录轨迹 → 结束落库"的生命周期，
+本模块提供三件事：
+
+1. :func:`start_run` / :func:`finish_run`：``AgentRun`` 的创建与收尾；
+2. :class:`RunContext`：一次执行的 run + trace 记录器；
+3. 提示词与消息构造的小工具，避免各 Agent 重复拼字符串。
+
+``status`` 取值：``succeeded``（正常）、``degraded``（无 LLM，模板结果）、
+``refused``（检索无依据拒答）、``failed``（异常）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from sqlmodel import Session
+
+from app.models import AgentRun
+from app.models.user import utcnow
+from app.services.trace import TraceRecorder
+
+logger = logging.getLogger(__name__)
+
+
+def start_run(
+    session: Session,
+    *,
+    user_id: int,
+    agent_type: str,
+    course_uuid: Optional[str] = None,
+    input_payload: Optional[dict] = None,
+) -> AgentRun:
+    """创建一条 ``running`` 状态的运行记录并提交（拿到自增 id）。"""
+    run = AgentRun(
+        user_id=user_id,
+        agent_type=agent_type,
+        course_uuid=course_uuid,
+        status="running",
+        input=input_payload or {},
+        started_at=utcnow(),
+    )
+    session.add(run)
+    session.commit()
+    session.refresh(run)
+    return run
+
+
+def finish_run(
+    session: Session,
+    run: AgentRun,
+    *,
+    status: str,
+    output: Optional[dict] = None,
+    citations: Optional[list] = None,
+    trace: Optional[list] = None,
+    error: Optional[str] = None,
+) -> AgentRun:
+    """结束运行：写状态、输出、引用、trace 与结束时间。"""
+    run.status = status
+    run.output = output or {}
+    run.citations = citations or []
+    run.trace = trace or []
+    run.error = error
+    run.finished_at = utcnow()
+    session.add(run)
+    session.commit()
+    session.refresh(run)
+    return run
+
+
+@dataclass
+class RunContext:
+    """一次 Agent 执行的上下文（run + trace 记录器）。"""
+
+    run: AgentRun
+    trace: TraceRecorder
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def run_id(self) -> int:
+        return int(self.run.id or 0)
+
+
+def begin(
+    session: Session,
+    *,
+    user_id: int,
+    agent_type: str,
+    course_uuid: Optional[str] = None,
+    input_payload: Optional[dict] = None,
+    queue=None,
+) -> RunContext:
+    """开始一次运行，并立即记一条 ``agent_start`` 事件。
+
+    注意：``begin`` 是同步函数——它只写一行运行记录；trace 通过可选的
+    ``asyncio.Queue`` 实时推给 SSE 消费者，Agent 主体因此保持同步，
+    不需要为流式场景维护第二套实现。
+    """
+    run = start_run(
+        session,
+        user_id=user_id,
+        agent_type=agent_type,
+        course_uuid=course_uuid,
+        input_payload=input_payload,
+    )
+    trace = TraceRecorder(agent_type, queue=queue)
+    trace.emit_sync("agent_start", f"{agent_type} 开始执行", run_id=run.id)
+    return RunContext(run=run, trace=trace)
+
+
+# ---------------------------------------------------------------------------
+# 提示词工具
+# ---------------------------------------------------------------------------
+
+
+def dumps(value: Any) -> str:
+    """稳定的 JSON 序列化，供提示词内嵌 schema / 数据。"""
+    return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+
+
+def objective_lines(objectives: list[str] | None) -> str:
+    """把学习目标列表渲染成提示词里的一行行项目符号。"""
+    if not objectives:
+        return "（未提供）"
+    return "\n".join(f"- {item}" for item in objectives)
+
+
+def profile_summary(dimensions: dict, confidence: dict) -> str:
+    """把画像渲染成提示词片段，并标出低置信度维度。"""
+    labels = {
+        "knowledge_base": "知识基础",
+        "cognitive_style": "认知风格",
+        "pace": "学习节奏",
+        "goal": "学习目标",
+        "weaknesses": "薄弱环节",
+        "interests": "兴趣方向",
+    }
+    lines: list[str] = []
+    for key, label in labels.items():
+        value = dimensions.get(key)
+        if isinstance(value, list):
+            value = "、".join(str(item) for item in value)
+        value = str(value or "").strip() or "（未采集）"
+        score = confidence.get(key, 0.0)
+        flag = "（低置信）" if float(score or 0) < 0.5 else ""
+        lines.append(f"- {label}：{value}{flag}")
+    return "\n".join(lines)
+
+
+SAFETY_RULES = (
+    "严格依据【参考资料】作答，不得编造资料之外的公式、数据、标准号或结论。\n"
+    "如果参考资料不足以支撑回答，必须明确说明无法回答。\n"
+    "所有结论必须能对应到参考资料的编号 [1]、[2]……。"
+)
+
+
+__all__ = [
+    "RunContext",
+    "SAFETY_RULES",
+    "begin",
+    "dumps",
+    "finish_run",
+    "objective_lines",
+    "profile_summary",
+    "start_run",
+]

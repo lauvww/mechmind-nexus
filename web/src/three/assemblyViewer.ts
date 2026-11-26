@@ -1,0 +1,1691 @@
+/**
+ * 通用三维装配查看器内核（与 Vue 解耦）。
+ *
+ * 只做装配查看必需的事，不引第三方查看器库：
+ * - 原样保留 GLB 节点树，零件清单从 scene graph 自动抽取；
+ * - 爆炸视图 radial / axis / custom，节点原始 position 精确可还原；
+ * - manifest motions（rotate / fixed + 公转补偿）、assembly_steps 装配演示；
+ * - 视角预设（恒按归一化显示）；
+ * - **一个** requestAnimationFrame 循环里同时算爆炸、装配 tween、运动与相机 tween。
+ *
+ * 运动复合（行星轮自转 + 随行星架公转）采用**矩阵补偿**而不是插人工父节点：
+ * 实测改父子关系会改动 GLB 层级（节点路径变化 → manifest 按名查找失效、
+ * 卸载时容易漏掉几何），而补偿只写 node.position/quaternion，层级零侵入。
+ */
+import * as THREE from 'three'
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import {
+  axisVector,
+  type AssemblyManifest,
+  type MotionSpec,
+  type Vec3,
+} from './assemblyModel'
+import {
+  buildPrimitiveModel,
+  type PrimitiveBuildResult,
+} from './primitiveModel'
+import {
+  MechanismSolver,
+  type KinematicPose,
+  type MechanismBuild,
+  type MechanismSpec,
+} from './kinematics'
+
+export type ViewPreset = 'front' | 'side' | 'top' | 'iso'
+
+export interface ViewerSnapshot {
+  explode: number
+  playing: boolean
+  nodes: Array<{
+    name: string
+    position: Vec3
+    quaternion: Vec4
+    /** 欧拉角（弧度，XYZ 序），方便验收直接比对「节点在转」 */
+    rotation: Vec3
+  }>
+}
+
+type Vec4 = [number, number, number, number]
+
+interface ExplodeUnit {
+  node: THREE.Object3D
+  name: string
+  home: THREE.Vector3
+  /** 世界方向（单位向量），加载时按 home 姿态算一次 */
+  directionWorld: THREE.Vector3
+  /** 该零件的爆炸距离（世界单位） */
+  distance: number
+  /** 当前爆炸系数 0..1 */
+  factor: number
+  /** 装配演示已回位：不再跟随滑块（否则下一步会被重新弹开） */
+  assembledDone: boolean
+  /** 父空间爆炸位移（不直接写 position，统一由 applyPositions 合成） */
+  explodeOffset: THREE.Vector3
+  /** 装配演示的 tween：从 factor 当前值到目标 */
+  tween: { from: number; to: number; start: number; duration: number } | null
+}
+
+interface MotionState {
+  spec: MotionSpec
+  node: THREE.Object3D
+  homeQuaternion: THREE.Quaternion
+  /** 父空间下的旋转轴 */
+  axis: THREE.Vector3
+  rpm: number
+  /** 公转补偿：载体当前世界矩阵相对装配姿态的增量，作用在节点装配世界位置上 */
+  orbit: {
+    carrier: THREE.Object3D
+    carrierHomeInverse: THREE.Matrix4
+    /** 显式圆心（给了就按圆心旋转，而不是跟随载体） */
+    center: THREE.Vector3 | null
+    axis: THREE.Vector3
+    rpm: number
+  } | null
+  /** 该节点在装配姿态下的世界位置（取几何中心，不是节点原点） */
+  homeWorld: THREE.Vector3
+  /** 该几何中心在父空间的位置（公转偏移的基准） */
+  homeLocalCenter: THREE.Vector3
+  /** 该节点装配姿态的父空间位置（节点 position 原值） */
+  homePosition: THREE.Vector3
+  /** 公转产生的父空间位移增量（叠加到爆炸位移上，而不是覆盖 position） */
+  orbitOffset: THREE.Vector3
+}
+
+export interface ViewerOptions {
+  onStatus?: (text: string, kind: 'info' | 'warn' | 'error') => void
+  onSelection?: (name: string, label: string) => void
+}
+
+/** 统一金属色调（无贴图材质用）：中性钢灰，避免不同 CAD 的色差 */
+const UNIFIED_METAL_COLOR = 0x9aa3ad
+
+const HIGHLIGHT_COLOR = new THREE.Color(0x2f6bff)
+const DEFAULT_EXPLODE_DISTANCE = 0.55
+const CAMERA_TWEEN_MS = 520
+const ASSEMBLY_TWEEN_MS = 640
+
+function easeInOut(t: number): number {
+  return t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2
+}
+
+function isZero(vector: THREE.Vector3): boolean {
+  return vector.lengthSq() < 1e-12
+}
+
+/** 纯坐标轴 / 网格 / 空辅助节点的名字，零件清单里过滤掉。 */
+const HELPER_NAME = /^(axis|axes|grid|helper|helpers|pivot|origin|world|rootnode|scene|sketch)$/i
+
+export class AssemblyViewer {
+  private readonly host: HTMLElement
+  private readonly options: ViewerOptions
+
+  private readonly scene: THREE.Scene
+  private readonly camera: THREE.PerspectiveCamera
+  private readonly renderer: THREE.WebGLRenderer
+  private readonly controls: OrbitControls
+  private readonly grid: THREE.GridHelper
+
+  private root: THREE.Object3D | null = null
+  private manifest: AssemblyManifest | null = null
+
+  private units = new Map<string, ExplodeUnit>()
+  private unitList: ExplodeUnit[] = []
+  private motions: MotionState[] = []
+  private assemblyQueue: string[] = []
+  private assembled = 0
+  /** 图元资产的构建结果（含归一化 scale），运动学换算用 */
+  private primitiveBuild: PrimitiveBuildResult | null = null
+  /** 构件 id → 场景节点（运动学位姿写回用） */
+  private kinematicsNodes = new Map<string, THREE.Object3D>()
+  /** 构件节点名 → 关节在构件局部坐标系的位置（场景单位；由建模位姿反推） */
+  private jointLocals = new Map<string, Map<string, THREE.Vector3>>()
+  /**
+   * 运动学解出的「纯净」位姿（不含爆炸偏移）。
+   *
+   * 必须单独存：applyPositions 若直接拿 node.position 当基准，那个值已含上一帧的
+   * 爆炸偏移，每帧再叠一次就会累加——实测参数化机构爆炸位移涨到 76.7 场景单位、
+   * 归零后残留 81.6，零件直接飞出画面。
+   */
+  private kinematicPositions = new Map<string, THREE.Vector3>()
+  /** 机构的约束图声明；有它时运动走 Newton 求解而不是固定转速 */
+  private kinematics: MechanismSpec | null = null
+  /** 持有热启动状态的求解器；每帧复用，保证同一条装配分支 */
+  private kinematicsSolver: MechanismSolver | null = null
+  /** 求解器需要的 scale / home（构件 id → 根坐标系建模位置） */
+  private kinematicsBuild: MechanismBuild | null = null
+  /** 最近一次求解失败的原因；写进状态文案，供定位「为什么不动了」 */
+  private kinematicsError: string | null = null
+
+  private highlightedMaterials: Array<{
+    material: THREE.MeshStandardMaterial
+    emissive: THREE.Color
+    intensity: number
+  }> = []
+
+  /** 用户拖动的目标值（0..1），每帧阻尼逼近 explodeCurrent。 */
+  private explodeTarget = 0
+  private explodeCurrent = 0
+  private explodeMode: 'radial' | 'axis' | 'custom' = 'radial'
+  private explodeDistanceRatio = DEFAULT_EXPLODE_DISTANCE
+  private explodeAxis: Vec3 = [0, 1, 0]
+  private explodeCustom: Record<string, { direction: Vec3; distance?: number }> = {}
+
+  private playing = false
+  private motionTime = 0
+
+  private size = { width: 1, height: 1 }
+  private readonly clock = new THREE.Clock()
+  private frameId = 0
+  private disposed = false
+  /** 加载代际：快速切换资产时，先发起的 load 不能在后者之后 adoptRoot */
+  private loadToken = 0
+
+  private camTween: {
+    from: THREE.Vector3
+    to: THREE.Vector3
+    fromTarget: THREE.Vector3
+    toTarget: THREE.Vector3
+    start: number
+  } | null = null
+
+  private resizeObserver: ResizeObserver | null = null
+
+  constructor(host: HTMLElement, options: ViewerOptions = {}) {
+    this.host = host
+    this.options = options
+    this.size = {
+      width: host.clientWidth || 640,
+      height: host.clientHeight || 460,
+    }
+
+    this.scene = new THREE.Scene()
+    this.scene.background = new THREE.Color(0xf3f4f6)
+
+    this.camera = new THREE.PerspectiveCamera(45, this.size.width / this.size.height, 0.01, 5000)
+    this.camera.position.set(2.1, 1.6, 2.6)
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+    // DPR 上限 2：高分屏 3x 渲染对装配体没有可见收益，只增功耗
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    this.renderer.setSize(this.size.width, this.size.height)
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    host.appendChild(this.renderer.domElement)
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement)
+    this.controls.enableDamping = true
+    this.controls.dampingFactor = 0.08
+    this.controls.target.set(0, 0, 0)
+
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x445066, 1.5))
+    const key = new THREE.DirectionalLight(0xffffff, 2.1)
+    key.position.set(4, 7, 5)
+    this.scene.add(key)
+    const fill = new THREE.DirectionalLight(0xdde6ff, 0.7)
+    fill.position.set(-5, 2, -4)
+    this.scene.add(fill)
+
+    this.grid = new THREE.GridHelper(10, 20, 0xd1d5db, 0xe5e7eb)
+    this.grid.position.y = -0.5
+    this.scene.add(this.grid)
+
+    this.resizeObserver = new ResizeObserver(() => this.resize())
+    this.resizeObserver.observe(host)
+
+    this.loop()
+  }
+
+  // ------------------------------------------------------------------
+  // 尺寸
+  // ------------------------------------------------------------------
+
+  private resize(): void {
+    const width = this.host.clientWidth
+    const height = this.host.clientHeight
+    if (!width || !height) return
+    this.size = { width, height }
+    this.renderer.setSize(width, height)
+    this.camera.aspect = width / height
+    this.camera.updateProjectionMatrix()
+  }
+
+  // ------------------------------------------------------------------
+  // 加载
+  // ------------------------------------------------------------------
+
+  async load(source: string, manifest: AssemblyManifest | null): Promise<void> {
+    const token = ++this.loadToken
+    this.disposeModel()
+    this.cancelCameraTween()
+    this.manifest = manifest
+    this.resetLoadState()
+
+    const buffer = await this.fetchModel(source)
+    if (token !== this.loadToken) return
+    const object = await this.parseGlb(buffer)
+    if (this.disposed || token !== this.loadToken) {
+      this.disposeObject(object)
+      return
+    }
+    this.adoptRoot(object)
+    // GLB 资产也可以带 kinematics：约束图的点由源几何实测（manifest.kinematics.points），
+    // 于是 GLB 与参数化图元走同一条通用约束求解器。
+    if (manifest?.kinematics) this.setupKinematics()
+  }
+
+  /**
+   * 从参数化图元 manifest 构建场景（不下载任何文件）。
+   *
+   * 与 GLB 路径共用 ``adoptRoot``，所以零件清单、爆炸、装配演示、取景、
+   * 视图预设全部原样可用；差别只在几何来源与运动求解（见 ``kinematics``）。
+   */
+  loadPrimitive(manifest: AssemblyManifest | null): void {
+    // 抬起代际：正在下载的 GLB 请求回来时会被 token 校验丢弃
+    this.loadToken += 1
+    this.disposeModel()
+    this.cancelCameraTween()
+    this.manifest = manifest
+    this.resetLoadState()
+
+    const spec = manifest?.primitive
+    if (!spec) throw new Error('manifest 缺少 primitive 定义')
+    const build = buildPrimitiveModel(spec)
+    if (this.disposed) {
+      this.disposeObject(build.root)
+      return
+    }
+    this.primitiveBuild = build
+    this.adoptRoot(build.root)
+    this.setupKinematics()
+  }
+
+  /**
+   * 把 manifest.kinematics 的毫米坐标 / scale / 各节点建模位姿整理成求解器输入。
+   *
+   * 两个来源共用一条路径：
+   * - 参数化图元：scale 来自 ``buildPrimitiveModel``（不是 1！最大边归一化到 1）；
+   * - GLB：scale = 1 / max(dimensions_mm)，节点位置直接取自场景。
+   *
+   * home 必须换算到**根节点坐标系**：GLB 常在场景根与零件之间夹一层包装 group，
+   * 直接拿 node.position 在包装层有缩放/平移时会把位姿算错。求解器内部统一用
+   * 根坐标系（场景单位），写回时再换回节点父空间。
+   */
+  private buildKinematics(): MechanismBuild | null {
+    const spec = this.manifest?.kinematics
+    if (!spec || !this.root) return null
+    if (!Array.isArray(spec.bodies) || !spec.bodies.length) {
+      throw new Error('kinematics.bodies 必须是非空数组')
+    }
+    const dims = this.manifest?.dimensions_mm
+    // 归一化系数来源：primitive 构建结果 → dimensions_mm 的倒数 → manifest.scale_to_unit。
+    // 最后一项是转换脚本写入的同一系数，老 manifest 只带它、没有 dimensions_mm。
+    const scale =
+      this.primitiveBuild?.scale ??
+      (dims && dims.length ? 1 / Math.max(...dims) : null) ??
+      this.manifest?.scale_to_unit ??
+      null
+    if (!scale || !Number.isFinite(scale) || scale <= 0) {
+      throw new Error(
+        '运动学缺少毫米 → 场景单位的换算：参数化资产需要 primitive，'
+        + 'GLB 资产需要 dimensions_mm 或 scale_to_unit',
+      )
+    }
+
+    this.root.updateMatrixWorld(true)
+    const home = new Map<string, THREE.Vector3>()
+    this.kinematicsNodes.clear()
+    for (const body of spec.bodies) {
+      const node = this.root.getObjectByName(body.node)
+      if (!node) {
+        throw new Error(`运动学构件「${body.id}」的节点「${body.node}」不在场景里`)
+      }
+      // getWorldPosition → root.worldToLocal：自动穿过包装 group，得到根坐标系位置
+      const world = node.getWorldPosition(new THREE.Vector3())
+      home.set(body.id, this.root.worldToLocal(world))
+      this.kinematicsNodes.set(body.id, node)
+    }
+    return { scale, home }
+  }
+
+  /**
+   * 运动学初始化：编译约束图、自由度校核、360° 可解性预扫，并按建模位姿摆好机构。
+   *
+   * 失败不静默：缺节点、点引用写错、预扫无解都会抛异常让上层显示可读原因。
+   */
+  private setupKinematics(): void {
+    const spec = this.manifest?.kinematics
+    if (!spec) return
+    const build = this.buildKinematics()
+    if (!build) return
+
+    const solver = new MechanismSolver(spec, build)
+    const dof = solver.dof()
+
+    // 自由度只做提示，不抛错：过约束（dof < 0）是正常建模；
+    // dof > 0 说明少约束，机构会乱飘，但有些教学模型故意保留冗余/欠约束。
+    if (dof.dof > 0) {
+      this.emit(
+        `机构自由度 ${dof.dof}（约束不足：${dof.unknowns} 个未知量 / ${dof.equations} 个方程）：`
+        + '运动可能不唯一，请检查 kinematics.constraints',
+        'warn',
+      )
+    }
+
+    const bad = solver.scan()
+    if (bad) {
+      throw new Error(
+        `机构 360° 预扫在 ${bad.angleDeg}°（第 ${bad.index} 个采样）失败：${bad.message}`,
+      )
+    }
+
+    // 预扫通过后才挂到查看器：失败时不应留下一个半可用的求解器
+    this.kinematics = spec
+    this.kinematicsBuild = build
+    this.kinematicsSolver = solver
+    this.applyPose(solver.restPose())
+    this.recordJointLocals()
+    this.expandFitForMotion(solver)
+  }
+
+  /**
+   * 把取景范围扩到「机构整周扫过的区域」。
+   *
+   * 装配姿态的包围盒只覆盖一个相位：双曲柄的曲柄长 100 mm、机架只有 45 mm，
+   * 转到下方时曲柄会甩到装配包围盒外近 80 mm，播放时零件直接跑出画面
+   * （实测正视视角下模型被画布下沿截断）。GLB 与参数化机构走同一条路径。
+   *
+   * 做法：每 15° 解一次位姿、把根节点包围盒并起来，再把结果并进 ``fitBox`` 与
+   * ``fitSamples``（取景只关心极值，追加 8 个角点即可），最后重算相机。
+   * 24 次求解 × 4 个零件，加载期一次，实测 < 10 ms。
+   */
+  private expandFitForMotion(solver: MechanismSolver): void {
+    if (!this.root || !solver.hasAngleDriver) return
+    const swept = new THREE.Box3()
+    const tmp = new THREE.Box3()
+    for (let angle = 0; angle < 360; angle += 15) {
+      let pose: KinematicPose
+      try {
+        pose = solver.solveAt((angle * Math.PI) / 180)
+      } catch {
+        continue
+      }
+      this.applyPose(pose)
+      tmp.setFromObject(this.root)
+      if (!tmp.isEmpty()) swept.union(tmp)
+    }
+    this.applyPose(solver.restPose())
+    if (swept.isEmpty()) return
+
+    const scale = this.root.scale.x || 1
+    const extra: number[] = []
+    for (const x of [swept.min.x, swept.max.x]) {
+      for (const y of [swept.min.y, swept.max.y]) {
+        for (const z of [swept.min.z, swept.max.z]) {
+          extra.push(x / scale, y / scale, z / scale)
+        }
+      }
+    }
+    const merged = new Float32Array((this.fitSamples?.length ?? 0) + extra.length)
+    if (this.fitSamples) merged.set(this.fitSamples, 0)
+    merged.set(extra, this.fitSamples?.length ?? 0)
+    this.fitSamples = merged
+    this.fitBox.union(swept)
+
+    // 重算取景与「复位」目标
+    this.modelCenter.copy(this.fitBox.getCenter(new THREE.Vector3()))
+    this.fitDistance = this.fitForPoints(
+      this.presetDirection('iso'), this.root.scale.x, this.modelCenter,
+    ).distance
+    this.setView('iso', false)
+    this.homeCameraPosition.copy(this.camera.position)
+    this.homeCameraTarget.copy(this.controls.target)
+  }
+
+  /**
+   * 记录各关节在构件局部坐标系里的位置（场景单位）。
+   *
+   * 建模位姿下没有旋转，故 ``jointLocal = pointScene − home``。有了它就能在任意
+   * 时刻反算关节的世界坐标：``world = node.matrixWorld · jointLocal``——用于浏览器端
+   * 核对两构件同名铰点是否重合。注意这不是运动学的输入：求解器直接读 manifest.points。
+   */
+  private recordJointLocals(): void {
+    const spec = this.kinematics
+    const build = this.kinematicsBuild
+    if (!spec || !build || !this.root) return
+    this.root.updateMatrixWorld(true)
+    this.jointLocals.clear()
+    for (const body of spec.bodies) {
+      const node = this.kinematicsNodes.get(body.id)
+      const raw = spec.points[body.id]
+      if (!node || !raw) continue
+      const map = new Map<string, THREE.Vector3>()
+      for (const [key, p] of Object.entries(raw)) {
+        const world = this.root.localToWorld(
+          new THREE.Vector3(p[0] * build.scale, p[1] * build.scale, (p[2] ?? 0) * build.scale),
+        )
+        map.set(key, node.worldToLocal(world))
+      }
+      if (map.size) this.jointLocals.set(body.node, map)
+    }
+  }
+
+  /** 把根坐标系的目标位姿写到节点父空间（穿过 GLB 包装 group / 父级缩放）。 */
+  private writeRootPose(node: THREE.Object3D, target: THREE.Vector3, rotation: number): void {
+    const root = this.root
+    if (!root) return
+    const world = root.localToWorld(target.clone())
+    const local = node.parent ? node.parent.worldToLocal(world) : world
+    node.position.copy(local)
+    // 绕 Z 的等效角：dθ 是累加量（一整圈后到 2π），渲染前折到 [-π, π]，
+    // 避免长时间播放后欧拉角数值过大损失精度；物理位姿不变。
+    node.rotation.set(0, 0, Math.atan2(Math.sin(rotation), Math.cos(rotation)))
+  }
+
+  /**
+   * 各构件关节的当前世界坐标（诊断/验收用）。
+   *
+   * 返回 ``{ 节点名: { A: [x,y,z], ... }, ... }``；没有运动学的资产返回 {}。
+   *
+   * 用 ``applyMatrix4(node.matrixWorld)`` 而不是 ``quaternion + position``：后者
+   * 会漏掉父级缩放与嵌套变换，铰点读数会系统性偏大。
+   *
+   * **这个接口验证的是「节点变换被正确写进场景图」**（例如爆炸偏移有没有污染
+   * position、父级缩放有没有跟上），它**不能**独立验证运动学解是否正确——它与
+   * 求解器的点定义共用同一套局部偏移，代数上会恒返回求解器的目标。要核对运动学，
+   * 请用与求解器无关的几何基准（例如比对两个构件上同名铰点的 mesh 世界坐标）。
+   */
+  jointWorldPositions(): Record<string, Record<string, [number, number, number]>> {
+    if (!this.root || !this.jointLocals.size) return {}
+    const out: Record<string, Record<string, [number, number, number]>> = {}
+    for (const [id, joints] of this.jointLocals) {
+      const node = this.root.getObjectByName(id)
+      if (!node) continue
+      const map: Record<string, [number, number, number]> = {}
+      for (const [key, local] of joints) {
+        const world = local.clone().applyMatrix4(node.matrixWorld)
+        map[key] = [world.x, world.y, world.z]
+      }
+      out[id] = map
+    }
+    return out
+  }
+
+  /**
+   * 把求解出的位姿写到节点上。
+   *
+   * 求解器输出的是根坐标系里的节点 position（home + 增量）和绕 Z 的 dθ；
+   * 这里只做坐标系换算。旧实现还要用「目标 − R·(关节偏移)」反算节点位置，
+   * 是因为它直接解关节坐标；增量式未知量已经把关节偏移吸收进 p(q) 了。
+   */
+  private applyPose(pose: KinematicPose): void {
+    if (!this.root) return
+    this.root.updateMatrixWorld(true)
+    for (const [bodyId, pos] of pose.position) {
+      const node = this.kinematicsNodes.get(bodyId)
+      if (!node) throw new Error(`运动学找不到构件「${bodyId}」对应的节点`)
+      this.writeRootPose(node, pos, pose.rotation.get(bodyId) ?? 0)
+      // 记下纯净位姿供 applyPositions 做爆炸基准（见 kinematicPositions 注释）
+      this.kinematicPositions.set(node.name, node.position.clone())
+    }
+    this.root.updateMatrixWorld(true)
+  }
+
+  /** 当前驱动角（度，归一化到 0..360）；没有角度驱动返回 null */
+  driverAngleDeg(): number | null {
+    return this.kinematicsSolver?.driverAngleDeg() ?? null
+  }
+
+  /**
+   * 当前驱动角（弧度，不取模）。
+   *
+   * 不取模是热启动的需要：整圈播放到 360° 时若把角度折回 0，求解器要一步跨过
+   * −2π，虽然物理位姿相同，但 dθ 会跳到另一个 2π 等价根；保持累加角度让 Newton
+   * 始终从上一帧附近出发。显示层（driverAngleDeg）再归一化到 0..360。
+   */
+  private driverAngleRad(): number | null {
+    // 角度换算只放在求解器里（``MechanismSolver.angleAt``），这里不再重算一遍——
+    // 曾经两处各写一份 ωt，一处改了另一处没改就会静默错位。
+    return this.kinematicsSolver?.angleAt(this.motionTime) ?? null
+  }
+
+  private resetLoadState(): void {
+    this.explodeTarget = 0
+    this.explodeCurrent = 0
+    this.playing = false
+    this.motionTime = 0
+    this.assembled = 0
+    this.primitiveBuild = null
+    this.kinematicsNodes.clear()
+    this.kinematics = null
+    this.kinematicsSolver = null
+    this.kinematicsBuild = null
+    this.kinematicPositions.clear()
+    this.jointLocals.clear()
+    this.kinematicsError = null
+    this.applyExplodeConfig()
+  }
+
+  /**
+   * 统一表面材质为金属。
+   *
+   * 背景：源 GLB 来自不同 CAD 导出，材质五花八门——SolidWorks 的 STL 派生件带
+   * PBR 贴图色、IGES 派生的带每个零件一种灰、还有的只有 POSITION 没法线。
+   * 学生在一门课里翻不同机构时，观感是"几个不同软件做的东西拼在一起"。
+   *
+   * 做法：只改 **MeshStandardMaterial 的 PBR 参数**（metalness/roughness/color），
+   * 不动拓扑、不换 Material 类型、不动贴图引用——这样高亮（靠 emissive）与
+   * dispose 逻辑都原样工作。gltf 侧若给了贴图（map/normalMap），保留贴图只改参数，
+   * 否则纯色金属。
+   */
+  private unifyMaterials(): void {
+    if (!this.root) return
+    // 不变量：**每个 mesh 独占自己的材质实例**。
+    //
+    // 高亮是写 ``material.emissive``，只要有两个网格共用材质，点一个零件就会连带点亮另一个；
+    // 而 GLB 完全可能让多个 primitive 共用一个 material（本库实测：无材质表时 GLTFLoader
+    // 会给所有 primitive 复用同一个 DefaultMaterial；step_to_glb 导出的圆锥齿轮也有两件
+    // 共用一个 index）。所以这里不判断"是否共享"，一律 clone —— 建立不变量比逐例判断可靠。
+    this.root.traverse((child) => {
+      const mesh = child as THREE.Mesh
+      if (!mesh.isMesh || !mesh.material) return
+      const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      // 几何没有 uv 时贴图采样点恒为 (0,0)：GLB 若"声明了 baseColorTexture 却没写 TEXCOORD_0"
+      // （本库实测：曲柄摇杆机构 6 张贴图、4 个 primitive 全无 uv），采样到的是那一颗黑色texel，
+      // 整个模型渲染成纯黑。这类贴图必须丢掉，按无贴图走统一金属色。
+      const hasUv = Boolean(mesh.geometry.getAttribute('uv'))
+      const owned = list.map((material) => {
+        const standard = material.clone() as THREE.MeshStandardMaterial
+        if (!standard.isMeshStandardMaterial) return standard
+        standard.metalness = 0.85
+        standard.roughness = 0.38
+        if (!hasUv) {
+          standard.map = null
+          standard.normalMap = null
+          standard.metalnessMap = null
+          standard.roughnessMap = null
+          standard.aoMap = null
+        }
+        // 只对"没有可用贴图"的材质统一色调：有贴图的保留原贴图（那是真实表面信息）
+        if (!standard.map && !standard.normalMap) {
+          standard.color.setHex(UNIFIED_METAL_COLOR)
+        }
+        standard.needsUpdate = true
+        return standard
+      })
+      mesh.material = Array.isArray(mesh.material) ? owned : owned[0]
+    })
+  }
+
+  private adoptRoot(object: THREE.Object3D): void {
+    this.root = object
+    object.scale.setScalar(1)
+    this.scene.add(object)
+    object.updateMatrixWorld(true)
+
+    this.unifyMaterials()
+    this.collectUnits()
+    this.collectMotions()
+    this.buildAssemblyQueue()
+    this.frameObject()
+    this.setView('iso', false)
+    // 记录首次取景，作为「复位」的目标（OrbitControls.reset 只回构造时的位置，不适用）
+    this.homeCameraPosition.copy(this.camera.position)
+    this.homeCameraTarget.copy(this.controls.target)
+    this.emit(
+      this.units.size ? `已加载模型：${this.units.size} 个零件` : '模型已加载（未识别到零件节点）',
+      'info',
+    )
+  }
+
+  private async fetchModel(path: string): Promise<ArrayBuffer> {
+    // Authorization 只发给同源请求：
+    // - blob:/data: 是本地预览，带了反而被拒；
+    // - manifest 允许外部 https:// 地址，绝不能把本站 JWT 发给第三方域。
+    const local = /^(blob:|data:)/i.test(path)
+    const sameOrigin = local || new URL(path, window.location.href).origin === window.location.origin
+    const token = local || !sameOrigin ? null : localStorage.getItem('mechmind_token')
+    const response = await fetch(path, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+    if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`.trim())
+    return await response.arrayBuffer()
+  }
+
+  private async parseGlb(buffer: ArrayBuffer): Promise<THREE.Object3D> {
+    // 动态 import：GLTFLoader 只在真正加载模型时才进主线程代码路径
+    const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js')
+    const loader = new GLTFLoader()
+    return await new Promise<THREE.Object3D>((resolve, reject) => {
+      loader.parse(
+        buffer,
+        '',
+        (gltf) => resolve(gltf.scene),
+        (error) => reject(new Error(`GLB 解析失败：${String(error?.message ?? error)}`)),
+      )
+    })
+  }
+
+  // ------------------------------------------------------------------
+  // 节点 / 清单
+  // ------------------------------------------------------------------
+
+  /** 是否属于"零件"（子树里有网格；空 group / 坐标轴 / 辅助体剔除）。 */
+  private isPartNode(node: THREE.Object3D): boolean {
+    let meshes = 0
+    node.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) meshes += 1
+    })
+    if (meshes === 0) return false
+    // 名字就是坐标轴/网格，且只挂了一个网格：当辅助体过滤，不进零件清单
+    if (HELPER_NAME.test(node.name) && meshes === 1 && node.children.every((c) => !c.children.length)) {
+      return false
+    }
+    return true
+  }
+
+  /**
+   * 零件清单：**只列顶层零件，且与爆炸 / 高亮用同一套单位**。
+   *
+   * 统一解析路径很重要——清单、爆炸、点击高亮三者必须认同一批节点，
+   * 否则会出现「清单里有、点不到」或「只炸开一半」。GLB 与参数化资产都走
+   * ``collectUnits``（见该方法的注释），所以这里不区分来源。
+   *
+   * 返回的就是场景节点名；中文名由界面用 manifest 的 label 查表显示，
+   * 这里不重复携带（否则两边不一致时该听谁的会成为隐患）。
+   */
+  partList(): string[] {
+    if (!this.root) return []
+    return this.unitList.map((unit) => unit.name)
+  }
+
+  /**
+   * 爆炸单位：
+   * 1. manifest.nodes 里点名且真实存在的节点（推荐，精确到零件）；
+   * 2. 否则取根节点下"去掉单子节点包装"后的直接子节点。
+   */
+  private collectUnits(): void {
+    this.units.clear()
+    this.unitList = []
+    if (!this.root) return
+
+    const declared = Object.keys(this.manifest?.nodes ?? {})
+    const groups: THREE.Object3D[] = []
+    const missing: string[] = []
+
+    if (declared.length) {
+      for (const name of declared) {
+        const node = this.root.getObjectByName(name)
+        if (node) groups.push(node)
+        else missing.push(name)
+      }
+    }
+    if (missing.length) {
+      // 合并成一条：一个 manifest 写错会有十几个警告，逐条弹 toast 会盖住画面
+      this.emit(`manifest.nodes 里 ${missing.length} 个节点在 GLB 中不存在：${missing.slice(0, 5).join('、')}${missing.length > 5 ? ' 等' : ''}`, 'warn')
+    }
+
+    if (!groups.length) {
+      let current: THREE.Object3D = this.root
+      // 导出器常有一层无意义包装，逐层下探到真正有多个子节点的位置
+      while (current.children.length === 1) current = current.children[0]
+      for (const child of current.children) {
+        if (this.isPartNode(child)) groups.push(child)
+      }
+      if (!groups.length && this.isPartNode(current)) groups.push(current)
+    }
+
+    const box = new THREE.Box3().setFromObject(this.root)
+    const modelCenter = box.getCenter(new THREE.Vector3())
+    const maxDim = Math.max(...box.getSize(new THREE.Vector3()).toArray()) || 1
+    const familyAxis = this.explodeAxis
+
+    const centers = groups.map((node) => {
+      const nodeBox = new THREE.Box3().setFromObject(node)
+      return nodeBox.isEmpty()
+        ? node.getWorldPosition(new THREE.Vector3())
+        : nodeBox.getCenter(new THREE.Vector3())
+    })
+
+    // 轴向爆炸：按零件中心在轴上的投影排名，沿轴"层层排开"。
+    // 只用正负号会出现"共面装配体全都往同一边飞、互相重叠"的问题（实测复现），
+    // 排名法对同轴叠放与共面排布都成立。
+    const axisRanks = new Map<number, number>()
+    if (this.explodeMode === 'axis' && groups.length > 1) {
+      const axis = new THREE.Vector3(...familyAxis)
+      const order = centers
+        .map((center, index) => ({ index, projection: center.dot(axis) }))
+        .sort((a, b) => a.projection - b.projection)
+      order.forEach((item, rank) => axisRanks.set(item.index, rank))
+    }
+
+    const missingDirection: string[] = []
+    groups.forEach((node, index) => {
+      const center = centers[index]
+      const radial = center.clone().sub(modelCenter)
+      let direction: THREE.Vector3
+      let distance = maxDim * this.explodeDistanceRatio
+      let pinned = false
+
+      if (this.explodeMode === 'custom') {
+        const custom = this.explodeCustom[node.name]
+        if (custom) {
+          direction = new THREE.Vector3(...custom.direction)
+          if (isZero(direction)) {
+            // 显式给 0,0,0 = 这个零件不参与爆炸（箱体/底板常这么配）
+            pinned = true
+            direction = radial.clone()
+            distance = 0
+          }
+          if (custom.distance != null) distance = maxDim * custom.distance
+        } else {
+          direction = radial.clone()
+          missingDirection.push(node.name)
+        }
+      } else if (this.explodeMode === 'axis' && axisRanks.size > 1) {
+        // rank 归一化到 [-0.5, 0.5]：符号决定方向，绝对值决定距离。
+        // 下限 0.55 保证"共面装配体"（轴向投影几乎相同）也能明显排开，
+        // 否则中间几件的 rank≈0，看起来像没爆炸。
+        const rank = axisRanks.get(index) ?? 0
+        const normalized = rank / (groups.length - 1) - 0.5
+        const magnitude = 0.55 + 1.1 * Math.abs(normalized) * 2
+        direction = new THREE.Vector3(...familyAxis).multiplyScalar(normalized >= 0 ? 1 : -1)
+        distance = maxDim * this.explodeDistanceRatio * magnitude
+      } else if (this.explodeMode === 'axis') {
+        direction = new THREE.Vector3(...familyAxis)
+      } else {
+        direction = radial.clone()
+      }
+
+      if (!pinned && (isZero(direction) || distance <= 0)) {
+        // 只有一个零件 / 正好在中心：沿装配长轴推出，避免原地不动
+        direction.set(...familyAxis).multiplyScalar(index % 2 === 0 ? 1 : -1)
+        distance = maxDim * this.explodeDistanceRatio
+      }
+      direction.normalize()
+
+      const home = node.position.clone()
+      this.units.set(node.name, {
+        node,
+        name: node.name,
+        home,
+        directionWorld: direction,
+        distance,
+        factor: 0,
+        assembledDone: false,
+        explodeOffset: new THREE.Vector3(),
+        tween: null,
+      })
+    })
+    if (missingDirection.length) {
+      this.emit(
+        `custom 爆炸模式缺少 ${missingDirection.length} 个零件的方向，已按径向处理：${missingDirection.slice(0, 4).join('、')}${missingDirection.length > 4 ? ' 等' : ''}`,
+        'warn',
+      )
+    }
+    this.unitList = [...this.units.values()]
+  }
+
+  private applyExplodeConfig(): void {
+    const explode = this.manifest?.explode
+    this.explodeMode = explode?.mode ?? 'radial'
+    this.explodeDistanceRatio = explode?.distance ?? DEFAULT_EXPLODE_DISTANCE
+    this.explodeAxis = explode?.direction ? axisVector(explode.direction, [0, 1, 0]) : [0, 1, 0]
+    this.explodeCustom = explode?.nodes ?? {}
+  }
+
+  /** 装配步骤：manifest 顺序 → 只保留能对上爆炸单位的。 */
+  private buildAssemblyQueue(): void {
+    const steps = this.manifest?.assembly_steps ?? []
+    this.assemblyQueue = []
+    for (const step of steps) {
+      if (this.units.has(step)) {
+        this.assemblyQueue.push(step)
+        continue
+      }
+      // 步骤可能指向一个组：映射到它的第一个爆炸单位
+      const node = this.root?.getObjectByName(step)
+      if (!node) {
+        this.emit(`未找到节点「${step}」（assembly_steps 声明）`, 'warn')
+        continue
+      }
+      let mapped = ''
+      for (const unit of this.unitList) {
+        let parent: THREE.Object3D | null = unit.node
+        while (parent) {
+          if (parent === node) {
+            mapped = unit.name
+            break
+          }
+          parent = parent.parent
+        }
+        if (mapped) break
+      }
+      if (mapped) this.assemblyQueue.push(mapped)
+      else this.emit(`装配步骤「${step}」对不上任何零件`, 'warn')
+    }
+    this.assembled = 0
+  }
+
+  // ------------------------------------------------------------------
+  // 运动
+  // ------------------------------------------------------------------
+
+  private collectMotions(): void {
+    this.motions = []
+    if (!this.root || !this.manifest) return
+    this.root.updateMatrixWorld(true)
+
+    for (const spec of this.manifest.motions) {
+      if (spec.type === 'fixed') continue
+      const node = this.root.getObjectByName(spec.node)
+      if (!node) {
+        this.emit(`未找到节点「${spec.node}」（motions 声明）`, 'warn')
+        continue
+      }
+      const axis = new THREE.Vector3(...axisVector(spec.axis ?? 'z', [0, 0, 1]))
+      const rpm = (spec.rpm ?? 0) * (spec.scale ?? 1)
+
+      let orbit: MotionState['orbit'] = null
+      const orbitSpec = spec.orbit
+      const carrierName = orbitSpec?.node ?? spec.parent
+      if (carrierName) {
+        const carrier = this.root.getObjectByName(carrierName)
+        if (!carrier) {
+          this.emit(`未找到节点「${carrierName}」（motions 公转载体）`, 'warn')
+        } else if (!this.isDescendantOf(node, carrier)) {
+          // 层级上没有父子关系：用载体世界矩阵的增量做补偿，零侵入 GLB 层级
+          const carrierRpm =
+            orbitSpec?.rpm ??
+            this.manifest.motions.find((item) => item.node === carrierName)?.rpm ??
+            0
+          orbit = {
+            carrier,
+            carrierHomeInverse: carrier.matrixWorld.clone().invert(),
+            center: orbitSpec?.center ? new THREE.Vector3(...orbitSpec.center) : null,
+            axis: new THREE.Vector3(
+              ...axisVector(orbitSpec?.axis ?? spec.axis ?? 'z', [0, 0, 1]),
+            ),
+            rpm: carrierRpm,
+          }
+        }
+      }
+
+      this.motions.push({
+        spec,
+        node,
+        homeQuaternion: node.quaternion.clone(),
+        axis,
+        rpm,
+        orbit,
+        homeWorld: this.visualCenterWorld(node),
+        homeLocalCenter: node.parent
+          ? node.parent.worldToLocal(this.visualCenterWorld(node))
+          : this.visualCenterWorld(node),
+        homePosition: node.position.clone(),
+        orbitOffset: new THREE.Vector3(),
+      })
+    }
+  }
+
+  /** 节点可见几何的世界中心（无几何时退回节点原点）。 */
+  private visualCenterWorld(node: THREE.Object3D): THREE.Vector3 {
+    const box = new THREE.Box3().setFromObject(node)
+    if (box.isEmpty()) return node.getWorldPosition(new THREE.Vector3())
+    return box.getCenter(new THREE.Vector3())
+  }
+
+  private isDescendantOf(node: THREE.Object3D, ancestor: THREE.Object3D): boolean {
+    let current: THREE.Object3D | null = node
+    while (current) {
+      if (current === ancestor) return true
+      current = current.parent
+    }
+    return false
+  }
+
+  // ------------------------------------------------------------------
+  // 相机
+  // ------------------------------------------------------------------
+
+  /** 把模型摆到视野中央：根节点保持归一化缩放，只移动相机与网格。 */
+  private frameObject(): void {
+    if (!this.root) return
+    const box = new THREE.Box3().setFromObject(this.root)
+    const center = box.getCenter(new THREE.Vector3())
+    const radius = Math.max(box.getBoundingSphere(new THREE.Sphere()).radius, 1e-3)
+    this.controls.target.copy(center)
+    this.grid.position.y = box.min.y - radius * 0.05
+    this.grid.scale.setScalar(Math.max(radius / 2, 0.4))
+    this.fitBox.copy(box)
+    this.collectFitSamples()
+    const initialFit = this.fitForPoints(this.presetDirection('iso'), this.root.scale.x, center)
+    this.fitDistance = initialFit.distance
+    this.modelCenter.copy(center)
+  }
+
+  private readonly homeCameraPosition = new THREE.Vector3()
+  private readonly homeCameraTarget = new THREE.Vector3()
+  private fitDistance = 4
+  private modelCenter = new THREE.Vector3()
+  /** 取景用包围盒；细长装配体不能用包围球估距离（会小 1.7 倍）。 */
+  private fitBox = new THREE.Box3()
+  /** 取景用顶点采样（根节点局部坐标）：包围盒的 8 个角点对齿轮这类圆盘全是空的。 */
+  private fitSamples: Float32Array | null = null
+
+  /**
+   * 采样各网格的顶点（根节点局部坐标系），用于精确取景。
+   *
+   * 为什么不用包围盒角点：齿轮是圆盘，包围盒的 8 个角点全在实体之外，
+   * 按角点贴合会让模型只占画面 1/3。按真实顶点投影才不会留大片空白。
+   * 每 400 个顶点取 1 个，上限约 3–4 千点，加载时算一次。
+   */
+  private collectFitSamples(): void {
+    if (!this.root) return
+    this.root.updateMatrixWorld(true)
+    const inverse = new THREE.Matrix4().copy(this.root.matrixWorld).invert()
+    const toLocal = new THREE.Matrix4()
+    const v = new THREE.Vector3()
+    const points: number[] = []
+    this.root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (!mesh.isMesh || !mesh.geometry) return
+      const position = mesh.geometry.getAttribute('position')
+      if (!position) return
+      toLocal.multiplyMatrices(inverse, mesh.matrixWorld)
+      const stride = Math.max(1, Math.floor(position.count / 400))
+      for (let i = 0; i < position.count; i += stride) {
+        v.fromBufferAttribute(position, i).applyMatrix4(toLocal)
+        points.push(v.x, v.y, v.z)
+      }
+    })
+    this.fitSamples = points.length >= 9 ? new Float32Array(points) : null
+  }
+
+  /**
+   * 按「顶点投影进视锥」算相机距离与需要补的居中偏移。
+   *
+   * 约束：点相对模型中心的深度 + 该点在相机竖直/水平方向的偏移 / tan(半视角) ≤ 距离。
+   * 同时统计投影上下左右极值，把视线中心挪到投影包围框正中——否则像齿轮系这种
+   * 一侧大一侧小的装配，包围盒中心并不等于画面中心，模型会整体偏右下。
+   *
+   * 相比旧的包围球公式 `r / sin(fov/2) * 1.25`：既不因细长形状放大球半径，
+   * 也不像包围盒角点那样把空角落算进去。
+   */
+  private fitForPoints(
+    direction: THREE.Vector3,
+    scale: number,
+    center: THREE.Vector3,
+    margin = 1.16,
+  ): { distance: number; offset: THREE.Vector3 } {
+    const forward = direction.clone().normalize()
+    const right = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), forward)
+    if (right.lengthSq() < 1e-8) right.set(1, 0, 0)
+    right.normalize()
+    const camUp = new THREE.Vector3().crossVectors(forward, right).normalize()
+
+    const samples = this.fitSamples
+    if (!samples || samples.length < 9) {
+      return { distance: this.fitDistanceForBox(this.fitBox, direction, margin), offset: new THREE.Vector3() }
+    }
+
+    const tanY = Math.tan((this.camera.fov * Math.PI) / 360)
+    const tanX = tanY * Math.max(this.camera.aspect, 1e-3)
+
+    // 物体空间的初值：半对角线 / tan(较小半视角)，一定装得下
+    let minX = Infinity
+    let maxX = -Infinity
+    let minY = Infinity
+    let maxY = -Infinity
+    let minZ = Infinity
+    let maxZ = -Infinity
+    for (let i = 0; i < samples.length; i += 3) {
+      const x = samples[i] * scale
+      const y = samples[i + 1] * scale
+      const z = samples[i + 2] * scale
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+      if (z < minZ) minZ = z
+      if (z > maxZ) maxZ = z
+    }
+    const halfDiag =
+      0.5 *
+      Math.hypot(maxX - minX, maxY - minY, maxZ - minZ)
+    let distance = Math.max(halfDiag / Math.min(tanY, tanX), 1e-4)
+
+    // 透视下近处放大、远处缩小：物体空间的对称不等于画面上的对称。
+    // 因此按**投影到 NDC** 的包围框迭代：把画面中心挪到投影框中心，
+    // 并把投影尺寸收敛到 1/margin（既不留大片空白，也不切边）。
+    const target = 1 / margin
+    const offset = new THREE.Vector3()
+    for (let pass = 0; pass < 10; pass += 1) {
+      let ndcMinX = Infinity
+      let ndcMaxX = -Infinity
+      let ndcMinY = Infinity
+      let ndcMaxY = -Infinity
+      for (let i = 0; i < samples.length; i += 3) {
+        const x = samples[i] * scale - center.x - offset.x
+        const y = samples[i + 1] * scale - center.y - offset.y
+        const z = samples[i + 2] * scale - center.z - offset.z
+        const depth = x * forward.x + y * forward.y + z * forward.z
+        const denom = Math.max(distance - depth, 1e-5)
+        const ndcX = (x * right.x + y * right.y + z * right.z) / (denom * tanX)
+        const ndcY = (x * camUp.x + y * camUp.y + z * camUp.z) / (denom * tanY)
+        if (ndcX < ndcMinX) ndcMinX = ndcX
+        if (ndcX > ndcMaxX) ndcMaxX = ndcX
+        if (ndcY < ndcMinY) ndcMinY = ndcY
+        if (ndcY > ndcMaxY) ndcMaxY = ndcY
+      }
+      const ndcCx = (ndcMinX + ndcMaxX) / 2
+      const ndcCy = (ndcMinY + ndcMaxY) / 2
+      const reach = Math.max((ndcMaxX - ndcMinX) / 2, (ndcMaxY - ndcMinY) / 2)
+      if (!Number.isFinite(reach) || reach < 1e-6) break
+      // 投影尺寸 ≈ 常数 / 距离，按比例一次收敛
+      const scaleFactor = reach / target
+      const converged = Math.abs(scaleFactor - 1) < 0.01 && Math.abs(ndcCx) < 0.005 && Math.abs(ndcCy) < 0.005
+      if (converged) break
+      // 先缩放再重新居中（居中量随距离同比缩放）
+      distance *= Math.min(Math.max(scaleFactor, 0.5), 2)
+      offset.add(right.clone().multiplyScalar(ndcCx * tanX * distance))
+      offset.add(camUp.clone().multiplyScalar(ndcCy * tanY * distance))
+    }
+    return { distance, offset }
+  }
+
+  /**
+   * 按包围盒 8 个角点到视锥的贴合距离算相机距离。
+   *
+   * 旧实现用包围球半径 `r / sin(fov/2) * 1.25`：球半径取半对角线，细长装配体
+   * （如 289 × 168 × 96 mm 的齿轮系）的球远大于投影轮廓，模型只占画面 1/3。
+   * 改为逐角点求「投影半宽 / tan(halfFov) + 朝向相机的深度」，取最大值。
+   */
+  private fitDistanceForBox(box: THREE.Box3, direction: THREE.Vector3, margin = 1.06): number {
+    if (box.isEmpty()) return 4
+    const center = box.getCenter(new THREE.Vector3())
+    const forward = direction.clone().normalize()
+    const right = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), forward)
+    if (right.lengthSq() < 1e-8) right.set(1, 0, 0)
+    right.normalize()
+    const camUp = new THREE.Vector3().crossVectors(forward, right).normalize()
+    const tanY = Math.tan((this.camera.fov * Math.PI) / 360)
+    const tanX = tanY * Math.max(this.camera.aspect, 1e-3)
+    const corner = new THREE.Vector3()
+    let need = 0
+    for (let i = 0; i < 8; i += 1) {
+      corner
+        .set(
+          i & 1 ? box.max.x : box.min.x,
+          i & 2 ? box.max.y : box.min.y,
+          i & 4 ? box.max.z : box.min.z,
+        )
+        .sub(center)
+      const depth = corner.dot(forward)
+      need = Math.max(
+        need,
+        depth + Math.abs(corner.dot(camUp)) / tanY,
+        depth + Math.abs(corner.dot(right)) / tanX,
+      )
+    }
+    return Math.max(need * margin, 1e-4)
+  }
+
+  private presetDirection(preset: ViewPreset): THREE.Vector3 {
+    switch (preset) {
+      case 'front':
+        return new THREE.Vector3(0, 0, 1)
+      case 'side':
+        return new THREE.Vector3(1, 0, 0)
+      case 'top':
+        return new THREE.Vector3(0, 1, 0.001)
+      default:
+        return new THREE.Vector3(0.8, 0.55, 0.9).normalize()
+    }
+  }
+
+  setView(preset: ViewPreset, animate = true): void {
+    if (!this.root) return
+    const direction = this.presetDirection(preset)
+    // 每个预设方向重新算距离与居中偏移：正视/俯视的投影轮廓与等轴视角不同，
+    // 沿用同一个距离会在一部分视角下留大片空白或切边。
+    const fit = this.fitForPoints(direction, this.root.scale.x, this.modelCenter)
+    this.fitDistance = fit.distance
+    const target = this.modelCenter.clone().add(fit.offset)
+    const position = target.clone().add(direction.multiplyScalar(this.fitDistance))
+    if (!animate) {
+      this.camera.position.copy(position)
+      this.controls.target.copy(target)
+      this.controls.update()
+      return
+    }
+    this.camTween = {
+      from: this.camera.position.clone(),
+      to: position,
+      fromTarget: this.controls.target.clone(),
+      toTarget: target,
+      start: performance.now(),
+    }
+  }
+
+  /** 复位：回到加载完成时的取景（不是 OrbitControls 的初始位置）。 */
+  resetView(): void {
+    if (!this.root) return
+    this.camTween = {
+      from: this.camera.position.clone(),
+      to: this.homeCameraPosition.clone(),
+      fromTarget: this.controls.target.clone(),
+      toTarget: this.homeCameraTarget.clone(),
+      start: performance.now(),
+    }
+  }
+
+  private cancelCameraTween(): void {
+    this.camTween = null
+  }
+
+  // ------------------------------------------------------------------
+  // 爆炸 / 装配
+  // ------------------------------------------------------------------
+
+  setExplode(value: number): void {
+    this.explodeTarget = THREE.MathUtils.clamp(value, 0, 1)
+    // 手动拖滑块即退出装配演示的"已装好"状态，避免两个来源打架
+    for (const unit of this.unitList) {
+      unit.tween = null
+      unit.assembledDone = false
+    }
+    this.assembled = 0
+  }
+
+  startAssembly(): void {
+    this.assembled = 0
+    this.explodeTarget = 1
+    for (const unit of this.unitList) {
+      unit.tween = null
+      unit.assembledDone = false
+      unit.factor = 0
+      unit.explodeOffset.set(0, 0, 0)
+    }
+    this.emit('装配演示开始：用「逐件回位」装配下一个零件', 'info')
+  }
+
+  nextAssemblyStep(): { node: string; label: string } | null {
+    if (!this.assemblyQueue.length) {
+      this.emit('manifest 未提供 assembly_steps，无法演示装配', 'warn')
+      return null
+    }
+    if (this.assembled >= this.assemblyQueue.length) {
+      this.emit('全部零件已装配完成', 'info')
+      return null
+    }
+    const name = this.assemblyQueue[this.assembled]
+    const unit = this.units.get(name)
+    if (!unit) {
+      this.emit(`未找到节点「${name}」`, 'warn')
+      return null
+    }
+    unit.tween = {
+      from: unit.factor,
+      to: 0,
+      start: performance.now(),
+      duration: ASSEMBLY_TWEEN_MS,
+    }
+    this.assembled += 1
+    this.highlight(name)
+    const labelName = this.manifest?.nodes?.[name]?.label || name
+    this.emit(`装配：${labelName}`, 'info')
+    return { node: name, label: labelName }
+  }
+
+  assemblyProgress(): { done: number; total: number } {
+    return { done: this.assembled, total: this.assemblyQueue.length }
+  }
+
+  // ------------------------------------------------------------------
+  // 运动播放
+  // ------------------------------------------------------------------
+
+  setPlaying(playing: boolean): void {
+    this.playing = playing
+    if (!playing) this.applyMotions() // 暂停时不是零角度，保留当前姿态
+  }
+
+  private applyMotions(): void {
+    if (!this.root) return
+    this.root.updateMatrixWorld(true)
+
+    // 约束图资产：按 Newton 解实时求位姿，而不是给每个零件拍一个转速
+    const solver = this.kinematicsSolver
+    if (solver) {
+      try {
+        const angle = this.driverAngleRad()
+        const pose = angle === null ? solver.solveTime(this.motionTime) : solver.solveAt(angle)
+        this.applyPose(pose)
+      } catch (error) {
+        // 不置 this.kinematicsSolver = null：那会让驱动角读数消失、机构冻结在最后有效位姿，
+        // 用户看到的是「突然不动了」而不是「杆长配错了」。这里只报错并保留上次位姿。
+        this.kinematicsError = (error as Error).message
+        this.emit(`机构求解失败：${this.kinematicsError}`, 'error')
+      }
+      return
+    }
+
+    if (!this.motions.length) return
+    const seconds = this.motionTime
+    for (const state of this.motions) {
+      const angle = (state.rpm / 60) * Math.PI * 2 * seconds
+      const quaternion = new THREE.Quaternion().setFromAxisAngle(state.axis, angle)
+      // 父空间轴：premultiply，零件绕"装配上的轴"转，而不是绕自身局部轴
+      state.node.quaternion.copy(quaternion).multiply(state.homeQuaternion)
+
+      // 公转补偿：载体世界矩阵相对装配姿态的增量，作用在节点的装配世界位置上，
+      // 再换算回父空间作为位移偏移。只写 position，不改 GLB 层级。
+      if (state.orbit && state.node.parent) {
+        const delta = new THREE.Matrix4().multiplyMatrices(
+          state.orbit.carrier.matrixWorld,
+          state.orbit.carrierHomeInverse,
+        )
+        const target = state.homeWorld.clone().applyMatrix4(delta)
+        if (state.orbit.center) {
+          // 显式圆心：直接绕轴旋转（载体本身可能不转）
+          const spinAngle = (state.orbit.rpm / 60) * Math.PI * 2 * seconds
+          const relative = target.sub(state.orbit.center)
+          relative.applyAxisAngle(state.orbit.axis, spinAngle)
+          target.copy(state.orbit.center).add(relative)
+        }
+        const local = state.node.parent.worldToLocal(target)
+        // 用"几何中心的父空间位置"作基准：GLB 可能把平移烘进顶点（节点原点在 0），
+        // 也可能放在节点 position 上，两种都要能公转。
+        state.orbitOffset.copy(local).sub(state.homeLocalCenter)
+      } else {
+        state.orbitOffset.set(0, 0, 0)
+      }
+    }
+    this.applyPositions()
+  }
+
+  /** 统一写 position：装配原位 + 爆炸位移 + 公转偏移。 */
+  private applyPositions(): void {
+    const written = new Set<THREE.Object3D>()
+    const orbitByNode = new Map<THREE.Object3D, THREE.Vector3>()
+    for (const state of this.motions) orbitByNode.set(state.node, state.orbitOffset)
+    for (const unit of this.unitList) {
+      const offset = orbitByNode.get(unit.node)
+      // 基准位置：有运动学的机构取解出的纯净位姿，其余资产取加载时的 home。
+      // 一律用 home 会让爆炸一旦触发就把机构弹回初始姿态（实测滑块 Y 偏 0.31 场景单位）；
+      // 而用 node.position 会把上一帧的爆炸偏移反复累加（实测位移涨到 76.7）。
+      const solved = this.kinematicPositions.get(unit.node.name)
+      const base = solved ?? unit.home
+      unit.node.position.set(
+        base.x + unit.explodeOffset.x + (offset?.x ?? 0),
+        base.y + unit.explodeOffset.y + (offset?.y ?? 0),
+        base.z + unit.explodeOffset.z + (offset?.z ?? 0),
+      )
+      written.add(unit.node)
+    }
+    // 只参与运动、不在爆炸单位里的节点（如运动节点本身是组）
+    for (const state of this.motions) {
+      if (written.has(state.node)) continue
+      const home = state.homePosition
+      state.node.position.set(
+        home.x + state.orbitOffset.x,
+        home.y + state.orbitOffset.y,
+        home.z + state.orbitOffset.z,
+      )
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 缩放
+  // ------------------------------------------------------------------
+
+  /**
+   * manifest 热更新（编辑 label / 爆炸方向 / 运动时不必重新下载 GLB）。
+   *
+   * 会把爆炸状态归零：节点 position 先还原到原始值，再按新配置重新采集，
+   * 避免"当前已散开的位置"被误当成 home。
+   */
+  updateManifest(manifest: AssemblyManifest | null): void {
+    if (!this.root) {
+      this.manifest = manifest
+      return
+    }
+    this.manifest = manifest
+    this.explodeTarget = 0
+    this.explodeCurrent = 0
+    this.playing = false
+    this.motionTime = 0
+    this.assembled = 0
+    for (const unit of this.unitList) {
+      unit.node.position.copy(unit.home)
+      unit.factor = 0
+      unit.assembledDone = false
+      unit.explodeOffset.set(0, 0, 0)
+      unit.tween = null
+    }
+    for (const state of this.motions) {
+      state.node.quaternion.copy(state.homeQuaternion)
+      state.node.position.copy(state.homePosition)
+    }
+    // S6：运动学状态也要复位。原来不清 kinematicPositions / 求解器，
+    // 残留的「纯净位姿」会被 applyPositions 当基准，机构跳到上一次的求解位姿而不是
+    // 装配形位。热更新可能改了 constraints / points，必须重新编译求解器。
+    this.kinematicsError = null
+    this.kinematicsSolver = null
+    this.kinematicsBuild = null
+    this.kinematics = null
+    this.kinematicsNodes.clear()
+    this.kinematicPositions.clear()
+    if (manifest?.kinematics) {
+      try {
+        this.setupKinematics()
+      } catch (error) {
+        this.kinematicsError = (error as Error).message
+        this.emit(`运动学热更新失败：${this.kinematicsError}`, 'error')
+      }
+    }
+    // 先把矩阵刷新到装配姿态，再重新采集：否则 collectUnits 用到的包围盒还是
+    // 上一次爆炸后的世界矩阵，爆炸方向会算错。缩放模式保持不变（不重置 root.scale）。
+    this.root.updateMatrixWorld(true)
+    this.applyExplodeConfig()
+    this.collectUnits()
+    this.collectMotions()
+    this.buildAssemblyQueue()
+  }
+
+  // ------------------------------------------------------------------
+  // 高亮
+  // ------------------------------------------------------------------
+
+  highlight(name: string | null): void {
+    this.clearHighlight()
+    if (!name || !this.root) {
+      this.sceneHighlighted = null
+      return
+    }
+    const node = this.root.getObjectByName(name)
+    if (!node) {
+      this.emit(`未找到节点「${name}」`, 'warn')
+      this.sceneHighlighted = null
+      return
+    }
+    if (node === this.root) {
+      // 命中 root 等于"点亮整机"，几乎总是传错了名字（空名 / 包装节点名）
+      this.emit(`高亮目标「${name}」是整个模型，已忽略`, 'warn')
+      this.sceneHighlighted = null
+      return
+    }
+    // 同一材质可能被同一零件的多个网格共用：只记一次原始 emissive，
+    // 否则第二次记下的是已经被改成高亮色的值，clearHighlight 还原不回去（实测残留蓝色）。
+    const touched = new Set<THREE.Material>()
+    node.traverse((child) => {
+      const mesh = child as THREE.Mesh
+      if (!mesh.isMesh || !mesh.material) return
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      for (const material of materials) {
+        const standard = material as THREE.MeshStandardMaterial
+        if (!standard.isMeshStandardMaterial || touched.has(standard)) continue
+        touched.add(standard)
+        this.highlightedMaterials.push({
+          material: standard,
+          emissive: standard.emissive.clone(),
+          intensity: standard.emissiveIntensity,
+        })
+        standard.emissive.copy(HIGHLIGHT_COLOR)
+        standard.emissiveIntensity = 0.45
+      }
+    })
+    this.sceneHighlighted = name
+    const label = this.manifest?.nodes?.[name]?.label || name
+    this.options.onSelection?.(name, label)
+  }
+
+  /**
+   * 高亮覆盖范围（只读，供验收"点一个零件只亮一个零件"）。
+   *
+   * 返回被点亮的网格数、网格总数，以及被点亮的顶层零件名——若该数组长度 > 1，
+   * 说明有材质被多个零件共用（``unifyMaterials`` 的材质隔离没生效）。
+   */
+  highlightStats(): { litMeshes: number; totalMeshes: number; litParts: string[] } {
+    let litMeshes = 0
+    let totalMeshes = 0
+    const litParts = new Set<string>()
+    if (!this.root) return { litMeshes, totalMeshes, litParts: [] }
+    this.root.traverse((child) => {
+      const mesh = child as THREE.Mesh
+      if (!mesh.isMesh || !mesh.material) return
+      totalMeshes += 1
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      const lit = materials.some(
+        (m) => (m as THREE.MeshStandardMaterial).emissive
+          && (m as THREE.MeshStandardMaterial).emissive.getHex() !== 0,
+      )
+      if (!lit) return
+      litMeshes += 1
+      let owner: THREE.Object3D | null = mesh
+      while (owner.parent && owner.parent !== this.root) owner = owner.parent
+      litParts.add(owner.name || '(未命名)')
+    })
+    return { litMeshes, totalMeshes, litParts: [...litParts] }
+  }
+
+  private sceneHighlighted: string | null = null
+
+  private clearHighlight(): void {
+    for (const entry of this.highlightedMaterials) {
+      entry.material.emissive.copy(entry.emissive)
+      entry.material.emissiveIntensity = entry.intensity
+    }
+    this.highlightedMaterials = []
+    this.sceneHighlighted = null
+  }
+
+  get highlightedNode(): string | null {
+    return this.sceneHighlighted
+  }
+
+  // ------------------------------------------------------------------
+  // 循环
+  // ------------------------------------------------------------------
+
+  private loop = (): void => {
+    if (this.disposed) return
+    this.frameId = requestAnimationFrame(this.loop)
+    const delta = Math.min(this.clock.getDelta(), 0.1)
+    const now = performance.now()
+
+    // 1) 爆炸值阻尼（滑块的观感，不用开第二个动画循环）
+    if (Math.abs(this.explodeCurrent - this.explodeTarget) > 0.0005) {
+      this.explodeCurrent += (this.explodeTarget - this.explodeCurrent) * Math.min(1, delta * 12)
+    } else {
+      this.explodeCurrent = this.explodeTarget
+    }
+
+    // 2) 运动时间推进
+    if (this.playing) {
+      this.motionTime += delta
+      this.applyMotions()
+    }
+
+    // 3) 每个零件的爆炸系数（含装配 tween）
+    let needsExplode = false
+    for (const unit of this.unitList) {
+      if (this.explodeCurrent !== 0) needsExplode = true
+      if (unit.tween) {
+        const progress = Math.min(1, (now - unit.tween.start) / unit.tween.duration)
+        unit.factor = unit.tween.from + (unit.tween.to - unit.tween.from) * easeInOut(progress)
+        if (progress >= 1) {
+          unit.factor = unit.tween.to
+          unit.tween = null
+          // 回位到 0 的零件锁定在原位，不再被滑块重新弹开
+          if (unit.factor === 0) unit.assembledDone = true
+        }
+        needsExplode = true
+      } else if (!unit.assembledDone && unit.factor !== this.explodeCurrent) {
+        unit.factor = this.explodeCurrent
+        needsExplode = true
+      }
+    }
+    if (needsExplode) this.applyExplode()
+
+    // 4) 相机 tween
+    if (this.camTween) {
+      const progress = Math.min(1, (now - this.camTween.start) / CAMERA_TWEEN_MS)
+      const eased = easeInOut(progress)
+      this.camera.position.lerpVectors(this.camTween.from, this.camTween.to, eased)
+      this.controls.target.lerpVectors(this.camTween.fromTarget, this.camTween.toTarget, eased)
+      if (progress >= 1) this.camTween = null
+    }
+
+    this.controls.update()
+    this.renderer.render(this.scene, this.camera)
+  }
+
+  /**
+   * 把爆炸位移写进节点 position（与公转偏移合成）。
+   *
+   * 位移方向是世界方向，必须转到节点**父空间**才能直接加到 position 上
+   * （否则父级旋转后零件会跑偏）。系数为 0 时 position 精确等于原始值。
+   */
+  private applyExplode(): void {
+    if (!this.root) return
+    this.root.updateMatrixWorld(true)
+    const parentQuaternion = new THREE.Quaternion()
+
+    for (const unit of this.unitList) {
+      const parent = unit.node.parent
+      unit.explodeOffset.set(0, 0, 0)
+      if (unit.factor > 0 && parent) {
+        // distance 是模型局部单位；方向从世界转到父空间，父级缩放会自然带动它，
+        // 所以爆炸间距始终与模型同比例。
+        parent.getWorldQuaternion(parentQuaternion)
+        const direction = unit.directionWorld
+          .clone()
+          .applyQuaternion(parentQuaternion.clone().invert())
+        direction.multiplyScalar(unit.distance * unit.factor)
+        unit.explodeOffset.copy(direction)
+      }
+    }
+    this.applyPositions()
+  }
+
+  // ------------------------------------------------------------------
+  // 快照（验收 / 调试用）
+  // ------------------------------------------------------------------
+
+  snapshot(): ViewerSnapshot {
+    const nodes: ViewerSnapshot['nodes'] = []
+    for (const unit of this.unitList) {
+      nodes.push({
+        name: unit.name,
+        position: unit.node.position.toArray() as Vec3,
+        quaternion: unit.node.quaternion.toArray() as Vec4,
+        rotation: [unit.node.rotation.x, unit.node.rotation.y, unit.node.rotation.z],
+      })
+    }
+    return {
+      explode: this.explodeCurrent,
+      playing: this.playing,
+      nodes,
+    }
+  }
+
+  /**
+   * 当前场景里各材质的 PBR 参数（只读，供验收"材质是否统一"）。
+   *
+   * 与 ``unifyMaterials`` 配套：那个方法负责统一，这个负责让人核。
+   */
+  materialInfo(): Array<{ type: string; metalness: number; roughness: number; color: string; hasMap: boolean }> {
+    const out: Array<{ type: string; metalness: number; roughness: number; color: string; hasMap: boolean }> = []
+    if (!this.root) return out
+    const seen = new Set<THREE.Material>()
+    this.root.traverse((child) => {
+      const mesh = child as THREE.Mesh
+      if (!mesh.isMesh || !mesh.material) return
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      for (const material of materials) {
+        if (!material || seen.has(material)) continue
+        seen.add(material)
+        const standard = material as THREE.MeshStandardMaterial
+        out.push({
+          type: material.type,
+          metalness: standard.metalness ?? -1,
+          roughness: standard.roughness ?? -1,
+          color: standard.color ? `#${standard.color.getHexString()}` : '',
+          hasMap: Boolean(standard.map),
+        })
+      }
+    })
+    return out
+  }
+
+  /** 供验收/诊断：Three.js 侧当前占用的 GPU 资源计数（切换模型后应回落）。 */
+  memoryInfo(): { geometries: number; textures: number; programs: number } {
+    return {
+      geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures,
+      programs: this.renderer.info.programs?.length ?? 0,
+    }
+  }
+
+  homeSnapshot(): Array<{ name: string; position: Vec3 }> {
+    return this.unitList.map((unit) => ({
+      name: unit.name,
+      position: unit.home.toArray() as Vec3,
+    }))
+  }
+
+  // ------------------------------------------------------------------
+  // 资源释放
+  // ------------------------------------------------------------------
+
+  private emit(text: string, kind: 'info' | 'warn' | 'error'): void {
+    this.options.onStatus?.(text, kind)
+  }
+
+  private disposeObject(root: THREE.Object3D): void {
+    root.traverse((node) => {
+      const mesh = node as THREE.Mesh
+      if (mesh.geometry) mesh.geometry.dispose()
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      for (const material of materials) {
+        if (!material) continue
+        for (const value of Object.values(material as unknown as Record<string, unknown>)) {
+          if (value && typeof value === 'object' && 'isTexture' in value) {
+            ;(value as THREE.Texture).dispose()
+          }
+        }
+        material.dispose()
+      }
+    })
+  }
+
+  private disposeModel(): void {
+    this.clearHighlight()
+    this.motions = []
+    this.units.clear()
+    this.unitList = []
+    this.assemblyQueue = []
+    if (this.root) {
+      this.scene.remove(this.root)
+      this.disposeObject(this.root)
+      this.root = null
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    cancelAnimationFrame(this.frameId)
+    this.resizeObserver?.disconnect()
+    this.resizeObserver = null
+    this.disposeModel()
+    this.controls.dispose()
+    this.grid.geometry.dispose()
+    const gridMaterial = this.grid.material as THREE.Material | THREE.Material[]
+    if (Array.isArray(gridMaterial)) gridMaterial.forEach((item) => item.dispose())
+    else gridMaterial.dispose()
+    this.renderer.dispose()
+    if (this.renderer.domElement.parentNode) {
+      this.renderer.domElement.parentNode.removeChild(this.renderer.domElement)
+    }
+  }
+}
