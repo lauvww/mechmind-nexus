@@ -24,6 +24,9 @@
 | LLM | 统一 Gateway：多供应商 OpenAI 兼容端点，Fernet 加密存 key，无 key 降级 |
 
 - **不引入** Redis / PostgreSQL / Celery / Docker / LangGraph / LangChain / 向量数据库。
+- Gateway 兼容性：部分 OpenAI 兼容网关（Sivan 的 step 渠道）即使请求 `stream: false`
+  也返回 `text/event-stream`。非流式路径必须能聚合 SSE（`data:` 行 → 文本 + usage），
+  不能假定 200 响应一定是 JSON；已有 `test_gateway_http.py` 的强制 SSE 用例覆盖。
 - 生产由 FastAPI 托管 `web/dist`，单端口 8000；开发时 Vite 代理 `/api`。
 - **只有一个 Python 环境**：项目根 `.venv`（后端、转换脚本、验收脚本共用）。
   脚本一律用 `.venv/bin/python` 或 `sys.executable`，不写死其他环境路径。

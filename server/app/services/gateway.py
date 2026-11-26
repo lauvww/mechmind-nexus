@@ -276,6 +276,7 @@ def _chat_payload(
         "model": model,
         "messages": messages,
         "temperature": temperature,
+        "stream": False,
     }
     if max_tokens:
         payload["max_tokens"] = max_tokens
@@ -305,6 +306,66 @@ def _client(timeout: float) -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=timeout, trust_env=settings.llm_trust_env_proxy)
 
 
+def _parse_sse_response(text: str) -> Optional[dict[str, Any]]:
+    """把服务端强制返回的 SSE 流聚合成一条非流式响应。
+
+    部分 OpenAI 兼容网关（如 Sivan 的 step 渠道）即使请求 ``stream: false``
+    也返回 ``text/event-stream``。此时逐条解析 ``data:``，把 delta 文本拼起来，
+    再组装成调用方期望的 ``choices[0].message.content`` 结构。
+    不是 SSE 时返回 None，由调用方按普通 JSON 处理。
+    """
+    if not text.lstrip().startswith("data:"):
+        return None
+
+    parts: list[str] = []
+    usage: dict[str, Any] = {}
+    model = ""
+    finish_reason: Optional[str] = None
+    saw_event = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if not data_str:
+            continue
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        saw_event = True
+        model = chunk.get("model") or model
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            message = choice.get("message") or {}
+            text_part = delta.get("content")
+            if isinstance(text_part, str) and text_part:
+                parts.append(text_part)
+            full_part = message.get("content")
+            if isinstance(full_part, str) and full_part and not parts:
+                parts.append(full_part)
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+
+    if not saw_event:
+        return None
+    return {
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "".join(parts)},
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": usage,
+    }
+
+
 async def _post_chat(
     provider: ProviderConfig, payload: dict[str, Any], timeout: float
 ) -> dict[str, Any]:
@@ -317,8 +378,11 @@ async def _post_chat(
         raise LLMCallError(f"LLM 返回 {response.status_code}: {body}")
     try:
         return response.json()
-    except ValueError as exc:
-        raise LLMCallError("LLM 返回非 JSON 响应") from exc
+    except ValueError:
+        aggregated = _parse_sse_response(response.text)
+        if aggregated is not None:
+            return aggregated
+        raise LLMCallError("LLM 返回非 JSON 响应")
 
 
 def _extract_text(data: dict[str, Any]) -> str:

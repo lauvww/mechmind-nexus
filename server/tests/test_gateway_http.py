@@ -72,6 +72,24 @@ def build_mock_app() -> FastAPI:
             }
         )
 
+    @mock.post("/v1/sse-always/chat/completions")
+    async def sse_always(request: Request):  # noqa: ANN202
+        """即使请求 stream=false 也返回 SSE（部分网关的真实行为）。"""
+        body = await request.json()
+        received["requests"].append({"headers": dict(request.headers), "body": body})
+
+        async def events() -> Iterator[bytes]:
+            for piece in ("服务端强制", "SSE", "也能解析[1]"):
+                payload = {
+                    "model": "mock-sse",
+                    "choices": [{"delta": {"content": piece}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+                }
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
     @mock.post("/v1/error/chat/completions")
     async def boom() -> JSONResponse:
         return JSONResponse({"error": "server exploded"}, status_code=500)
@@ -182,6 +200,30 @@ def test_real_http_call_sends_expected_request(
     assert request["body"]["model"] == "mock-standard"
     assert request["body"]["temperature"] == 0.3
     assert request["body"]["messages"][0]["content"] == "机械臂由哪些部分组成？"
+
+
+def test_non_stream_request_accepts_forced_sse_response(
+    session: Session, mock_server: tuple[str, FastAPI]
+):
+    """请求 stream=false 但上游返回 SSE 时，非流式调用必须聚合而不是报错。"""
+    base_url, application = mock_server
+    _provider(session, f"{base_url}/sse-always")
+
+    result = run_async(
+        gateway.generate(
+            session,
+            user_id=1,
+            messages=[{"role": "user", "content": "ping"}],
+            model_tier="standard",
+        )
+    )
+    assert result.degraded is False
+    assert result.text == "服务端强制SSE也能解析[1]"
+    assert result.prompt_tokens == 11
+    assert result.completion_tokens == 7
+
+    request = application.state.received["requests"][-1]
+    assert request["body"]["stream"] is False
 
 
 def test_real_http_usage_and_cost_persisted(
