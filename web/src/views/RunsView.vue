@@ -21,11 +21,20 @@ const detailVisible = ref(false)
 const detail = ref<AgentRun | null>(null)
 
 const AGENT_LABEL: Record<string, string> = {
-  profile: '画像',
-  resource: '资源',
-  path: '路径',
-  tutor: '辅导',
-  assess: '评估',
+  profile: '学习情况',
+  resource: '学习资源',
+  path: '学习路径',
+  tutor: '智能辅导',
+  assess: '练习测评',
+}
+
+const STATUS_TEXT: Record<string, string> = {
+  succeeded: '成功',
+  degraded: '原文摘录',
+  refused: '无法回答',
+  failed: '失败',
+  running: '处理中',
+  cancelled: '已取消',
 }
 
 onMounted(() => load())
@@ -60,6 +69,15 @@ async function open(run: AgentRun): Promise<void> {
   detailVisible.value = true
 }
 
+/** 运行原因里不展示底层术语。 */
+function readable(text: string | null | undefined): string {
+  return (text || '')
+    .replace(/知识库/g, '课程资料')
+    .replace(/检索/g, '查找')
+    .replace(/LLM/g, '智能服务')
+    .replace(/降级/g, '原文摘录')
+}
+
 function statusType(value: string): string {
   if (value === 'succeeded') return 'success'
   if (value === 'degraded') return 'warning'
@@ -72,21 +90,21 @@ function statusType(value: string): string {
   <div class="mm-page">
     <div class="mm-page-title">
       <div>
-        <h2>执行轨迹</h2>
-        <div class="mm-muted sub">每一次 Agent 运行都可追溯：检索 → LLM → 校验 → 落库</div>
+        <h2>运行记录</h2>
+        <div class="mm-muted sub">查看系统各功能的运行情况</div>
       </div>
     </div>
 
     <el-card shadow="never" class="block">
       <template #header>
         <div class="filters">
-          <el-select v-model="agentType" clearable placeholder="全部 Agent" size="small" style="width: 140px" @change="load">
+          <el-select v-model="agentType" clearable placeholder="全部功能" size="small" style="width: 140px" @change="load">
             <el-option v-for="(label, key) in AGENT_LABEL" :key="key" :label="label" :value="key" />
           </el-select>
           <el-select v-model="status" clearable placeholder="全部状态" size="small" style="width: 130px" @change="load">
             <el-option label="成功" value="succeeded" />
-            <el-option label="降级" value="degraded" />
-            <el-option label="拒答" value="refused" />
+            <el-option label="原文摘录" value="degraded" />
+            <el-option label="无法回答" value="refused" />
             <el-option label="失败" value="failed" />
           </el-select>
           <el-radio-group v-if="auth.isAdmin" v-model="scope" size="small" @change="load">
@@ -98,29 +116,29 @@ function statusType(value: string): string {
 
       <el-table v-loading="loading" :data="runs" size="small">
         <el-table-column prop="id" label="#" width="70" />
-        <el-table-column label="Agent" width="90">
+        <el-table-column label="功能" width="110">
           <template #default="{ row }">{{ AGENT_LABEL[row.agent_type] ?? row.agent_type }}</template>
         </el-table-column>
         <el-table-column label="状态" width="90">
           <template #default="{ row }">
             <el-tag size="small" :type="(statusType(row.status) as any)" effect="plain">
-              {{ row.status }}
+              {{ STATUS_TEXT[row.status] ?? row.status }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="轨迹" width="70">
+        <el-table-column label="步骤" width="70">
           <template #default="{ row }">{{ row.trace_steps ?? 0 }}</template>
         </el-table-column>
-        <el-table-column label="引用" width="70">
+        <el-table-column label="参考" width="70">
           <template #default="{ row }">{{ row.citation_count ?? 0 }}</template>
         </el-table-column>
-        <el-table-column label="Token" width="120">
+        <el-table-column label="用量" width="120">
           <template #default="{ row }">
             {{ (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0) }}
           </template>
         </el-table-column>
         <el-table-column label="错误/原因" min-width="200" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.error || '—' }}</template>
+          <template #default="{ row }">{{ readable(row.error) || '—' }}</template>
         </el-table-column>
         <el-table-column label="开始时间" width="170">
           <template #default="{ row }">{{ row.started_at ?? '—' }}</template>
@@ -137,22 +155,23 @@ function statusType(value: string): string {
       </div>
     </el-card>
 
-    <el-drawer v-model="detailVisible" title="运行详情" size="46%">
+    <el-drawer v-model="detailVisible" title="记录详情" size="46%">
       <template v-if="detail">
         <el-descriptions :column="2" border size="small" class="desc">
-          <el-descriptions-item label="运行 ID">{{ detail.id }}</el-descriptions-item>
-          <el-descriptions-item label="Agent">{{ AGENT_LABEL[detail.agent_type] ?? detail.agent_type }}</el-descriptions-item>
+          <el-descriptions-item label="编号">{{ detail.id }}</el-descriptions-item>
+          <el-descriptions-item label="功能">{{ AGENT_LABEL[detail.agent_type] ?? detail.agent_type }}</el-descriptions-item>
           <el-descriptions-item label="状态">
-            <el-tag size="small" :type="(statusType(detail.status) as any)" effect="plain">{{ detail.status }}</el-tag>
+            <el-tag size="small" :type="(statusType(detail.status) as any)" effect="plain">
+              {{ STATUS_TEXT[detail.status] ?? detail.status }}
+            </el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="课程">{{ detail.course_uuid ?? '—' }}</el-descriptions-item>
-          <el-descriptions-item label="Prompt tokens">{{ detail.prompt_tokens }}</el-descriptions-item>
-          <el-descriptions-item label="Completion tokens">{{ detail.completion_tokens }}</el-descriptions-item>
-          <el-descriptions-item label="成本 (USD)">{{ detail.cost_usd }}</el-descriptions-item>
-          <el-descriptions-item label="错误">{{ detail.error || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="输入用量">{{ detail.prompt_tokens }}</el-descriptions-item>
+          <el-descriptions-item label="输出用量">{{ detail.completion_tokens }}</el-descriptions-item>
+          <el-descriptions-item label="费用 (USD)">{{ detail.cost_usd }}</el-descriptions-item>
+          <el-descriptions-item label="错误">{{ readable(detail.error) || '—' }}</el-descriptions-item>
         </el-descriptions>
 
-        <h4>执行轨迹</h4>
+        <h4>处理过程</h4>
         <TracePanel :events="(detail.trace ?? []) as TraceEvent[]" />
 
         <h4>输入</h4>
@@ -162,7 +181,7 @@ function statusType(value: string): string {
         <pre class="mm-mono json">{{ JSON.stringify(detail.output ?? {}, null, 2) }}</pre>
 
         <template v-if="detail.citations?.length">
-          <h4>引用</h4>
+          <h4>参考内容</h4>
           <CitationList :citations="detail.citations as Citation[]" />
         </template>
       </template>

@@ -18,13 +18,13 @@ const props = defineProps<{
 
 const LABELS: Record<string, string> = {
   agent_start: '开始',
-  retrieval: '检索',
-  llm_call: 'LLM 调用',
-  validation: '校验',
+  retrieval: '查找资料',
+  llm_call: '生成内容',
+  validation: '内容检查',
   agent_end: '完成',
-  refusal: '拒答',
-  degraded: '降级',
-  error: '错误',
+  refusal: '无法回答',
+  degraded: '原文摘录',
+  error: '异常',
 }
 
 const BADGE_CLASS: Record<string, string> = {
@@ -41,6 +41,16 @@ function label(type: string): string {
   return LABELS[type] ?? type
 }
 
+/** 摘要里只保留面向使用者的说法。 */
+function summary(text: string): string {
+  return text
+    .replace(/知识库/g, '课程资料')
+    .replace(/检索/g, '查找')
+    .replace(/画像/g, '学习情况')
+    .replace(/LLM/g, '智能服务')
+    .replace(/降级/g, '原文摘录')
+}
+
 function badgeClass(type: string): string {
   return BADGE_CLASS[type] ?? ''
 }
@@ -49,15 +59,15 @@ function badgeClass(type: string): string {
 <template>
   <div class="trace-panel">
     <div class="trace-head">
-      <span>执行轨迹</span>
-      <el-tag v-if="running" size="small" type="warning" effect="plain">执行中…</el-tag>
+      <span>处理过程</span>
+      <el-tag v-if="running" size="small" type="warning" effect="plain">处理中…</el-tag>
       <el-tag v-else size="small" type="info" effect="plain">{{ items.length }} 步</el-tag>
     </div>
     <div v-if="!items.length" class="mm-muted empty">尚无轨迹</div>
     <div v-for="(event, index) in items" :key="index" class="mm-trace-item">
       <span class="mm-trace-badge" :class="badgeClass(event.type)">{{ label(event.type) }}</span>
       <div class="trace-body">
-        <div>{{ event.summary }}</div>
+        <div>{{ summary(event.summary) }}</div>
         <div class="mm-muted trace-meta">{{ event.elapsed_ms }} ms</div>
       </div>
     </div>

@@ -15,6 +15,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
@@ -110,18 +111,11 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    """登录请求。"""
+    """登录请求：identifier 为新字段，email 保留给旧客户端。"""
 
-    email: str = Field(max_length=255)
+    identifier: str = Field(default="", max_length=255)
+    email: str = Field(default="", max_length=255)
     password: str = Field(min_length=1, max_length=128)
-
-    @field_validator("email")
-    @classmethod
-    def _check_email(cls, value: str) -> str:
-        value = value.strip().lower()
-        if not _EMAIL_RE.match(value):
-            raise ValueError("邮箱格式不正确")
-        return value
 
 
 class ChangePasswordRequest(BaseModel):
@@ -171,9 +165,15 @@ def register(payload: RegisterRequest, session: Session = Depends(get_session)) 
     exists = session.exec(select(User).where(User.email == email)).first()
     if exists is not None:
         raise HTTPException(status_code=409, detail="该邮箱已注册")
+    username = payload.username.strip() or email.split("@")[0]
+    taken = session.exec(
+        select(User).where(func.lower(User.username) == username.lower())
+    ).first()
+    if taken is not None:
+        raise HTTPException(status_code=409, detail="该用户名已被使用")
     user = User(
         email=email,
-        username=payload.username.strip() or email.split("@")[0],
+        username=username,
         password_hash=hash_password(payload.password),
         role=UserRole.STUDENT,
     )
@@ -190,26 +190,39 @@ def register(payload: RegisterRequest, session: Session = Depends(get_session)) 
 
 @router.post("/login", summary="登录")
 def login(payload: LoginRequest, session: Session = Depends(get_session)) -> dict:
-    """邮箱 + 密码登录。
+    """邮箱或用户名 + 密码登录。
 
     三重防护：失败限速（429）、用户不存在时也跑一次 bcrypt（防时序枚举）、
     统一错误文案（不区分"无此账号"与"密码错误"）。
     """
-    email = payload.email.strip().lower()
-    _assert_login_allowed(email)
+    raw = (payload.identifier or payload.email).strip()
+    if not raw:
+        raise HTTPException(status_code=422, detail="请输入邮箱或用户名")
+    key = raw.lower()
+    _assert_login_allowed(key)
 
-    user = session.exec(select(User).where(User.email == email)).first()
+    if "@" in raw:
+        user = session.exec(select(User).where(func.lower(User.email) == key)).first()
+    else:
+        matches = list(
+            session.exec(select(User).where(func.lower(User.username) == key)).all()
+        )
+        if len(matches) > 1:
+            raise HTTPException(
+                status_code=409, detail="该用户名对应多个账号，请使用邮箱登录"
+            )
+        user = matches[0] if matches else None
     if user is None:
         # 让不存在的账号也消耗一次 bcrypt，响应时间与真实账号一致。
         verify_password(payload.password, _DUMMY_HASH)
-        _record_failure(email)
-        raise HTTPException(status_code=401, detail="邮箱或密码错误")
+        _record_failure(key)
+        raise HTTPException(status_code=401, detail="账号或密码错误")
     if not verify_password(payload.password, user.password_hash):
-        _record_failure(email)
-        raise HTTPException(status_code=401, detail="邮箱或密码错误")
+        _record_failure(key)
+        raise HTTPException(status_code=401, detail="账号或密码错误")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="账号已被禁用")
-    _clear_failures(email)
+    _clear_failures(key)
     return {"access_token": create_access_token(user), "token_type": "bearer", "user": user_payload(user)}
 
 
@@ -286,7 +299,15 @@ def update_user(
                 raise HTTPException(status_code=400, detail="不能禁用最后一个可用管理员")
         user.is_active = payload.is_active
     if payload.username is not None:
-        user.username = payload.username
+        username = payload.username.strip()
+        taken = session.exec(
+            select(User).where(
+                func.lower(User.username) == username.lower(), User.id != user.id
+            )
+        ).first()
+        if username and taken is not None:
+            raise HTTPException(status_code=409, detail="该用户名已被使用")
+        user.username = username
     if payload.new_password:
         user.password_hash = hash_password(payload.new_password)
         user.token_version += 1

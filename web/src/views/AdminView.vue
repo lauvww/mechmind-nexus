@@ -180,8 +180,8 @@ function cost(value: number): string {
       class="block"
       :title="
         status?.configured
-          ? `当前生效：${status.name}（来源：${status.source === 'db' ? '数据库' : '环境变量'}）`
-          : '未配置 LLM 供应商：生成类功能会走降级模板，问答会返回原文摘录'
+          ? `当前智能服务：${status.name}`
+          : '智能服务尚未配置：生成类功能会使用基础模板，问答将显示课程原文摘录'
       "
       :description="status?.configured ? status.base_url : status?.reason"
     />
@@ -189,8 +189,8 @@ function cost(value: number): string {
     <el-card shadow="never" class="block">
       <template #header>
         <div class="card-head">
-          <span>LLM 供应商</span>
-          <el-button size="small" type="primary" @click="openCreate">新增供应商</el-button>
+          <span>智能服务</span>
+          <el-button size="small" type="primary" @click="openCreate">新增服务</el-button>
         </div>
       </template>
 
@@ -225,7 +225,7 @@ function cost(value: number): string {
           </template>
         </el-table-column>
       </el-table>
-      <el-empty v-if="!loading && !providers.length" description="还没有供应商" :image-size="60" />
+      <el-empty v-if="!loading && !providers.length" description="还没有配置服务" :image-size="60" />
     </el-card>
 
     <el-card shadow="never" class="block">
@@ -247,7 +247,7 @@ function cost(value: number): string {
         </div>
         <div class="usage-stat">
           <div class="usage-value">{{ usage.totals.tokens }}</div>
-          <div class="mm-muted">总 token</div>
+          <div class="mm-muted">总用量</div>
         </div>
         <div class="usage-stat">
           <div class="usage-value">{{ cost(usage.totals.cost_usd) }}</div>
@@ -258,8 +258,8 @@ function cost(value: number): string {
       <el-table v-if="usage?.by_model.length" :data="usage.by_model" size="small" class="mt12">
         <el-table-column prop="model" label="模型" min-width="180" />
         <el-table-column prop="calls" label="调用" width="80" />
-        <el-table-column prop="prompt_tokens" label="Prompt" width="110" />
-        <el-table-column prop="completion_tokens" label="Completion" width="120" />
+        <el-table-column prop="prompt_tokens" label="输入" width="110" />
+        <el-table-column prop="completion_tokens" label="输出" width="120" />
         <el-table-column label="成本" width="110">
           <template #default="{ row }">{{ cost(row.cost_usd) }}</template>
         </el-table-column>
@@ -331,13 +331,13 @@ function cost(value: number): string {
           </el-form-item>
         </div>
         <div class="row3">
-          <el-form-item label="Embedding 模型（可选，用于向量重排）">
+          <el-form-item label="语义向量模型（可选）">
             <el-input v-model="form.embedding_model" />
           </el-form-item>
-          <el-form-item label="输入价 / 百万 token">
+          <el-form-item label="输入价格 / 百万用量">
             <el-input-number v-model="form.input_price_per_mtok" :min="0" :step="0.1" style="width: 100%" />
           </el-form-item>
-          <el-form-item label="输出价 / 百万 token">
+          <el-form-item label="输出价格 / 百万用量">
             <el-input-number v-model="form.output_price_per_mtok" :min="0" :step="0.1" style="width: 100%" />
           </el-form-item>
         </div>

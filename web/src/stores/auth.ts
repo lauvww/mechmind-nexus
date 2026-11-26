@@ -42,10 +42,10 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  async function login(email: string, password: string): Promise<void> {
+  async function login(identifier: string, password: string): Promise<void> {
     loading.value = true
     try {
-      const result = await authApi.login(email, password)
+      const result = await authApi.login(identifier, password)
       setToken(result.access_token)
       persist(result.user)
     } finally {

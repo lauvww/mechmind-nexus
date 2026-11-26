@@ -44,7 +44,7 @@ const streamMode = ref(true)
 const trace = ref<TraceEvent[]>([])
 const lastResult = ref<Resource | null>(null)
 const refusedReason = ref('')
-/** 服务端执行错误（与"知识库无依据"分开显示） */
+/** 服务端执行错误（与"资料不足"分开显示） */
 const streamError = ref('')
 const generateForm = reactive({ kp_id: null as number | null, resource_type: 'doc' })
 
@@ -66,6 +66,14 @@ const kpTitle = computed(() => {
   const kpId = generateForm.kp_id
   return points.value.find((point) => point.id === kpId)?.title ?? ''
 })
+
+/** 只保留面向教师的说明，不暴露模型、检索等实现细节。 */
+function readableReason(text: string): string {
+  if (/知识库|检索|LLM|模型|供应商|降级|无依据|索引/i.test(text)) {
+    return '课程资料不足，暂时无法生成。请补充相关课程内容或换个知识点再试。'
+  }
+  return text
+}
 
 /** 列表按关键字过滤：类型/状态走服务端筛选，关键字本地过滤标题。 */
 const visibleResources = computed(() => {
@@ -128,7 +136,7 @@ async function generate(): Promise<void> {
             pending = payload.resource
           } else if (event.event === 'refused') {
             const payload = event.data as { reason: string }
-            refusedReason.value = payload.reason
+            refusedReason.value = readableReason(payload.reason)
           } else if (event.event === 'error') {
             // 服务端执行失败 ≠ 知识库无依据：不能塞进 refusedReason 显示"已拒绝生成"
             const payload = event.data as { message: string }
@@ -142,7 +150,7 @@ async function generate(): Promise<void> {
       } else if (streamError.value) {
         ElMessage.error(`生成失败：${streamError.value}`)
       } else if (refusedReason.value) {
-        ElMessage.warning('已拒绝生成：知识库无依据')
+        ElMessage.warning('课程资料不足，暂时无法生成')
       }
     } else {
       const result = await mech.generateResource({
@@ -152,7 +160,7 @@ async function generate(): Promise<void> {
       })
       trace.value = result.trace ?? []
       if (result.refused) {
-        refusedReason.value = result.reason ?? '知识库无依据，已拒绝生成'
+        refusedReason.value = readableReason(result.reason ?? '课程资料不足，暂时无法生成')
         ElMessage.warning('已拒绝生成')
       } else if (result.resource) {
         lastResult.value = result.resource
@@ -256,7 +264,7 @@ function summaryOf(row: Resource): string {
     <div class="mm-page-title">
       <div>
         <h2>学习资源</h2>
-        <div class="mm-muted sub">检索 → 生成 → 结构校验 → 教师审核；所有内容必须带引用</div>
+        <div class="mm-muted sub">为课程准备讲义、导图、测验等学习材料</div>
       </div>
       <el-tag effect="plain" round>{{ resources.length }} 份资源</el-tag>
     </div>
@@ -286,7 +294,7 @@ function summaryOf(row: Resource): string {
         <el-select v-model="generateForm.resource_type" style="width: 150px">
           <el-option v-for="type in TYPES" :key="type.value" :label="type.label" :value="type.value" />
         </el-select>
-        <el-checkbox v-model="streamMode">流式（SSE 实时轨迹）</el-checkbox>
+        <el-checkbox v-model="streamMode">显示生成过程</el-checkbox>
         <el-button type="primary" :loading="generating" @click="generate">
           {{ generating ? '生成中…' : '生成' }}
         </el-button>
@@ -299,7 +307,7 @@ function summaryOf(row: Resource): string {
         :closable="false"
         show-icon
         class="refused"
-        title="已拒绝生成"
+        title="暂时无法生成"
         :description="refusedReason"
       />
 
@@ -314,7 +322,6 @@ function summaryOf(row: Resource): string {
             <el-tag size="small" effect="plain" :type="lastResult.status === 'approved' ? 'success' : 'info'">
               {{ STATUS_LABEL[lastResult.status] }}
             </el-tag>
-            <el-tag size="small" effect="plain">v{{ lastResult.id }}</el-tag>
           </div>
           <el-button text size="small" @click="openDetail(lastResult)">在弹窗中查看</el-button>
         </div>
@@ -325,15 +332,15 @@ function summaryOf(row: Resource): string {
           :closable="false"
           show-icon
           class="degraded-note"
-          title="本次为无 LLM 降级模式，内容为知识库原文汇编"
-          description="未配置可用的大模型供应商：系统未调用模型，以下文字直接摘自本课程知识库，并已标记 degraded。"
+          title="本次内容为课程原文摘录"
+          description="以下内容直接摘自课程资料，供备课参考。"
         />
         <el-alert
           v-if="lastResult.validation_error"
           type="error"
           :closable="false"
           show-icon
-          :title="`结构校验未通过：${lastResult.validation_error}`"
+          title="内容检查未通过，请调整后重新生成"
           class="degraded-note"
         />
 
@@ -407,11 +414,11 @@ function summaryOf(row: Resource): string {
 
           <div class="badge-row">
             <el-tag size="small" effect="plain">{{ TYPE_LABEL[row.resource_type] ?? row.resource_type }}</el-tag>
-            <el-tag v-if="row.degraded" size="small" type="warning" effect="plain">降级 · 原文汇编</el-tag>
-            <el-tag v-if="row.validation_error" size="small" type="danger" effect="plain">校验失败</el-tag>
+            <el-tag v-if="row.degraded" size="small" type="warning" effect="plain">原文摘录</el-tag>
+            <el-tag v-if="row.validation_error" size="small" type="danger" effect="plain">检查未通过</el-tag>
             <span class="mm-muted citation-count">
               <el-icon><Link /></el-icon>
-              {{ (row.citations || []).length }} 条引用
+              {{ (row.citations || []).length }} 处参考
             </span>
           </div>
 
@@ -458,9 +465,8 @@ function summaryOf(row: Resource): string {
       <template v-if="detail">
         <div class="detail-meta">
           <el-tag size="small" effect="plain">{{ STATUS_LABEL[detail.status] }}</el-tag>
-          <el-tag v-if="detail.degraded" size="small" type="warning" effect="plain">降级生成</el-tag>
-          <el-tag v-if="detail.validation_error" size="small" type="danger" effect="plain">校验失败</el-tag>
-          <span class="mm-muted">资源 #{{ detail.id }}</span>
+          <el-tag v-if="detail.degraded" size="small" type="warning" effect="plain">原文摘录</el-tag>
+          <el-tag v-if="detail.validation_error" size="small" type="danger" effect="plain">检查未通过</el-tag>
           <span v-if="detail.review_note" class="mm-muted">审核意见：{{ detail.review_note }}</span>
         </div>
 
@@ -470,15 +476,15 @@ function summaryOf(row: Resource): string {
           :closable="false"
           show-icon
           class="degraded-note"
-          title="本次为无 LLM 降级模式，内容为知识库原文汇编"
-          description="未配置可用的大模型供应商：系统未调用模型，以下文字直接摘自本课程知识库，并已标记 degraded。"
+          title="本次内容为课程原文摘录"
+          description="以下内容直接摘自课程资料，供备课参考。"
         />
         <el-alert
           v-if="detail.validation_error"
           type="error"
           :closable="false"
           show-icon
-          :title="`结构校验未通过：${detail.validation_error}`"
+          title="内容检查未通过，请调整后重新生成"
           class="degraded-note"
         />
 

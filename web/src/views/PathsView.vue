@@ -50,10 +50,10 @@ async function generate(): Promise<void> {
   try {
     const result = await mech.generatePath(courseUuid.value, goal.value)
     if (result.reason) {
-      reason.value = result.reason
-      ElMessage.warning(result.reason)
+      reason.value = readableReason(result.reason)
+      ElMessage.warning(reason.value)
     } else {
-      ElMessage.success(result.degraded ? '已生成规则路径（AI 未配置）' : '路径已生成')
+      ElMessage.success('学习路径已生成')
     }
     await load()
   } finally {
@@ -84,6 +84,14 @@ const ACTION_TYPE: Record<string, string> = {
   review: 'warning',
   assess: 'danger',
 }
+
+/** 失败原因里不展示模型、检索等实现细节。 */
+function readableReason(text: string): string {
+  if (/LLM|模型|知识库|检索|画像|降级|规则|索引/i.test(text)) {
+    return '暂时无法生成个性化路径，请稍后重试，或先补充学习情况。'
+  }
+  return text
+}
 </script>
 
 <template>
@@ -91,7 +99,7 @@ const ACTION_TYPE: Record<string, string> = {
     <div class="mm-page-title">
       <div>
         <h2>学习路径</h2>
-        <div class="mm-muted sub">依据六维画像与知识点掌握度排序，可逐步完成</div>
+        <div class="mm-muted sub">根据你的学习情况和知识点掌握程度安排学习顺序</div>
       </div>
     </div>
 
@@ -128,7 +136,6 @@ const ACTION_TYPE: Record<string, string> = {
           </div>
         </div>
         <div class="tags">
-          <el-tag v-if="path.degraded" size="small" type="warning" effect="plain">规则规划（AI 未配置）</el-tag>
           <el-tag size="small" effect="plain">{{ pathStatusLabel(path.status) }}</el-tag>
           <span class="mm-muted">共 {{ path.total_steps }} 步，已完成 {{ path.completed_steps }} 步</span>
         </div>

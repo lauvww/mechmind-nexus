@@ -135,7 +135,7 @@ const scoreText = computed(() => {
     <div class="mm-page-title">
       <div>
         <h2>练习测评</h2>
-        <div class="mm-muted sub">提交后自动批改，并按知识点更新掌握度（指数滑动平均）</div>
+        <div class="mm-muted sub">提交后自动批改，并根据答题情况更新知识点掌握度</div>
       </div>
     </div>
 
@@ -165,7 +165,7 @@ const scoreText = computed(() => {
             <div class="quiz-title">{{ quiz.title }}</div>
             <div class="mm-muted quiz-meta">
               {{ (quiz.content?.questions ?? []).length }} 题
-              <span v-if="quiz.degraded">· 降级生成</span>
+              <span v-if="quiz.degraded">· 基础练习</span>
             </div>
           </div>
         </el-card>
@@ -213,7 +213,7 @@ const scoreText = computed(() => {
               <div class="quiz-header">
                 <span>{{ selected.title }}</span>
                 <el-tag v-if="selected.degraded" size="small" type="warning" effect="plain">
-                  降级生成
+                  基础练习
                 </el-tag>
               </div>
             </template>
@@ -279,7 +279,7 @@ const scoreText = computed(() => {
               <span v-if="result" class="result-summary">
                 得分 {{ scoreText }}（{{ (result.score * 100).toFixed(0) }}%）
                 <el-tag v-if="result.degraded" size="small" type="warning" effect="plain" class="ml8">
-                  部分题降级评分
+                  部分题目为参考评分
                 </el-tag>
               </span>
             </div>
@@ -320,7 +320,7 @@ const scoreText = computed(() => {
         <div class="mm-muted detail-summary">
           得分 {{ (attemptDetail.score * 100).toFixed(0) }}% · 答对 {{ attemptDetail.correct }} 题
           <el-tag v-if="attemptDetail.degraded" size="small" type="warning" effect="plain" class="ml8">
-            含降级评分
+            含参考评分
           </el-tag>
         </div>
         <div v-for="row in attemptDetail.details" :key="row.quiz_item_id" class="detail-row">

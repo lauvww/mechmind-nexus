@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 课程列表：学生看已发布课程，教师/管理员额外看到自己的草稿并可以新建。 */
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as api from '@/api/courses'
@@ -48,12 +48,25 @@ const STATUS_TEXT: Record<string, string> = {
   published: '已发布',
   archived: '已归档',
 }
+
+const courseCount = computed(() => store.courses.length)
+
+/** 书脊配色按课程顺序轮换，避免每本书都一个颜色。 */
+const TONES = ['navy', 'brick', 'forest', 'ochre', 'slate', 'teal', 'wine']
+function tone(index: number): string {
+  return TONES[index % TONES.length]
+}
 </script>
 
 <template>
   <div class="mm-page">
     <div class="mm-page-title">
-      <h2>课程</h2>
+      <div>
+        <h2>课程</h2>
+        <div class="mm-muted sub">
+          {{ courseCount ? `共 ${courseCount} 门课程，选择一本开始学习` : '选择一本课程开始学习' }}
+        </div>
+      </div>
       <el-button v-if="auth.isTeacher" type="primary" @click="dialogVisible = true">
         <el-icon><Plus /></el-icon>新建课程
       </el-button>
@@ -67,21 +80,40 @@ const STATUS_TEXT: Record<string, string> = {
       </el-button>
     </el-empty>
 
-    <div v-else class="grid">
-      <div v-for="course in store.courses" :key="course.course_uuid" class="course-card" @click="open(course)">
-        <div class="course-head">
-          <span class="course-title">{{ course.title }}</span>
-          <el-tag
-            size="small"
-            :type="course.status === 'published' ? 'success' : course.status === 'draft' ? 'info' : 'warning'"
-            effect="plain"
-          >
-            {{ STATUS_TEXT[course.status] ?? course.status }}
-          </el-tag>
+    <div v-else class="shelf">
+      <article
+        v-for="(course, index) in store.courses"
+        :key="course.course_uuid"
+        class="book"
+        :class="`tone-${tone(index)}`"
+        role="button"
+        tabindex="0"
+        :aria-label="`打开课程：${course.title}`"
+        @click="open(course)"
+        @keydown.enter="open(course)"
+        @keydown.space.prevent="open(course)"
+      >
+        <div class="book-cover">
+          <div class="book-top">
+            <span class="book-series">机械类专业课程</span>
+            <span
+              v-if="course.status !== 'published'"
+              class="book-state"
+            >{{ STATUS_TEXT[course.status] ?? course.status }}</span>
+          </div>
+
+          <h3 class="book-title" :class="{ 'is-long': course.title.length >= 8 }">
+            {{ course.title }}
+          </h3>
+          <span class="book-rule" />
+          <p class="book-desc">{{ course.description || '课程内容正在整理中。' }}</p>
+
+          <div class="book-footer">
+            <span class="book-mark">机理智枢</span>
+            <span class="book-open">翻开课程 <span aria-hidden="true">→</span></span>
+          </div>
         </div>
-        <p class="mm-muted desc">{{ course.description || '暂无简介' }}</p>
-        <div class="mm-muted meta mm-mono">{{ course.course_uuid }}</div>
-      </div>
+      </article>
     </div>
 
     <el-dialog v-model="dialogVisible" title="新建课程" width="520px">
@@ -108,49 +140,224 @@ const STATUS_TEXT: Record<string, string> = {
 </template>
 
 <style scoped>
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 14px;
-}
-
-.course-card {
-  background: #fff;
-  border: 1px solid var(--mm-border);
-  border-radius: var(--mm-radius);
-  padding: 16px;
-  cursor: pointer;
-  transition: 0.15s;
-}
-
-.course-card:hover {
-  border-color: var(--mm-primary);
-  box-shadow: 0 6px 20px rgba(31, 111, 235, 0.1);
-  transform: translateY(-1px);
-}
-
-.course-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.course-title {
-  font-weight: 600;
-  font-size: 15px;
-}
-
-.desc {
-  margin: 8px 0;
+.sub {
   font-size: 13px;
+  margin-top: 4px;
+}
+
+.shelf {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 26px 20px;
+  padding: 12px 6px 34px;
+}
+
+.book {
+  position: relative;
+  flex: 0 0 196px;
+  width: 196px;
+  aspect-ratio: 0.69;
+  min-height: 268px;
+  border-radius: 3px 10px 10px 3px;
+  cursor: pointer;
+  overflow: hidden;
+  box-shadow:
+    7px 10px 20px rgba(15, 23, 42, 0.18),
+    1px 0 0 rgba(255, 255, 255, 0.28) inset;
+  transition: transform 0.22s ease, box-shadow 0.22s ease;
+  outline: none;
+}
+
+.book:hover,
+.book:focus-visible {
+  transform: translateY(-6px) rotate(-0.8deg);
+  box-shadow:
+    10px 16px 30px rgba(15, 23, 42, 0.24),
+    1px 0 0 rgba(255, 255, 255, 0.28) inset;
+}
+
+/* 书脊 */
+.book::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 15px;
+  z-index: 2;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.28),
+    rgba(255, 255, 255, 0.13) 55%,
+    rgba(0, 0, 0, 0.18)
+  );
+  border-right: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+/* 书口（纸张边缘） */
+.book::after {
+  content: '';
+  position: absolute;
+  inset: 3px 0 3px auto;
+  width: 7px;
+  z-index: 2;
+  border-radius: 0 7px 7px 0;
+  background: repeating-linear-gradient(
+    180deg,
+    #f4efe4 0 2px,
+    #fffdf8 2px 3px
+  );
+  box-shadow: -2px 0 4px rgba(0, 0, 0, 0.16) inset;
+}
+
+.book-cover {
+  position: relative;
+  height: 100%;
+  padding: 20px 20px 16px 31px;
+  display: flex;
+  flex-direction: column;
+  color: #f8fafc;
+}
+
+.book-cover::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(120deg, rgba(255, 255, 255, 0.13), transparent 38%),
+    linear-gradient(0deg, rgba(0, 0, 0, 0.16), transparent 42%);
+}
+
+.book-top {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.book-series {
+  font-size: 9px;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.book-state {
+  font-size: 10px;
+  letter-spacing: 1px;
+  padding: 2px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  border-radius: 3px;
+  color: rgba(255, 255, 255, 0.82);
+  white-space: nowrap;
+}
+
+.book-title {
+  position: relative;
+  margin: 24px 0 0;
+  font-family: 'Noto Serif SC', 'Songti SC', SimSun, serif;
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.5px;
+  overflow-wrap: anywhere;
+}
+
+.book-title.is-long {
+  font-size: 16.5px;
+  letter-spacing: 0;
+}
+
+.book-rule {
+  position: relative;
+  display: block;
+  width: 30px;
+  height: 2px;
+  margin: 12px 0;
+  background: rgba(255, 255, 255, 0.5);
+}
+
+.book-desc {
+  position: relative;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.75;
+  color: rgba(255, 255, 255, 0.75);
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 5;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
-.meta {
-  font-size: 11px;
+.book-footer {
+  position: relative;
+  margin-top: auto;
+  padding-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.58);
+}
+
+.book-mark {
+  letter-spacing: 1px;
+}
+
+.book-open {
+  opacity: 0;
+  transform: translateX(-3px);
+  transition: 0.2s ease;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.book:hover .book-open,
+.book:focus-visible .book-open {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+/* 书封配色 */
+.tone-navy .book-cover {
+  background: linear-gradient(145deg, #1b2f4a 0%, #2f557b 100%);
+}
+.tone-brick .book-cover {
+  background: linear-gradient(145deg, #5b2a23 0%, #8b4a37 100%);
+}
+.tone-forest .book-cover {
+  background: linear-gradient(145deg, #1f3b32 0%, #3d6554 100%);
+}
+.tone-ochre .book-cover {
+  background: linear-gradient(145deg, #5a431c 0%, #8f6b2d 100%);
+}
+.tone-slate .book-cover {
+  background: linear-gradient(145deg, #2b3440 0%, #4b5b6e 100%);
+}
+.tone-teal .book-cover {
+  background: linear-gradient(145deg, #173f45 0%, #2b6f72 100%);
+}
+.tone-wine .book-cover {
+  background: linear-gradient(145deg, #4a1f35 0%, #7a3a52 100%);
+}
+
+@media (max-width: 900px) {
+  .shelf {
+    gap: 18px 14px;
+  }
+  .book {
+    flex-basis: 160px;
+    width: 160px;
+    min-height: 230px;
+  }
+  .book-title {
+    font-size: 17px;
+    margin-top: 18px;
+  }
+  .book-desc {
+    -webkit-line-clamp: 4;
+  }
 }
 </style>

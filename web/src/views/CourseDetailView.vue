@@ -64,11 +64,11 @@ async function load(): Promise<void> {
 }
 
 const entries = computed(() => [
-  { title: '知识库', desc: '上传资料、分块索引、检索预览', path: 'knowledge', icon: 'Files', teacherOnly: true },
-  { title: '学习资源', desc: '生成 / 审核五类资源（讲义、导图、测验…）', path: 'resources', icon: 'Reading', teacherOnly: false },
-  { title: '学习路径', desc: '按画像与掌握度自动规划', path: 'paths', icon: 'Guide', teacherOnly: false },
-  { title: '智能辅导', desc: '基于知识库问答，无依据会拒答', path: 'tutor', icon: 'ChatDotRound', teacherOnly: false },
-  { title: '练习测评', desc: '作答、批改、掌握度与薄弱点', path: 'assess', icon: 'EditPen', teacherOnly: false },
+  { title: '课程资料', desc: '上传与管理课程讲义、资料', path: 'knowledge', icon: 'Files', teacherOnly: true },
+  { title: '学习资源', desc: '讲义、导图、测验等学习材料', path: 'resources', icon: 'Reading', teacherOnly: false },
+  { title: '学习路径', desc: '按学习情况安排学习顺序', path: 'paths', icon: 'Guide', teacherOnly: false },
+  { title: '智能辅导', desc: '围绕课程内容随时提问', path: 'tutor', icon: 'ChatDotRound', teacherOnly: false },
+  { title: '练习测评', desc: '随堂练习、批改与薄弱点分析', path: 'assess', icon: 'EditPen', teacherOnly: false },
 ])
 
 const visibleEntries = computed(() =>
@@ -189,6 +189,12 @@ function go(path: string): void {
 
 const DIFFICULTY: Record<string, string> = { easy: '入门', medium: '进阶', hard: '挑战' }
 
+/** 章节标题里如果已经带「第 N 章」，显示时去掉，避免和序号重复。 */
+function chapterLabel(chapter: { order_index: number; title: string }): string {
+  const title = chapter.title.replace(/^第\s*\d+\s*章[\s·、:：-]*/, '').trim()
+  return `第 ${chapter.order_index} 章 · ${title || chapter.title}`
+}
+
 /** 内容块：只展示 visible 的；markdown 走 MarkdownView，其他类型给明确占位。 */
 const visibleBlocks = computed<ContentBlock[]>(() =>
   (detail.value?.content_blocks ?? []).filter((block) => block.visible),
@@ -200,7 +206,7 @@ const chapterName = computed(() => {
     map.set(chapter.id, chapter.title)
   }
   return (chapterId: number | null): string =>
-    chapterId === null ? '课程级内容' : (map.get(chapterId) ?? '未归章')
+    chapterId === null ? '课程公共内容' : (map.get(chapterId) ?? '其他内容')
 })
 
 function blockText(block: ContentBlock): string {
@@ -238,14 +244,13 @@ function blockText(block: ContentBlock): string {
 
       <div v-if="visibleBlocks.length" class="section-head">
         <h3>课程内容</h3>
-        <span class="mm-muted">{{ visibleBlocks.length }} 个内容块</span>
+        <span class="mm-muted">{{ visibleBlocks.length }} 篇内容</span>
       </div>
 
       <div v-if="visibleBlocks.length" class="blocks">
         <div v-for="block in visibleBlocks" :key="block.id" class="content-block">
           <div class="block-head">
             <span class="block-title">{{ block.title || '未命名内容' }}</span>
-            <el-tag size="small" effect="plain">{{ block.block_type }}</el-tag>
             <span class="mm-muted block-chapter">{{ chapterName(block.chapter_id) }}</span>
           </div>
           <MarkdownView :content="blockText(block)" />
@@ -267,7 +272,7 @@ function blockText(block: ContentBlock): string {
 
       <div v-for="chapter in detail.chapters" :key="chapter.id" class="chapter">
         <div class="chapter-head">
-          <span class="chapter-title">第 {{ chapter.order_index }} 章 · {{ chapter.title }}</span>
+          <span class="chapter-title">{{ chapterLabel(chapter) }}</span>
           <el-button v-if="auth.isTeacher" text size="small" @click="removeChapter(chapter.id)">
             删除
           </el-button>
@@ -281,7 +286,7 @@ function blockText(block: ContentBlock): string {
             <div class="point-main">
               <el-tag size="small" effect="plain" class="code">{{ point.code }}</el-tag>
               <span class="point-title">{{ point.title }}</span>
-              <el-tag size="small" type="info" effect="plain">
+              <el-tag v-if="point.difficulty" size="small" type="info" effect="plain">
                 {{ DIFFICULTY[point.difficulty] ?? point.difficulty }}
               </el-tag>
             </div>
@@ -300,7 +305,7 @@ function blockText(block: ContentBlock): string {
       </div>
 
       <div v-if="detail.knowledge_points.some((item) => !item.chapter_id)" class="chapter">
-        <div class="chapter-head"><span class="chapter-title">未归章知识点</span></div>
+        <div class="chapter-head"><span class="chapter-title">其他知识点</span></div>
         <div class="points">
           <div v-for="point in detail.knowledge_points.filter((item) => !item.chapter_id)" :key="point.id" class="point">
             <div class="point-main">

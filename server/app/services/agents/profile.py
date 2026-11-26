@@ -50,7 +50,7 @@ _PACE_HINTS = {
 }
 
 PROFILE_SYSTEM_PROMPT = (
-    "你是一名学习分析专家。请从对话中抽取学习者画像，并严格返回 JSON，不要输出任何额外文字。\n"
+    "你是一名学习分析专家。请从对话中整理学习者的学习情况，并严格返回 JSON，不要输出任何额外文字。\n"
     "JSON 字段（全部必填，缺失则用空字符串/空数组）：\n"
     "{\n"
     '  "knowledge_base": "对先修知识的掌握情况描述",\n'
@@ -63,7 +63,8 @@ PROFILE_SYSTEM_PROMPT = (
     '"goal": 0.0, "weaknesses": 0.0, "interests": 0.0},\n'
     '  "reply": "面向学生的一两句自然语言回复，可追问缺失信息"\n'
     "}\n"
-    "置信度取 0~1，只有对话中明确出现的信息才可高于 0.5；不要臆测。"
+    "置信度取 0~1，只有对话中明确出现的信息才可高于 0.5；不要臆测。\n"
+    "reply 字段面向学生，使用自然、友好的中文，不要出现画像、置信度、模型、抽取等内部术语。"
 )
 
 
@@ -131,7 +132,7 @@ def rule_extract(messages: list[str]) -> dict:
     return {
         **values,
         "confidence": {dim: (0.35 if value else 0.0) for dim, value in values.items()},
-        "reply": "已根据你提供的信息更新画像。补充说明学习目标与薄弱环节可以让推荐更准确。",
+        "reply": "已根据你提供的信息更新学习情况。补充学习目标与薄弱环节，可以让建议更准确。",
     }
 
 
@@ -281,7 +282,7 @@ def run_profile_chat(
                         parsed = validate_profile(rule_extract(corpus))
 
         extracted = parsed.model_dump()
-        reply = (extracted.pop("reply", "") or "").strip() or "画像已更新。"
+        reply = (extracted.pop("reply", "") or "").strip() or "学习情况已更新。"
         confidence = {
             dim: float(extracted["confidence"].get(dim, 0.0)) for dim in PROFILE_DIMENSIONS
         }

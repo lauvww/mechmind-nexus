@@ -10,17 +10,17 @@ const router = useRouter()
 const route = useRoute()
 
 const mode = ref<'login' | 'register'>('login')
-const form = reactive({ email: '', password: '', username: '' })
+const form = reactive({ account: '', password: '', username: '' })
 
 async function submit(): Promise<void> {
-  if (!form.email || !form.password) {
-    ElMessage.warning('请填写邮箱与密码')
+  if (!form.account || !form.password) {
+    ElMessage.warning(mode.value === 'login' ? '请填写邮箱或用户名与密码' : '请填写邮箱与密码')
     return
   }
   if (mode.value === 'login') {
-    await auth.login(form.email, form.password)
+    await auth.login(form.account, form.password)
   } else {
-    await auth.register(form.email, form.password, form.username)
+    await auth.register(form.account, form.password, form.username)
   }
   ElMessage.success('登录成功')
   const redirect = (route.query.redirect as string) || '/courses'
@@ -40,24 +40,28 @@ function switchMode(): void {
         <div class="logo">智</div>
         <h1>机理智枢</h1>
         <p class="mm-muted">
-          大模型驱动的机械职教多智能体学习平台<br />
-          画像 · 资源 · 路径 · 辅导 · 评估
+          面向机械类专业的课程学习与能力训练<br />
+          课程 · 资源 · 练习 · 答疑
         </p>
         <ul class="features">
-          <li>六维学习画像，越用越懂你</li>
-          <li>五类学习资源，全部带引用来源</li>
-          <li>知识库外的问题会明确拒答，不编造</li>
+          <li>按课程进度组织学习内容</li>
+          <li>讲义、导图与练习集中管理</li>
+          <li>学习中的问题随时提问</li>
         </ul>
       </div>
 
       <div class="form">
         <h2>{{ mode === 'login' ? '登录' : '注册' }}</h2>
         <el-form label-position="top" @submit.prevent="submit">
-          <el-form-item v-if="mode === 'register'" label="昵称">
-            <el-input v-model="form.username" placeholder="怎么称呼你" maxlength="60" />
+          <el-form-item v-if="mode === 'register'" label="用户名">
+            <el-input v-model="form.username" placeholder="用于登录和显示的名称" maxlength="60" />
           </el-form-item>
-          <el-form-item label="邮箱">
-            <el-input v-model="form.email" placeholder="you@example.edu.cn" autocomplete="username" />
+          <el-form-item :label="mode === 'register' ? '邮箱' : '邮箱或用户名'">
+            <el-input
+              v-model="form.account"
+              :placeholder="mode === 'register' ? 'you@example.edu.cn' : '输入邮箱或用户名'"
+              autocomplete="username"
+            />
           </el-form-item>
           <el-form-item label="密码">
             <el-input

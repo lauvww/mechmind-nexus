@@ -31,7 +31,7 @@ const routes: RouteRecordRaw[] = [
         path: 'courses/:courseUuid/knowledge',
         name: 'knowledge',
         component: () => import('@/views/KnowledgeView.vue'),
-        meta: { title: '知识库', teacher: true },
+        meta: { title: '课程资料', teacher: true },
       },
       {
         path: 'courses/:courseUuid/resources',
@@ -68,13 +68,13 @@ const routes: RouteRecordRaw[] = [
         path: 'profile',
         name: 'profile',
         component: () => import('@/views/ProfileView.vue'),
-        meta: { title: '学习画像' },
+        meta: { title: '学习情况' },
       },
       {
         path: 'runs',
         name: 'runs',
         component: () => import('@/views/RunsView.vue'),
-        meta: { title: '执行轨迹' },
+        meta: { title: '运行记录', admin: true },
       },
       {
         path: 'admin',

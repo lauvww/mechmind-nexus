@@ -70,6 +70,21 @@ onBeforeUnmount(() => {
   abortController?.abort()
 })
 
+/** 面向学生的失败说明：不展示模型、检索等实现细节。 */
+function readableReason(text: string): string {
+  if (/知识库|检索|模型|LLM|依据|供应商|降级/i.test(text)) {
+    return '这个问题暂时没有足够的课程内容可以作答，换个问法或补充相关资料后再试试。'
+  }
+  return text
+}
+
+function readableError(text: string): string {
+  if (/LLM|模型|供应商|检索|索引|超时|timeout|network|fetch/i.test(text)) {
+    return '服务暂时不可用，请稍后再试。'
+  }
+  return text
+}
+
 /** 去掉回答里的 [1]/[2,3] 引用编号；证据仍由后端保留。 */
 function displayAnswer(text: string): string {
   return text
@@ -131,13 +146,13 @@ async function ask(): Promise<void> {
         } else if (event.event === 'refused') {
           const payload = event.data as { reason: string }
           turn.refused = true
-          turn.reason = payload.reason
+          turn.reason = readableReason(payload.reason)
         } else if (event.event === 'done') {
           turn.degraded = Boolean((event.data as { degraded?: boolean }).degraded)
           turn.streaming = false
         } else if (event.event === 'error') {
           // 服务端执行错误 ≠ 知识库无依据，不能显示成"已拒绝作答"
-          turn.error = (event.data as { message: string }).message
+          turn.error = readableError((event.data as { message: string }).message)
           turn.streaming = false
         }
         void scrollToBottom()
@@ -151,7 +166,7 @@ async function ask(): Promise<void> {
     } else if (message.includes('abort')) {
       turn.error = '请求已取消'
     } else {
-      turn.error = `提问失败：${message.slice(0, 200)}`
+      turn.error = `提问失败：${readableError(message.slice(0, 200))}`
     }
     ElMessage.error(turn.error)
   } finally {
@@ -170,7 +185,7 @@ async function ask(): Promise<void> {
         <span class="head-title">智能辅导</span>
         <span class="head-sub">{{ store.current?.course.title || '本课程' }}</span>
       </div>
-      <span class="head-hint">只依据本课程知识库回答</span>
+      <span class="head-hint">围绕本课程内容解答</span>
     </header>
 
     <div ref="scrollRef" class="thread">
@@ -199,10 +214,8 @@ async function ask(): Promise<void> {
             </details>
 
             <div v-if="turn.refused" class="notice warn">
-              <strong>知识库中没有找到相关依据</strong>
-              <span v-if="turn.reason && turn.reason !== '知识库中没有找到相关依据'">
-                {{ turn.reason }}
-              </span>
+              <strong>暂时没有找到足够的课程内容</strong>
+              <span v-if="turn.reason">{{ turn.reason }}</span>
             </div>
 
             <div v-else-if="turn.error" class="notice error">
@@ -212,7 +225,7 @@ async function ask(): Promise<void> {
 
             <template v-else>
               <div v-if="turn.degraded" class="notice info">
-                AI 未配置：以下为知识库原文摘录，未做改写
+                当前显示课程原文摘录，未做改写
               </div>
               <MarkdownView v-if="turn.answer" :content="displayAnswer(turn.answer)" />
               <div v-if="turn.streaming" class="typing" :class="{ 'has-text': turn.answer }">

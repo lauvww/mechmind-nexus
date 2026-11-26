@@ -78,7 +78,7 @@ async function reindex(): Promise<void> {
   reindexing.value = true
   try {
     const result = await mech.rebuildIndex(courseUuid.value)
-    ElMessage.success(`索引完成：${result.chunks ?? 0} 个分块`)
+    ElMessage.success(`资料整理完成：${result.chunks ?? 0} 个段落`)
     await refresh()
   } finally {
     reindexing.value = false
@@ -129,7 +129,7 @@ async function submit(): Promise<void> {
       data.append('file', file)
       await mech.uploadDocument(data)
     }
-    ElMessage.success('资料已上传并索引')
+    ElMessage.success('资料已上传')
     dialog.value = false
     await refresh()
   } finally {
@@ -154,7 +154,7 @@ async function openChunks(doc: KnowledgeDocument): Promise<void> {
 
 async function removeDoc(doc: KnowledgeDocument): Promise<void> {
   try {
-    await ElMessageBox.confirm(`删除资料「${doc.title}」及其全部分块？`, '确认删除', {
+    await ElMessageBox.confirm(`删除资料「${doc.title}」及已整理内容？`, '确认删除', {
       type: 'warning',
     })
   } catch {
@@ -184,11 +184,11 @@ async function search(): Promise<void> {
   <div class="mm-page">
     <div class="mm-page-title">
       <div>
-        <h2>知识库</h2>
-        <div class="mm-muted sub">资料 → 分块 → BM25 索引；生成与答疑都以这里为依据</div>
+        <h2>课程资料</h2>
+        <div class="mm-muted sub">上传与管理课程讲义、资料，供学习与练习使用</div>
       </div>
       <div class="actions">
-        <el-button :loading="reindexing" @click="reindex">重建索引</el-button>
+        <el-button :loading="reindexing" @click="reindex">重新整理</el-button>
         <el-button type="primary" @click="openDialog">上传资料</el-button>
       </div>
     </div>
@@ -200,11 +200,7 @@ async function search(): Promise<void> {
       </div>
       <div class="stat">
         <div class="stat-value">{{ status?.chunk_count ?? 0 }}</div>
-        <div class="mm-muted">分块数</div>
-      </div>
-      <div class="stat">
-        <div class="stat-value">{{ status?.token_estimate ?? 0 }}</div>
-        <div class="mm-muted">估算 token</div>
+        <div class="mm-muted">段落数</div>
       </div>
     </div>
 
@@ -230,7 +226,7 @@ async function search(): Promise<void> {
         <el-table-column label="字数" width="80">
           <template #default="{ row }">{{ row.char_count }}</template>
         </el-table-column>
-        <el-table-column label="分块" width="70">
+        <el-table-column label="段落" width="70">
           <template #default="{ row }">
             <el-tag size="small" :type="row.chunk_count ? 'success' : 'info'" effect="plain">
               {{ row.chunk_count }}
@@ -239,7 +235,7 @@ async function search(): Promise<void> {
         </el-table-column>
         <el-table-column label="操作" width="130">
           <template #default="{ row }">
-            <el-button text size="small" @click="openChunks(row)">分块</el-button>
+            <el-button text size="small" @click="openChunks(row)">段落</el-button>
             <el-button text size="small" type="danger" @click="removeDoc(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -249,7 +245,7 @@ async function search(): Promise<void> {
         type="error"
         show-icon
         :closable="false"
-        title="知识库状态加载失败"
+        title="资料状态加载失败"
         :description="loadError"
         class="mb8"
       >
@@ -266,8 +262,8 @@ async function search(): Promise<void> {
     <el-card shadow="never" class="block">
       <template #header>
         <div class="card-head">
-          <span>检索预览</span>
-          <span class="mm-muted">用于检查索引质量与"是否有依据"的判定</span>
+          <span>内容查找</span>
+          <span class="mm-muted">查找课程内容，确认资料是否覆盖相关知识点</span>
         </div>
       </template>
       <div class="search-row">
@@ -277,7 +273,7 @@ async function search(): Promise<void> {
           clearable
           @keyup.enter="search"
         />
-        <el-button type="primary" :loading="searching" @click="search">检索</el-button>
+        <el-button type="primary" :loading="searching" @click="search">查找</el-button>
       </div>
 
       <el-alert
@@ -288,16 +284,15 @@ async function search(): Promise<void> {
         class="evidence"
         :title="
           hasEvidence
-            ? '检索到足够依据：可以据此生成内容或回答'
-            : '未检索到足够依据：生成与答疑会拒绝作答（防幻觉）'
+            ? '已找到相关内容，可用于学习与练习'
+            : '暂未找到相关内容，建议补充课程资料'
         "
       />
 
       <div v-for="hit in hits" :key="hit.chunk_id" class="hit">
         <div class="hit-head">
           <span class="hit-title">{{ hit.title }}</span>
-          <el-tag size="small" effect="plain">score {{ hit.score.toFixed(3) }}</el-tag>
-          <span class="mm-muted mm-mono">chunk #{{ hit.chunk_id }}</span>
+          <span class="mm-muted">内容片段</span>
         </div>
         <div class="hit-body">
           <MarkdownView :content="hit.text" compact />
@@ -307,20 +302,19 @@ async function search(): Promise<void> {
 
     <el-dialog
       v-model="chunkDialog"
-      :title="`分块预览 · ${chunkDoc?.title ?? ''}（前 ${chunkRows.length} 块，共 ${chunkDoc?.chunk_count ?? chunkRows.length} 块）`"
+      :title="`段落预览 · ${chunkDoc?.title ?? ''}（前 ${chunkRows.length} 段，共 ${chunkDoc?.chunk_count ?? chunkRows.length} 段）`"
       width="760px"
     >
       <el-skeleton v-if="chunkLoading" :rows="4" animated />
       <div v-for="chunk in chunkRows" :key="chunk.id" class="chunk">
         <div class="chunk-head">
-          <span class="mm-mono">#{{ chunk.chunk_index }}</span>
-          <span class="mm-muted mm-mono">chunk id {{ chunk.id }} · ~{{ chunk.tokens }} tokens</span>
+          <span class="mm-muted">第 {{ chunk.chunk_index + 1 }} 段</span>
         </div>
         <div class="chunk-body">
           <MarkdownView :content="chunk.text" compact />
         </div>
       </div>
-      <el-empty v-if="!chunkLoading && !chunkRows.length" description="该资料还没有分块" />
+      <el-empty v-if="!chunkLoading && !chunkRows.length" description="该资料还没有整理内容" />
     </el-dialog>
 
     <el-dialog v-model="dialog" title="上传资料" width="680px">
@@ -363,7 +357,7 @@ async function search(): Promise<void> {
       </el-form>
       <template #footer>
         <el-button @click="dialog = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="submit">上传并索引</el-button>
+        <el-button type="primary" :loading="submitting" @click="submit">上传</el-button>
       </template>
     </el-dialog>
   </div>

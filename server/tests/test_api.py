@@ -31,6 +31,29 @@ def test_login_wrong_password(client: TestClient, teacher):
     assert response.status_code == 401
 
 
+def test_login_with_username(client: TestClient, teacher):
+    """用户名登录：大小写不敏感，和邮箱登录得到同一账号。"""
+    response = client.post(
+        "/api/auth/login",
+        json={"identifier": teacher.username.upper(), "password": "pass12345"},
+    )
+    assert response.status_code == 200
+    assert response.json()["user"]["email"] == teacher.email
+
+
+def test_register_duplicate_username(client: TestClient):
+    first = client.post(
+        "/api/auth/register",
+        json={"email": "one@test.edu.cn", "password": "pass12345", "username": "同名用户"},
+    )
+    assert first.status_code == 200
+    second = client.post(
+        "/api/auth/register",
+        json={"email": "two@test.edu.cn", "password": "pass12345", "username": "同名用户"},
+    )
+    assert second.status_code == 409
+
+
 def test_register_defaults_to_student(client: TestClient):
     response = client.post(
         "/api/auth/register",

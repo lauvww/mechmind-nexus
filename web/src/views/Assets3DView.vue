@@ -402,6 +402,7 @@ watch(
                 模型目录
               </el-button>
               <el-upload
+                v-if="auth.isTeacher"
                 ref="previewUpload"
                 :auto-upload="false"
                 :limit="1"
@@ -409,10 +410,10 @@ watch(
                 :show-file-list="false"
                 :on-change="onPreviewFile"
               >
-                <el-button size="small" title="预览本机 GLB 文件，不写入资源库">预览 GLB</el-button>
+                <el-button size="small" title="预览本机模型文件，不写入资源库">预览本地模型</el-button>
               </el-upload>
               <el-button v-if="auth.isTeacher" size="small" type="primary" @click="openCreate()">
-                新增 3D 资源
+                新增三维模型
               </el-button>
               <el-button v-if="active.can_edit" size="small" @click="startEditActive">编辑配置</el-button>
               <el-button v-if="active.can_edit" size="small" type="danger" plain @click="remove(active)">
@@ -455,22 +456,23 @@ watch(
           </Asset3DViewer>
         </template>
         <div v-else class="empty-actions">
-          <el-empty description="选择一个 3D 资源查看" :image-size="80" />
+          <el-empty description="选择一个三维模型查看" :image-size="80" />
           <div class="empty-buttons">
             <el-button size="small" :type="catalogOpen ? 'primary' : ''" @click="catalogOpen = !catalogOpen">
                 模型目录
               </el-button>
             <el-upload
+              v-if="auth.isTeacher"
               :auto-upload="false"
               :limit="1"
               accept=".glb"
               :show-file-list="false"
               :on-change="onPreviewFile"
             >
-              <el-button size="small">预览本地 GLB</el-button>
+              <el-button size="small">预览本地模型</el-button>
             </el-upload>
             <el-button v-if="auth.isTeacher" size="small" type="primary" @click="openCreate()">
-              新增 3D 资源
+              新增三维模型
             </el-button>
           </div>
         </div>
@@ -480,7 +482,7 @@ watch(
     <el-dialog
       v-model="dialog"
       class="asset-editor-dialog"
-      :title="editingId ? '编辑 3D 资源' : '新增 3D 资源'"
+      :title="editingId ? '编辑三维模型' : '新增三维模型'"
       width="760px"
       top="6vh"
     >
@@ -520,11 +522,11 @@ watch(
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="GLB 模型">
+        <el-form-item label="模型文件">
           <div class="glb-row">
             <el-input
               v-model="form.glb_path"
-              placeholder="媒体库中的 media_uuid，或外部 https://....glb 地址"
+              placeholder="填写外部模型地址，或直接上传文件"
             />
             <el-upload
               :auto-upload="false"
@@ -533,17 +535,17 @@ watch(
               :show-file-list="false"
               :on-change="uploadGlb"
             >
-              <el-button :loading="uploadingGlb">上传 GLB</el-button>
+              <el-button :loading="uploadingGlb">上传文件</el-button>
             </el-upload>
           </div>
           <div class="mm-muted tip">
-            上传后自动填入媒体 uuid，前端通过 /api/media/{uuid} 加载；留空则显示占位提示
+            支持上传 GLB 文件，或填写可直接访问的模型地址。
           </div>
         </el-form-item>
-        <el-form-item label="manifest">
+        <el-form-item label="显示配置">
           <AssemblyManifestEditor v-model="form.manifest" :node-names="glbNodeNames" />
         </el-form-item>
-        <el-form-item label="hotspots（JSON 数组，高级）">
+        <el-form-item label="标注点（高级）">
           <el-input v-model="hotspotsText" type="textarea" :rows="3" class="mono-input" />
         </el-form-item>
       </el-form>
@@ -555,7 +557,7 @@ watch(
 
     <el-dialog
       v-model="previewDialog"
-      :title="`模型预览：${previewName || '本地 GLB'}`"
+      :title="`模型预览：${previewName || '本地模型'}`"
       width="1080px"
       @closed="closePreview"
     >
@@ -567,9 +569,9 @@ watch(
           :show-file-list="false"
           :on-change="onPreviewManifest"
         >
-          <el-button size="small">载入 manifest</el-button>
+          <el-button size="small">载入显示配置</el-button>
         </el-upload>
-        <span class="mm-muted small">本地预览不会写库；manifest 可选。</span>
+        <span class="mm-muted small">本地预览不会保存；显示配置可选。</span>
       </div>
       <Asset3DViewer
         v-if="previewUrl"

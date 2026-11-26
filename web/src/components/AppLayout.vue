@@ -34,7 +34,7 @@ function logout(): void {
         <span class="brand-mark">智</span>
         <div>
           <div class="brand-title">机理智枢</div>
-          <div class="brand-sub">机械职教多智能体平台</div>
+          <div class="brand-sub">机械类专业学习平台</div>
         </div>
       </div>
 
@@ -49,11 +49,11 @@ function logout(): void {
         </el-menu-item>
         <el-menu-item index="/profile">
           <el-icon><UserFilled /></el-icon>
-          <span>学习画像</span>
+          <span>学习情况</span>
         </el-menu-item>
-        <el-menu-item index="/runs">
+        <el-menu-item v-if="auth.isAdmin" index="/runs">
           <el-icon><DataLine /></el-icon>
-          <span>执行轨迹</span>
+          <span>运行记录</span>
         </el-menu-item>
         <el-menu-item v-if="auth.isAdmin" index="/admin">
           <el-icon><Setting /></el-icon>
@@ -65,7 +65,7 @@ function logout(): void {
     <el-container>
       <el-header class="header">
         <div class="header-left mm-muted">
-          大模型驱动的个性化资源生成与学习多智能体系统
+          面向机械类专业的课程学习与能力训练平台
         </div>
         <div class="header-right">
           <el-tag size="small" :type="auth.isAdmin ? 'danger' : auth.isTeacher ? 'warning' : 'info'">

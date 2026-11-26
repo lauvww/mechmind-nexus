@@ -140,7 +140,7 @@ async function load(): Promise<void> {
       viewer.value = null
       status.value = 'placeholder'
       loadedGlbPath = ''
-      message.value = '未绑定 GLB 模型，此处为占位示意几何体'
+      message.value = '该模型暂未上传，当前显示示意几何体'
       parts.value = []
       emit('loaded', [])
       return
@@ -148,7 +148,7 @@ async function load(): Promise<void> {
     const instance = await ensureViewer()
     if (!instance) return
     status.value = 'loading'
-    message.value = '正在生成参数化模型…'
+    message.value = '正在加载模型…'
     try {
       instance.loadPrimitive(manifest)
       if (request !== loadSeq) return
@@ -161,7 +161,7 @@ async function load(): Promise<void> {
     } catch (error) {
       if (request !== loadSeq) return
       status.value = 'error'
-      message.value = `参数化模型生成失败：${(error as Error).message || String(error)}`
+      message.value = '模型加载失败，请稍后重试'
     }
     return
   }
@@ -222,7 +222,7 @@ function togglePlay(): void {
   // 运动来源有两种：manifest.motions（GLB 资产的固定转速）与
   // manifest.kinematics（参数化图元资产的几何约束求解）。两者有其一即可播放。
   if (!parsedManifest.value?.motions?.length && !parsedManifest.value?.kinematics) {
-    ElMessage.info('manifest 未配置 motions / kinematics，无运动可播放')
+    ElMessage.info('该模型暂未配置运动演示')
     return
   }
   playing.value = !playing.value
@@ -250,7 +250,7 @@ function startAssembly(): void {
   const instance = viewer.value
   if (!instance) return
   if (!instance.assemblyProgress().total) {
-    ElMessage.info('manifest 未配置 assembly_steps，无法演示装配')
+    ElMessage.info('该模型暂未配置装配演示')
     return
   }
   instance.startAssembly()
@@ -475,7 +475,7 @@ onBeforeUnmount(() => {
             </span>
           </template>
         </el-tree>
-        <div v-else class="muted small">未从模型中识别到零件节点</div>
+        <div v-else class="muted small">暂未识别到零件</div>
       </div>
     </aside>
 

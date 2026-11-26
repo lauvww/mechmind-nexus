@@ -1,9 +1,8 @@
 <script setup lang="ts">
 /**
- * 学习画像：六维对话采集 + 可视化。
+ * 学习情况：对话补充 + 可视化。
  *
- * 置信度用百分比条展示——让学生知道"系统对你了解多少"，
- * 而不是把低置信度的猜测当成事实。
+ * 完善度用百分比条展示，帮助学生了解还有哪些信息可以补充。
  */
 import { computed, nextTick, onMounted, ref } from 'vue'
 import * as mech from '@/api/mechmind'
@@ -84,6 +83,12 @@ const filledCount = computed(
   () => DIMENSIONS.filter((dim) => dimensionValue(dim.key).length > 0).length,
 )
 
+/** 历史回复里可能残留内部术语，展示时统一换成学生能懂的说法。 */
+function displayMessage(entry: { role: string; content: string }): string {
+  if (entry.role !== 'assistant') return entry.content
+  return entry.content.replace(/画像/g, '学习情况').replace(/置信度/g, '完善度')
+}
+
 const samples = [
   '我是机电一体化专业大二学生，学过机械制图和工程力学。',
   '我的薄弱环节是减速器选型和闭环参数整定。',
@@ -96,13 +101,13 @@ const samples = [
   <div class="mm-page">
     <div class="mm-page-title">
       <div>
-        <h2>学习画像</h2>
+        <h2>学习情况</h2>
         <div class="mm-muted sub">
-          六维画像用于个性化资源与路径；置信度表示系统对该维度的把握程度
+          根据你的学习经历与目标，持续完善学习建议
         </div>
       </div>
       <el-tag :type="filledCount >= 4 ? 'success' : 'info'" effect="plain">
-        已采集 {{ filledCount }} / 6 维
+        已完善 {{ filledCount }} / 6 项
       </el-tag>
     </div>
 
@@ -112,7 +117,7 @@ const samples = [
         <div v-for="dim in DIMENSIONS" :key="dim.key" class="dim-card">
           <div class="dim-head">
             <span class="dim-label">{{ dim.label }}</span>
-            <span class="mm-muted conf">置信度 {{ confidence(dim.key) }}%</span>
+            <span class="mm-muted conf">完善度 {{ confidence(dim.key) }}%</span>
           </div>
           <div class="dim-hint mm-muted">{{ dim.hint }}</div>
           <div v-if="dimensionValue(dim.key).length" class="dim-values">
@@ -126,7 +131,7 @@ const samples = [
               {{ value }}
             </el-tag>
           </div>
-          <div v-else class="mm-muted empty">尚未采集</div>
+          <div v-else class="mm-muted empty">待补充</div>
           <el-progress
             :percentage="confidence(dim.key)"
             :show-text="false"
@@ -141,10 +146,7 @@ const samples = [
         <el-card shadow="never" class="chat-card">
           <template #header>
             <div class="chat-head">
-              <span>画像采集对话</span>
-              <el-tag v-if="profile?.updated_by_agent" size="small" effect="plain">
-                {{ profile.updated_by_agent.startsWith('agent') ? 'AI 抽取' : '规则抽取' }}
-              </el-tag>
+              <span>补充学习情况</span>
             </div>
           </template>
 
@@ -157,7 +159,7 @@ const samples = [
               :class="entry.role === 'user' ? 'is-user' : 'is-assistant'"
             >
               <div class="msg-role">{{ entry.role === 'user' ? '你' : '助手' }}</div>
-              <div>{{ entry.content }}</div>
+              <div>{{ displayMessage(entry) }}</div>
             </div>
           </div>
 
@@ -166,7 +168,7 @@ const samples = [
             type="info"
             :closable="false"
             show-icon
-            title="当前为规则抽取（AI 未配置），画像置信度较低"
+            title="可以继续补充更多信息，让学习建议更准确"
             class="degraded"
           />
 

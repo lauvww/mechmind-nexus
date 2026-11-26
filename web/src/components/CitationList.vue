@@ -16,7 +16,7 @@ defineProps<{
   <div v-if="citations.length" class="citations">
     <div class="citation-title">
       <el-icon><Link /></el-icon>
-      <span>引用来源（{{ citations.length }}）</span>
+      <span>参考内容（{{ citations.length }}）</span>
     </div>
     <div v-for="item in citations" :key="item.chunk_id" class="citation">
       <div class="citation-head">
@@ -26,15 +26,8 @@ defineProps<{
           {{ item.license }}
         </el-tag>
         <el-tag v-if="item.kp_title" size="small" effect="plain">{{ item.kp_title }}</el-tag>
-        <span v-if="item.score !== undefined" class="mm-muted score">
-          匹配度 {{ item.score.toFixed(2) }}
-        </span>
       </div>
       <div class="mm-excerpt">{{ item.excerpt }}</div>
-      <div class="mm-muted meta mm-mono">
-        chunk #{{ item.chunk_id }} · 文档 #{{ item.document_id }}
-        <span v-if="item.kp_id"> · 知识点 #{{ item.kp_id }}</span>
-      </div>
     </div>
   </div>
 </template>

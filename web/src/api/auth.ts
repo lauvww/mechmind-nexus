@@ -8,8 +8,8 @@ export interface LoginResult {
   user: User
 }
 
-export async function login(email: string, password: string): Promise<LoginResult> {
-  const { data } = await http.post<LoginResult>('/auth/login', { email, password })
+export async function login(identifier: string, password: string): Promise<LoginResult> {
+  const { data } = await http.post<LoginResult>('/auth/login', { identifier, password })
   return data
 }
 
