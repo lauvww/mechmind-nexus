@@ -566,6 +566,7 @@ async def generate_stream(
     """统一流式生成。
 
     产出事件字典：
+    - ``{"type": "reasoning", "text": "..."}`` 推理模型的思考过程（可选用）；
     - ``{"type": "delta", "text": "..."}`` 增量文本；
     - ``{"type": "done", "result": LLMResult}`` 正常结束；
     - ``{"type": "degraded", "result": DegradedResult}`` 失败或无供应商。
@@ -613,6 +614,11 @@ async def generate_stream(
                             completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
                         for choice in chunk.get("choices") or []:
                             delta = choice.get("delta") or {}
+                            # 推理模型会先吐 reasoning_content（部分实现叫 reasoning），
+                            # 再吐最终答案。两者分开下发，前端才能实时展示"思考过程"。
+                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                            if isinstance(reasoning, str) and reasoning:
+                                yield {"type": "reasoning", "text": reasoning}
                             text = delta.get("content")
                             if isinstance(text, str) and text:
                                 parts.append(text)

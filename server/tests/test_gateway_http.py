@@ -53,6 +53,11 @@ def build_mock_app() -> FastAPI:
         )
         if body.get("stream"):
             async def events() -> Iterator[bytes]:
+                reasoning = {
+                    "choices": [{"delta": {"reasoning_content": "先确认机械臂的组成。"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                }
+                yield f"data: {json.dumps(reasoning, ensure_ascii=False)}\n\n".encode()
                 for piece in ("机械臂", "由基座", "与连杆组成[1]"):
                     payload = {
                         "choices": [{"delta": {"content": piece}}],
@@ -268,6 +273,33 @@ def test_real_http_streaming(session: Session, mock_server: tuple[str, FastAPI])
 
     pieces, degraded = run_async(collect())
     assert degraded is False
+    assert "".join(pieces) == "机械臂由基座与连杆组成[1]"
+
+
+def test_real_http_streaming_passes_reasoning_events(
+    session: Session, mock_server: tuple[str, FastAPI]
+):
+    """推理模型的 reasoning_content 必须作为独立事件实时下发。"""
+    base_url, _ = mock_server
+    _provider(session, base_url)
+
+    async def collect() -> tuple[list[str], list[str]]:
+        reasoning: list[str] = []
+        pieces: list[str] = []
+        async for chunk in gateway.generate_stream(
+            session,
+            user_id=1,
+            messages=[{"role": "user", "content": "机械臂"}],
+            model_tier="standard",
+        ):
+            if chunk["type"] == "reasoning":
+                reasoning.append(chunk["text"])
+            elif chunk["type"] == "delta":
+                pieces.append(chunk["text"])
+        return reasoning, pieces
+
+    reasoning, pieces = run_async(collect())
+    assert "".join(reasoning) == "先确认机械臂的组成。"
     assert "".join(pieces) == "机械臂由基座与连杆组成[1]"
 
 

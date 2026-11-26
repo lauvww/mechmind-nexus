@@ -1,11 +1,9 @@
 <script setup lang="ts">
 /**
- * 智能辅导：微信式对话 + 流式回答。
- *
  * 展示层不出现引用编号与来源列表：检索证据仍在后端记录，用于审计与防幻觉，
  * 学生只看到自然语言答案。拒答/故障作为对话内的一条提示，不弹错误框。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
@@ -15,6 +13,8 @@ import MarkdownView from '@/components/MarkdownView.vue'
 interface Turn {
   question: string
   answer: string
+  /** 推理模型的思考过程（流式到达，结束后可折叠） */
+  reasoning: string
   refused: boolean
   reason: string
   /** 与"拒答"区分：网络/鉴权/服务端错误是故障，不是知识库没依据 */
@@ -53,6 +53,7 @@ onMounted(async () => {
       .map((run) => ({
         question: run.question,
         answer: run.answer || '',
+        reasoning: '',
         refused: run.status === 'refused',
         reason: '',
         error: run.status === 'failed' ? '该次回答执行失败' : '',
@@ -87,6 +88,13 @@ async function scrollToBottom(force = false): Promise<void> {
   if (force || nearBottom) el.scrollTop = el.scrollHeight
 }
 
+async function scrollThinking(): Promise<void> {
+  await nextTick()
+  const bodies = document.querySelectorAll<HTMLElement>('.thinking-body')
+  const el = bodies[bodies.length - 1]
+  if (el) el.scrollTop = el.scrollHeight
+}
+
 async function ask(): Promise<void> {
   if (composing.value) return
   const text = question.value.trim()
@@ -94,15 +102,18 @@ async function ask(): Promise<void> {
   asking.value = true
   question.value = ''
 
-  const turn: Turn = {
+  // 必须是 reactive：直接改 push 进 ref 数组的原始对象不会触发视图更新，
+  // 曾导致所有 delta 在 done 后一次性显示。
+  const turn = reactive<Turn>({
     question: text,
     answer: '',
+    reasoning: '',
     refused: false,
     reason: '',
     error: '',
     degraded: false,
     streaming: true,
-  }
+  })
   turns.value.push(turn)
   await scrollToBottom(true)
 
@@ -112,7 +123,10 @@ async function ask(): Promise<void> {
     await mech.askTutorStream(
       { course_uuid: courseUuid.value, question: text },
       (event) => {
-        if (event.event === 'delta') {
+        if (event.event === 'reasoning') {
+          turn.reasoning += (event.data as { text: string }).text
+          void scrollThinking()
+        } else if (event.event === 'delta') {
           turn.answer += (event.data as { text: string }).text
         } else if (event.event === 'refused') {
           const payload = event.data as { reason: string }
@@ -143,7 +157,8 @@ async function ask(): Promise<void> {
   } finally {
     turn.streaming = false
     asking.value = false
-    await scrollToBottom()
+    // 收尾时思考块会折叠、内容高度变化，必须强制回到最新一条
+    await scrollToBottom(true)
   }
 }
 </script>
@@ -176,6 +191,13 @@ async function ask(): Promise<void> {
         <div class="msg assistant">
           <div class="avatar ai-avatar">AI</div>
           <div class="bubble ai-bubble">
+            <details v-if="turn.reasoning" class="thinking" :open="turn.streaming">
+              <summary>
+                {{ turn.streaming ? '正在思考…' : '已深度思考' }}
+              </summary>
+              <div class="thinking-body">{{ turn.reasoning }}</div>
+            </details>
+
             <div v-if="turn.refused" class="notice warn">
               <strong>知识库中没有找到相关依据</strong>
               <span v-if="turn.reason && turn.reason !== '知识库中没有找到相关依据'">
@@ -194,7 +216,7 @@ async function ask(): Promise<void> {
               </div>
               <MarkdownView v-if="turn.answer" :content="displayAnswer(turn.answer)" />
               <div v-if="turn.streaming" class="typing" :class="{ 'has-text': turn.answer }">
-                <span v-if="!turn.answer">正在思考</span>
+                <span v-if="!turn.answer && !turn.reasoning">正在思考</span>
                 <span class="dots"><i /><i /><i /></span>
               </div>
             </template>
@@ -436,6 +458,29 @@ async function ask(): Promise<void> {
 .notice.info {
   background: #eef4ff;
   color: #2f5fbf;
+}
+
+.thinking {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: #f6f7f8;
+  color: #6b7280;
+  font-size: 12.5px;
+}
+
+.thinking summary {
+  cursor: pointer;
+  color: #8a8f99;
+  user-select: none;
+}
+
+.thinking-body {
+  max-height: 220px;
+  overflow-y: auto;
+  margin-top: 5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
 }
 
 .typing {
