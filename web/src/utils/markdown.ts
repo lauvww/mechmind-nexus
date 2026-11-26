@@ -4,11 +4,9 @@
  * 安全红线：`html: false` —— LLM / OCR 文本里的一切标签都按纯文本转义，
  * 绝不当 HTML 执行。外链统一 `target="_blank" rel="noopener noreferrer"`。
  *
- * 数学文本 `$$...$$`：**行内与块级两种形式都用 KaTeX 真实渲染**。语料里
- * `$$` 绝大多数是行内（「载荷 $$F_n$$ ，应修正」），只处理块级会漏掉大半。
- * 单个 `$...$` 保持原文等宽——语料里的单 `$` 大量是美元金额（`$300`）和
- * OCR 残片（`$S-$`），渲染成公式会得出错误结果。
- * 自定义规则同时承担「不让 `_`、`\`、`*` 被 Markdown 语法吃掉」的职责。
+ * 数学公式走标准 `@mdit/plugin-katex`：`$...$` 行内、`$$...$$` 块级，
+ * 解析与渲染完全交给插件和 KaTeX，不再维护自定义的美元符扫描器。
+ * 公式里的 `_`、`\`、`*` 由数学规则接管，不会被 Markdown 语法吃掉。
  *
  * 单独抽成 `.ts` 是为了能在 Node 里直接跑安全回归测试（见报告）。
  */
@@ -29,7 +27,7 @@ import sql from 'highlight.js/lib/languages/sql'
 import cpp from 'highlight.js/lib/languages/cpp'
 import java from 'highlight.js/lib/languages/java'
 import 'highlight.js/styles/github.css'
-import katex from 'katex'
+import { katex } from '@mdit/plugin-katex'
 import 'katex/dist/katex.min.css'
 
 hljs.registerLanguage('javascript', javascript)
@@ -57,144 +55,6 @@ function escapeHtml(text: string): string {
   })
 }
 
-/** 数学文本规则：只包裹、不解析，内容全部 HTML 转义。 */
-function mathPlugin(md: MarkdownItInstance): void {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const inline = (state: any, silent: boolean): boolean => {
-    const start: number = state.pos
-    if (state.src.charCodeAt(start) !== 0x24 /* $ */) return false
-    const double = state.src.charCodeAt(start + 1) === 0x24
-    const open = double ? 2 : 1
-    if (!double && /\s/.test(state.src[start + 1] ?? '')) return false
-    let pos = start + open
-    let end = -1
-    while (pos < state.posMax) {
-      const ch = state.src[pos]
-      if (ch === '\\') {
-        pos += 2
-        continue
-      }
-      if (ch === '$') {
-        if (double && state.src[pos + 1] !== '$') {
-          pos += 1
-          continue
-        }
-        end = pos
-        break
-      }
-      pos += 1
-    }
-    if (end < 0) return false
-    const content = state.src.slice(start + open, end)
-    if (!content.trim()) return false
-    if (silent) return true
-    const token = state.push('mm_math', 'span', 0)
-    token.content = content
-    token.markup = double ? '$$' : '$'
-    state.pos = end + open
-    return true
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const block = (state: any, startLine: number, endLine: number, silent: boolean): boolean => {
-    const start: number = state.bMarks[startLine] + state.tShift[startLine]
-    const max: number = state.eMarks[startLine]
-    const first = state.src.slice(start, max).trim()
-    if (!first.startsWith('$$')) return false
-
-    let body = ''
-    let nextLine = startLine + 1
-    if (first.length > 2 && first.endsWith('$$')) {
-      body = first.slice(2, -2)
-    } else {
-      const parts: string[] = []
-      const rest = first.slice(2)
-      if (rest.trim()) parts.push(rest)
-      let line = startLine + 1
-      let closed = false
-      while (line < endLine) {
-        const lineStart: number = state.bMarks[line] + state.tShift[line]
-        const lineEnd: number = state.eMarks[line]
-        const text: string = state.src.slice(lineStart, lineEnd)
-        if (text.trim().endsWith('$$')) {
-          const before = text.slice(0, text.lastIndexOf('$$'))
-          if (before.trim()) parts.push(before)
-          closed = true
-          line += 1
-          break
-        }
-        parts.push(text)
-        line += 1
-      }
-      if (!closed) return false
-      body = parts.join('\n')
-      nextLine = line
-    }
-    if (!body.trim()) return false
-    if (silent) return true
-    const token = state.push('mm_math_block', 'div', 0)
-    token.block = true
-    token.content = body
-    state.line = nextLine
-    return true
-  }
-
-  md.inline.ruler.before('escape', 'mm_math_inline', inline)
-  md.block.ruler.before('fence', 'mm_math_block', block)
-
-  /**
-   * 行内数学文本。
-   *
-   * `$$...$$`（行内形式，如「载荷 $$F_n$$ ，应修正」）用 KaTeX 渲染；
-   * 单个 `$...$` 保持原文等宽——语料里的单 `$` 大量是美元金额（`$300`）
-   * 和 OCR 残片（`$S-$`），渲染成公式会得出错误结果。
-   *
-   * `displayMode: false`：行内公式跟随文字基线，不独占一行。
-   */
-  md.renderer.rules.mm_math = (tokens, idx): string => {
-    const token = tokens[idx]
-    if (token.markup === '$$') {
-      try {
-        const rendered = katex.renderToString(token.content, {
-          displayMode: false,
-          throwOnError: false,
-          strict: false,
-          output: 'html',
-          trust: false,
-        })
-        return `<span class="mm-math mm-math-inline">${rendered}</span>`
-      } catch {
-        /* 解析失败退回原文 */
-      }
-    }
-    const cls = token.markup === '$$' ? 'mm-math mm-math-inline-block' : 'mm-math'
-    return `<span class="${cls}">${escapeHtml(token.content)}</span>`
-  }
-
-  /**
-   * 块级 `$$...$$` 用 KaTeX 渲染。
-   *
-   * `throwOnError: false` + `output: 'html'`：语料里有 OCR 认错的公式
-   * （`\\begin{cases}` 里的 `\\` 断行、认错的希腊字母），KaTeX 解析失败时
-   * 不抛异常，而是把原文按纯文本退回——宁可显示原文，不要让整页渲染崩掉。
-   */
-  md.renderer.rules.mm_math_block = (tokens, idx): string => {
-    const source = tokens[idx].content
-    try {
-      const rendered = katex.renderToString(source, {
-        displayMode: true,
-        throwOnError: false,
-        strict: false,
-        output: 'html',
-        trust: false,
-      })
-      return `<div class="mm-math mm-math-block">${rendered}</div>\n`
-    } catch {
-      return `<div class="mm-math mm-math-block">${escapeHtml(source)}</div>\n`
-    }
-  }
-}
-
 export const markdown: MarkdownItInstance = new MarkdownIt({
   html: false,
   linkify: true,
@@ -214,7 +74,13 @@ export const markdown: MarkdownItInstance = new MarkdownIt({
   },
 })
 
-markdown.use(mathPlugin)
+markdown.use(katex, {
+  delimiters: 'dollars',
+  throwOnError: false,
+  strict: false,
+  trust: false,
+  output: 'html',
+})
 
 /** 外链统一新窗口打开；站内相对链接保持当前窗口。 */
 const defaultLinkOpen: RendererRule =

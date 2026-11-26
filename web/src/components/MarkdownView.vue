@@ -4,7 +4,7 @@
  *
  * - `html: false`：LLM / OCR 文本中的标签一律转义，绝不执行；
  * - 外链新窗口 + `noopener noreferrer`；
- * - `$...$` / `$$...$$` 数学文本按原文等宽展示，不被 Markdown 语法吃掉；
+ * - `$...$` / `$$...$$` 数学公式由标准 `@mdit/plugin-katex` 渲染；
  * - 远程图片不自动加载，渲染成可点的外链入口（离线演示不挂破图）。
  */
 import { computed } from 'vue'
@@ -192,30 +192,26 @@ const html = computed(() => renderMarkdown(props.content))
   font-size: 12px;
 }
 
-/* 数学文本：等宽显示，不做公式排版；长公式可横向滚动。 */
-.mm-markdown :deep(.mm-math) {
+/* 数学公式：KaTeX 自己的排版；块级公式在气泡里横向滚动，不撑破布局。 */
+.mm-markdown :deep(.katex) {
+  /* KaTeX 的字形比中文小一号，放大到 1.3em 才和正文视觉等大 */
+  font-size: 1.3em;
+  line-height: 1.25;
+  color: #111827;
+}
+
+.mm-markdown :deep(.katex-display) {
+  margin: 0.8em 0;
+  padding: 6px 0;
+  font-size: 1.08em;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.mm-markdown :deep(.katex-error) {
+  color: #b91c1c;
   font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   font-size: 12.5px;
-  background: #eef2ff;
-  color: #3730a3;
-  padding: 1px 5px;
-  border-radius: 4px;
-  white-space: pre-wrap;
-}
-
-.mm-markdown :deep(.mm-math-inline-block) {
-  white-space: normal;
-}
-
-.mm-markdown :deep(.mm-math-block) {
-  display: block;
-  margin: 0.8em 0;
-  padding: 10px 12px;
-  background: #f5f7ff;
-  border: 1px dashed #c7d2fe;
-  border-radius: 8px;
-  overflow-x: auto;
-  white-space: pre-wrap;
 }
 
 .mm-markdown.is-compact {
