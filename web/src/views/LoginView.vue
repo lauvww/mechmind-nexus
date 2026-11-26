@@ -17,12 +17,18 @@ async function submit(): Promise<void> {
     ElMessage.warning(mode.value === 'login' ? '请填写邮箱或用户名与密码' : '请填写邮箱与密码')
     return
   }
-  if (mode.value === 'login') {
-    await auth.login(form.account, form.password)
-  } else {
-    await auth.register(form.account, form.password, form.username)
+  try {
+    if (mode.value === 'login') {
+      await auth.login(form.account, form.password)
+    } else {
+      if (!validateRegister()) return
+      await auth.register(form.account.trim(), form.password, form.username.trim())
+    }
+  } catch {
+    // 具体原因由 http 拦截器统一提示；不要让失败请求变成未捕获异常。
+    return
   }
-  ElMessage.success('登录成功')
+  ElMessage.success(mode.value === 'login' ? '登录成功' : '注册成功')
   const redirect = (route.query.redirect as string) || '/courses'
   router.push(redirect)
 }
@@ -30,6 +36,30 @@ async function submit(): Promise<void> {
 function switchMode(): void {
   mode.value = mode.value === 'login' ? 'register' : 'login'
   form.password = ''
+  // 登录用户名不是邮箱；切到注册时不能原样当成邮箱提交。
+  if (mode.value === 'register' && !form.account.includes('@')) form.account = ''
+}
+
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$/
+
+function validateRegister(): boolean {
+  if (!EMAIL_RE.test(form.account.trim())) {
+    ElMessage.warning('请输入有效的邮箱地址')
+    return false
+  }
+  if (form.password.length < 8) {
+    ElMessage.warning('密码至少 8 位')
+    return false
+  }
+  if (new TextEncoder().encode(form.password).length > 72) {
+    ElMessage.warning('密码过长，请控制在 72 个字节以内')
+    return false
+  }
+  if (form.username.trim() && form.username.includes('@')) {
+    ElMessage.warning('用户名不能包含 @')
+    return false
+  }
+  return true
 }
 </script>
 
@@ -61,6 +91,7 @@ function switchMode(): void {
               v-model="form.account"
               :placeholder="mode === 'register' ? 'you@example.edu.cn' : '输入邮箱或用户名'"
               autocomplete="username"
+              @keyup.enter="submit"
             />
           </el-form-item>
           <el-form-item label="密码">

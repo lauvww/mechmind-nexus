@@ -2,7 +2,7 @@
 /**
  * 动画脚本卡片：分镜时间轴（标题 / 时长 / 旁白 / 描述）。
  *
- * 本批次不接 3D：这里只呈现脚本本身，3D 渲染由后续批次接入
+ * 当前只展示分镜脚本：这里只呈现脚本本身，不接 3D 渲染
  * `Asset3DViewer.vue`。总时长按场景累加，供演示时讲"分镜—时长"对应关系。
  */
 import { computed } from 'vue'
@@ -35,7 +35,7 @@ function sceneType(index: number): string {
         <span class="anim-label">分镜脚本</span>
         <span class="mm-muted">共 {{ animation.scenes.length }} 镜 · 总时长 {{ formatDuration(totalSeconds) }}</span>
       </div>
-      <el-tag size="small" type="info" effect="plain">3D 渲染由后续批次接入</el-tag>
+      <el-tag size="small" type="info" effect="plain">当前为分镜脚本</el-tag>
     </div>
 
     <el-timeline v-if="animation.scenes.length" class="timeline">

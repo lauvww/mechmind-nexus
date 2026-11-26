@@ -25,17 +25,17 @@
 | 数据校验/ORM | Pydantic v2 + **SQLModel** | 单文件 SQLite，`SQLAlchemy 2.0` 抽象 |
 | 存储 | **SQLite 单文件** | 零外部依赖、提交即拷即走；数据库文件随项目走 |
 | 认证 | JWT（PyJWT）+ bcrypt（passlib） | 三角色：学生 / 教师 / 管理员 |
-| 检索 | **BM25（rank-bm25）+ 字符二元组分词** ∪ 本地向量检索 | 离线可用；中文不引 jieba，用二元组切分 |
+| 检索 | **BM25（rank-bm25）+ 字符二元组分词** 与**本地向量**加权融合（0.4/0.6） | 离线可用；中文不引 jieba，用二元组切分 |
 | 文档解析 | pypdf（PDF）+ markdown/txt 直读 | 知识库上传 |
 | 智能体 | **自建五类 agent**（画像/资源/路径/辅导/评测）+ **SSE 执行轨迹** | 固定顺序编排，每步 emit 事件，前端零模拟 |
 | LLM 出口 | **统一 LLM Gateway**：多供应商（对话/视觉/向量三类模型，BaseURL/Key/启停/连通性测试），OpenAI 兼容协议；**无 Key 自动降级** | key 用 Fernet 加密存库，派生自 `.env` 的 JWT secret |
 | 部署 | **无外部服务依赖**：`uvicorn` 单进程 + 前端静态构建产物由后端托管（或 `vite preview`） | 评委机器上 `pip install -r` + 一条命令启动 |
-| 测试 | pytest（后端覆盖编排/检索/画像/评测/防幻觉/降级/接口）+ 关键链路 Playwright smoke | A3 要交测试说明文档，测试即证据 |
+| 测试 | pytest（后端覆盖编排/检索/画像/评测/防幻觉/降级/接口）；开发期用 Playwright 做关键链路手工验收（不在仓库 CI） | A3 要交测试说明文档，测试即证据 |
 
 **四条"不引入"边界**：
 
 1. 不引入 Redis / Celery / 消息队列——单进程足够，SSE 直连
-2. 不引入 PostgreSQL / 向量数据库——SQLite + BM25，向量仅作可选重排
+2. 不引入 PostgreSQL / 向量数据库——SQLite + BM25 与本地向量按 0.4/0.6 加权融合
 3. 不引入 LangGraph / LangChain——五类 agent 顺序编排自写 200 行，比框架更好测、更好讲
 4. 不训练任何模型、不自研检测算法——纯 API 调用
 
@@ -167,17 +167,17 @@ P1（4 项）：模型上传（GLB）/ 第二门课程 / 学习行为看板 / �
 
 - **开源与素材合规**：不复制第三方项目代码（LearnHouse 仅作产品形态参考，不作代码来源，故不承担 AGPL 义务）；`docx/` 保留「参考资料与致谢」章节，写明 LearnHouse / gen-mentor / kotaemon 的设计借鉴点与链接。3D 模型与知识库素材来源在提交文档标注许可。
 - **密钥**：只走 `.env` / 环境变量；文档、脚本、日志、git 禁写密钥；供应商 key 入库前 Fernet 加密。
-- **降级（P0 硬出口）**：无 API Key 时 BM25 + 模板资源（标注"由知识库原文汇编"），全流程可演；演示视频录有 Key / 无 Key 双版本。
+- **降级（P0 硬出口）**：无 API Key 时 BM25 + 模板资源（标注"由课程原文整理"），全流程可演；演示视频录有 Key / 无 Key 双版本。
 - **测试**：pytest 覆盖编排/画像/检索/评测/防幻觉/降级/权限隔离/接口；关键链路 Playwright smoke。
 - **提交物**（初赛）：PPT + 源码 + 可运行文件 + ≤7 分钟视频 + 文档（开发说明/测试说明）+ AI Coding 工具说明。
 
 ## 10. 当前状态
 
 - 后端：FastAPI + SQLModel + SQLite，认证/课程/知识库/五类 agent/评测/3D 资源/管理端全部可跑；
-  `pytest` **229 passed / 1 skipped**。
+  `pytest` **238 passed / 1 skipped**（新增登录、章节同步与 3D 草稿详情回归后）。
 - 前端：Vue 3 + TypeScript，`vue-tsc --noUnusedLocals --noUnusedParameters` 零错误，`vite build` 通过。
 - 知识库：7 门课程 / 896 份资料 / 30,075 分块 / 30,075 向量；BM25 ∪ 向量融合检索。
-- 3D 资源：6 个机构资产（4 个 GLB + 2 个参数化图元），全部在真实 Chromium 中验收。
+- 3D 资源：6 个机构资产（5 个 GLB + 1 个参数化图元），全部在真实 Chromium 中验收。
 - 详细决策见 `docx/DECISIONS.md`，部署见 `docx/DEPLOY.md`。
 
 ## 11. 参考与致谢

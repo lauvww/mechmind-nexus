@@ -22,6 +22,11 @@ export const useCourseStore = defineStore('course', () => {
     if (!force && current.value?.course.course_uuid === courseUuid) {
       return current.value
     }
+    // 先清掉上一门课：否则加载新课程期间，旧课程会被当成当前课程渲染，
+    // 发布/编辑按钮还可能拿新路由 uuid 配旧状态发请求。
+    if (current.value?.course.course_uuid !== courseUuid) {
+      current.value = null
+    }
     loading.value = true
     try {
       current.value = await api.getCourse(courseUuid)
@@ -39,6 +44,7 @@ export const useCourseStore = defineStore('course', () => {
 
   function reset(): void {
     current.value = null
+    courses.value = []
   }
 
   return { courses, current, loading, loadCourses, loadCourse, refreshCurrent, reset }

@@ -24,12 +24,12 @@
 * 用 ``STEPCAFControl_Reader`` / ``IGESCAFControl_Reader`` 读 XCAF 文档，
   才能拿到 ``PRODUCT`` 名与装配层级；``STEPControl_Reader`` 只能拿几何。
 * 每个装配组件按其 SOLID 拆成独立节点，节点名清洗成蛇形；
-  原始名完整保留到 manifest 的 ``source_name``。
+  原始名在转换日志中保留，manifest 只写清洗后的节点名与中文 label。
 * 三角化按 FACE 逐个进行：``BRep_Tool.Triangulation_s(face, loc)``
   （``BRep_Tool.Triangulation`` 在 OCP 绑定里不存在）。
 * 每个 FACE 单独计算法线，平面保持棱角、回转面平滑，不会出现整机"塑料感"。
 * 模型包围盒最大边归一化到 1.0；原始毫米尺寸写入 manifest 的
-  ``dimensions_mm`` / ``scale_to_unit``，查看器可据此按真实比例显示。
+  ``dimensions_mm`` / ``scale_to_unit``，用于运动学换算与数据核对（查看器只做归一化显示）。
 
 输出：
 
@@ -657,9 +657,11 @@ def infer_explode_axis(parts: list[Part], dimensions_mm: tuple[float, float, flo
             centers = [(p.bbox[axis] + p.bbox[axis + 3]) / 2 for p in parts]
             spreads.append(max(centers) - min(centers))
         best = max(range(3), key=lambda i: spreads[i])
-        # 跨度差别 < 5% 视为分不出，用包围盒长边
-        if spreads[best] > max(spreads) * 0.95 and spreads[best] > 1e-6:
-            return best
+        ordered = sorted(spreads, reverse=True)
+        # 跨度差别 < 5% 视为分不出（对称装配），退回包围盒长边。
+        if ordered[0] > 1e-6 and (ordered[0] - ordered[1]) <= ordered[0] * 0.05:
+            return max(range(3), key=lambda i: float(dimensions_mm[i]))
+        return best
     return max(range(3), key=lambda i: float(dimensions_mm[i]))
 
 
@@ -840,7 +842,8 @@ def convert_one(
     write_glb(deps, ok_parts, glb_path, mid, scale)
     t_write = time.time() - t_mesh
 
-    manifest = build_manifest(mid, parts, dimensions, scale)
+    # 网格化失败的零件不在 GLB 里，也不能写进 manifest（否则加载器报节点不存在）。
+    manifest = build_manifest(mid, ok_parts, dimensions, scale)
     manifest_path = out_dir / f"{mid}.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -862,6 +865,10 @@ def convert_one(
         )
     if meta["format"] == "IGES" and not any(p.volume_mm3 for p in parts):
         stats["warnings"].append("IGES 无实体拓扑：体积列显示 —（曲面围成的壳没有封闭体积）")
+    if stats["failed"]:
+        stats["warnings"].append(
+            "零件网格化失败，已从 GLB 与 manifest 排除：" + ", ".join(stats["failed"])
+        )
     return manifest, stats
 
 
@@ -984,8 +991,8 @@ def main() -> int:
         )
         for warning in stats["warnings"]:
             print(f"  ⚠ {warning}")
-        if manifest["conversion"]["failed_parts"]:
-            print(f"  ⚠ 失败零件：{', '.join(manifest['conversion']['failed_parts'])}")
+        if stats["failed"]:
+            print(f"  ⚠ 失败零件：{', '.join(stats['failed'])}")
             partial += 1
         ok += 1
         summaries.append({"file": str(path), "ok": True, **stats, "manifest": str(out_dir / f"{stats['model_id']}.json")})

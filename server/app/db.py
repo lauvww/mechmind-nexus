@@ -79,6 +79,12 @@ def _apply_light_migrations() -> None:
             if column not in names:
                 conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")  # noqa: S608
                 logger.info("已补充列 %s.%s", table, column)
+        # 用户名是登录标识，唯一性不能只靠“先查后插”；旧库也要补索引。
+        # 用 lower() 保证大小写不敏感；已有重复数据会在这里直接暴露，避免带病运行。
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_user_username_lower "
+            "ON mm_user(lower(username))"
+        )
 
 
 def init_db(seed_admin: bool = True) -> None:

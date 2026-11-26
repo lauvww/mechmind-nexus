@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
-from app.core.deps import ensure_can_view, get_course_or_404
+from app.core.deps import can_edit, ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
 from app.db import get_session
 from app.models import LearningResource, QuizAttempt, QuizItem, User, UserRole
@@ -85,6 +85,8 @@ def submit_attempt(
         course_uuid=course.course_uuid,
         resource_id=body.resource_id,
         answers=[answer.model_dump() for answer in body.answers],
+        # 学生只能批改已审核测验；教师/管理员预览草稿时保留原有能力。
+        allow_unapproved=user.role != UserRole.STUDENT,
     )
 
 
@@ -148,8 +150,21 @@ def get_attempt(
     row = session.get(QuizAttempt, attempt_id)
     if row is None:
         raise HTTPException(status_code=404, detail="作答记录不存在")
-    if row.user_id != user.id and user.role == "student":
-        raise HTTPException(status_code=403, detail="无权查看他人的作答")
+    if row.user_id != user.id:
+        # 本人 / 管理员 / 该课程负责人可读；普通教师不能凭 attempt id 读别人的课程。
+        if user.role != UserRole.ADMIN:
+            course = get_course_or_404(session, row.course_uuid)
+            if not can_edit(user, course):
+                raise HTTPException(status_code=403, detail="无权查看他人的作答")
+    details = list(row.details or [])
+    item_ids = [int(item.get("quiz_item_id")) for item in details if item.get("quiz_item_id") is not None]
+    if item_ids:
+        items = session.exec(select(QuizItem).where(QuizItem.id.in_(item_ids))).all()
+        stem_map = {int(item.id): item.stem for item in items if item.id is not None}
+        details = [
+            {**item, "stem": stem_map.get(int(item.get("quiz_item_id") or 0), "")}
+            for item in details
+        ]
     return {
         "id": row.id,
         "resource_id": row.resource_id,
@@ -157,7 +172,7 @@ def get_attempt(
         "score": row.score,
         "total": row.total,
         "correct": row.correct,
-        "details": row.details,
+        "details": details,
         "weak_kp_ids": row.weak_kp_ids,
         "degraded": row.degraded,
         "created_at": row.created_at.isoformat() if row.created_at else None,

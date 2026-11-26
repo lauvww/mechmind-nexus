@@ -277,7 +277,7 @@ function cost(value: number): string {
       <el-table v-if="users.length" :data="users" size="small">
         <el-table-column prop="id" label="#" width="60" />
         <el-table-column prop="email" label="邮箱" min-width="200" />
-        <el-table-column prop="username" label="昵称" width="140" />
+        <el-table-column prop="username" label="用户名（登录名）" width="140" />
         <el-table-column label="角色" width="150">
           <template #default="{ row }">
             <el-select :model-value="row.role" size="small" @change="(value: string) => changeRole(row, value)">

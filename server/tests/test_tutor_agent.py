@@ -106,7 +106,7 @@ def test_extractive_answer_marks_not_ai_generated():
         chunk_id=1, document_id=1, kp_id=None, title="讲义", text="原文内容", score=0.9
     )
     answer = tutor_agent.extractive_answer([candidate])
-    assert answer.startswith("（AI 未配置")
+    assert answer.startswith("（以下为课程原文摘录")
     assert "原文内容" in answer
 
 

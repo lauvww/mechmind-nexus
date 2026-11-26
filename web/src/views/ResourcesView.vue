@@ -9,7 +9,7 @@
  * 3. 生成失败被拒答时明确展示原因（而不是给一个空资源）；
  * 4. 每个资源都展示完整 citations 与 license。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as mech from '@/api/mechmind'
@@ -29,11 +29,16 @@ import {
 } from '@/utils/resourceContent'
 
 const auth = useAuthStore()
+let abortController: AbortController | null = null
+let componentUnmounted = false
 const route = useRoute()
 const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
+/** 只有课程负责人（或管理员）能生成、审核、删除；与后端权限一致。 */
+const canEdit = computed(() => auth.canEditCourse(store.current?.course ?? null))
 
 const resources = ref<Resource[]>([])
+const resourceTotal = ref(0)
 const loading = ref(false)
 const filterType = ref('')
 const filterStatus = ref('')
@@ -67,6 +72,11 @@ const kpTitle = computed(() => {
   return points.value.find((point) => point.id === kpId)?.title ?? ''
 })
 
+/** 根节点代码是内部标识，不直接展示给学生/教师。 */
+function kpLabel(point: { code: string; title: string }): string {
+  return point.code === 'ROOT' ? '课程总览' : `${point.code} ${point.title}`
+}
+
 /** 只保留面向教师的说明，不暴露模型、检索等实现细节。 */
 function readableReason(text: string): string {
   if (/知识库|检索|LLM|模型|供应商|降级|无依据|索引/i.test(text)) {
@@ -82,6 +92,11 @@ const visibleResources = computed(() => {
   return resources.value.filter((row) => row.title.toLowerCase().includes(text))
 })
 
+onBeforeUnmount(() => {
+  componentUnmounted = true
+  abortController?.abort()
+})
+
 onMounted(async () => {
   await store.loadCourse(courseUuid.value)
   if (points.value.length) generateForm.kp_id = points.value[0].id
@@ -95,13 +110,14 @@ async function refresh(): Promise<void> {
   const request = ++listSeq
   loading.value = true
   try {
-    const rows = await mech.listResources({
+    const page = await mech.listResourcesWithTotal({
       course_uuid: courseUuid.value,
       resource_type: filterType.value || undefined,
       status: filterStatus.value || undefined,
     })
     if (request !== listSeq) return
-    resources.value = rows
+    resources.value = page.items
+    resourceTotal.value = page.total
   } finally {
     if (request === listSeq) loading.value = false
   }
@@ -121,6 +137,8 @@ async function generate(): Promise<void> {
   try {
     if (streamMode.value) {
       let pending: Resource | null = null
+      abortController?.abort()
+      abortController = new AbortController()
       await mech.generateResourceStream(
         {
           course_uuid: courseUuid.value,
@@ -143,6 +161,7 @@ async function generate(): Promise<void> {
             streamError.value = payload.message
           }
         },
+        abortController.signal,
       )
       if (pending) {
         lastResult.value = pending
@@ -167,13 +186,20 @@ async function generate(): Promise<void> {
         ElMessage.success(`${typeLabel}生成完成`)
       }
     }
-    await refresh()
   } catch (error) {
-    // 流式 fetch 不走 axios 拦截器：401/网络错误必须自己兜住，否则只有空气泡
+    // 流式 fetch 不走 axios 拦截器：401/网络错误必须自己兜住，否则只有空气泡。
+    if (componentUnmounted) return
     const message = error instanceof Error ? error.message : String(error)
-    ElMessage.error(`生成失败：${message.slice(0, 200)}`)
+    ElMessage.error(`生成失败：${readableReason(message).slice(0, 200)}`)
   } finally {
+    if (componentUnmounted) return
     generating.value = false
+  }
+  // 生成成功与列表刷新失败分开：否则“资源已生成 + 刷新失败”会提示成生成失败。
+  try {
+    await refresh()
+  } catch {
+    if (!componentUnmounted) ElMessage.warning('列表刷新失败，请稍后手动刷新')
   }
 }
 
@@ -264,12 +290,14 @@ function summaryOf(row: Resource): string {
     <div class="mm-page-title">
       <div>
         <h2>学习资源</h2>
-        <div class="mm-muted sub">为课程准备讲义、导图、测验等学习材料</div>
+        <div class="mm-muted sub">
+          {{ canEdit ? '为课程准备讲义、导图、测验等学习材料' : '讲义、导图、测验等学习材料' }}
+        </div>
       </div>
-      <el-tag effect="plain" round>{{ resources.length }} 份资源</el-tag>
+      <el-tag effect="plain" round>{{ resourceTotal }} 份资源</el-tag>
     </div>
 
-    <el-card v-if="auth.isTeacher" shadow="never" class="block">
+    <el-card v-if="canEdit" shadow="never" class="block">
       <template #header>
         <div class="card-head">
           <span>生成资源</span>
@@ -287,7 +315,7 @@ function summaryOf(row: Resource): string {
           <el-option
             v-for="point in points"
             :key="point.id"
-            :label="`${point.code} ${point.title}`"
+            :label="kpLabel(point)"
             :value="point.id"
           />
         </el-select>
@@ -425,7 +453,7 @@ function summaryOf(row: Resource): string {
           <div class="card-actions" @click.stop>
             <el-button text size="small" @click="openDetail(row)">查看</el-button>
             <el-button
-              v-if="auth.isTeacher && row.status !== 'approved'"
+              v-if="canEdit && row.status !== 'approved'"
               text
               size="small"
               type="success"
@@ -434,7 +462,7 @@ function summaryOf(row: Resource): string {
               通过
             </el-button>
             <el-button
-              v-if="auth.isTeacher && row.status !== 'rejected'"
+              v-if="canEdit && row.status !== 'rejected'"
               text
               size="small"
               type="warning"
@@ -442,7 +470,7 @@ function summaryOf(row: Resource): string {
             >
               驳回
             </el-button>
-            <el-button v-if="auth.isTeacher" text size="small" type="danger" @click="remove(row)">
+            <el-button v-if="canEdit" text size="small" type="danger" @click="remove(row)">
               删除
             </el-button>
           </div>
@@ -451,7 +479,7 @@ function summaryOf(row: Resource): string {
 
       <el-empty
         v-if="!loading && !visibleResources.length"
-        :description="keyword ? '没有匹配的资源' : '还没有资源，先在上面生成一份'"
+        :description="keyword ? '没有匹配的资源' : canEdit ? '还没有资源，先在上面生成一份' : '老师还没有发布资源，请稍后再来'"
       />
     </el-card>
 
@@ -493,7 +521,7 @@ function summaryOf(row: Resource): string {
           <CitationList :citations="detail.citations" />
         </div>
 
-        <div v-if="auth.isTeacher" class="dialog-actions">
+        <div v-if="canEdit" class="dialog-actions">
           <el-button
             v-if="detail.status !== 'approved'"
             type="success"

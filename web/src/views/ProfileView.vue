@@ -75,8 +75,9 @@ function dimensionValue(key: string): string[] {
   return []
 }
 
-function confidence(key: string): number {
-  return Math.round(((profile.value?.confidence?.[key] ?? 0) as number) * 100)
+function completeness(key: string): number {
+  // “完善度”只表示这一维是否已经采集到内容；模型把握程度不再直接展示给学生。
+  return dimensionValue(key).length ? 100 : 0
 }
 
 const filledCount = computed(
@@ -117,7 +118,7 @@ const samples = [
         <div v-for="dim in DIMENSIONS" :key="dim.key" class="dim-card">
           <div class="dim-head">
             <span class="dim-label">{{ dim.label }}</span>
-            <span class="mm-muted conf">完善度 {{ confidence(dim.key) }}%</span>
+            <span class="mm-muted conf">完善度 {{ completeness(dim.key) }}%</span>
           </div>
           <div class="dim-hint mm-muted">{{ dim.hint }}</div>
           <div v-if="dimensionValue(dim.key).length" class="dim-values">
@@ -133,11 +134,11 @@ const samples = [
           </div>
           <div v-else class="mm-muted empty">待补充</div>
           <el-progress
-            :percentage="confidence(dim.key)"
+            :percentage="completeness(dim.key)"
             :show-text="false"
             :stroke-width="5"
             class="conf-bar"
-            :status="confidence(dim.key) >= 70 ? 'success' : undefined"
+            :status="completeness(dim.key) >= 70 ? 'success' : undefined"
           />
         </div>
       </div>

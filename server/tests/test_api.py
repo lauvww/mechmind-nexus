@@ -54,6 +54,24 @@ def test_register_duplicate_username(client: TestClient):
     assert second.status_code == 409
 
 
+def test_register_rejects_at_in_username(client: TestClient):
+    """用户名是登录标识，含 @ 会被当成邮箱，注册阶段直接拒绝。"""
+    response = client.post(
+        "/api/auth/register",
+        json={"email": "atname@test.edu.cn", "password": "pass12345", "username": "a@b"},
+    )
+    assert response.status_code == 422
+
+
+def test_login_old_client_email_field_still_works(client: TestClient, teacher):
+    """旧客户端只传 email 字段，identifier 为空时仍要能登录。"""
+    response = client.post(
+        "/api/auth/login",
+        json={"email": teacher.email, "password": "pass12345"},
+    )
+    assert response.status_code == 200
+
+
 def test_register_defaults_to_student(client: TestClient):
     response = client.post(
         "/api/auth/register",
@@ -177,6 +195,34 @@ def test_course_detail_returns_chapters_points_blocks(
     assert detail["chapters"]
     assert detail["knowledge_points"]
     assert detail["content_blocks"]
+
+
+def test_clearing_chapter_syncs_redundant_title(
+    client: TestClient, teacher_headers, course
+):
+    """知识点移出章节时，chapter 标题必须同步清空，否则检索提示词读到旧章节。"""
+    chapter = client.post(
+        f"/api/courses/{course.course_uuid}/chapters",
+        json={"title": "会被移除的章节"},
+        headers=teacher_headers,
+    ).json()
+    point = client.post(
+        f"/api/courses/{course.course_uuid}/knowledge-points",
+        json={"code": "7.1", "title": "章内知识点", "chapter_id": chapter["id"]},
+        headers=teacher_headers,
+    )
+    assert point.status_code == 200, point.text
+    point_id = point.json()["id"]
+    assert point.json()["chapter"] == "会被移除的章节"
+
+    patched = client.patch(
+        f"/api/knowledge-points/{point_id}",
+        json={"chapter_id": None},
+        headers=teacher_headers,
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["chapter_id"] is None
+    assert patched.json()["chapter"] == ""
 
 
 def test_duplicate_knowledge_code_rejected(
@@ -1106,3 +1152,17 @@ def test_teacher_sees_own_drafts_in_global_asset_list(
         "/api/v1/mechmind/assets3d?include_drafts=true", headers=student_headers
     ).json()
     assert all(row["id"] != asset["id"] for row in student_view["assets"])
+
+
+def test_global_draft_owner_can_get_detail(client: TestClient, teacher_headers):
+    """无课程的全局草稿：列表可见，按 id 取详情也必须可见（曾经 404）。"""
+    created = client.post(
+        "/api/v1/mechmind/assets3d",
+        json={"name": "无课程全局草稿"},
+        headers=teacher_headers,
+    )
+    assert created.status_code == 200, created.text
+    asset = created.json()
+    detail = client.get(f"/api/v1/mechmind/assets3d/{asset['id']}", headers=teacher_headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["id"] == asset["id"]

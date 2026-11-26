@@ -36,6 +36,8 @@ const MANIFESTS = [
     manifest: 'assets3d/manifests/平行四边形机构.json',
     glb: null,
   },
+  // 曲柄摇杆的 GLB 带贴图，Node 侧 GLTFLoader 需要 DOM/image 环境，
+  // 当前脚本不加载它；它的铰点已在浏览器验收与 check_rocker 中单独核对。
 ]
 
 const rad = (deg) => (deg * Math.PI) / 180
@@ -683,6 +685,22 @@ async function main() {
   console.log(`B 同名铰点 max gap       ${globalMax.jointGapMm.toExponential(2)} mm`)
   console.log(`B 杆长 max|Δ|            ${globalMax.rodMm.toExponential(2)} mm`)
   console.log(`驱动角 0 vs 建模位姿      ${globalMax.restPose.toExponential(2)} 场景单位`)
+
+  // 阈值回归：只打印不判定会让“精度从 1e-14 退化到 1e-3”仍然 exit 0。
+  const limits = {
+    position: 1e-9,
+    residual: 1e-10,
+    jointGapMm: 1e-6,
+    rodMm: 1e-9,
+    restPose: 1e-12,
+  }
+  const failures = Object.entries(limits)
+    .filter(([key, limit]) => globalMax[key] > limit)
+    .map(([key, limit]) => `${key}=${globalMax[key].toExponential(2)} > ${limit}`)
+  if (failures.length) {
+    console.error(`精度超限：${failures.join('，')}`)
+    process.exitCode = 1
+  }
 }
 
 main().catch((error) => {

@@ -53,7 +53,7 @@ export interface ContentBlock {
   id: number
   course_uuid: string
   chapter_id: number | null
-  block_type: 'markdown' | 'image' | 'asset3d' | 'quiz_ref'
+  block_type: 'markdown'
   title: string
   payload: Record<string, unknown>
   order_index: number

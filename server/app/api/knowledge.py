@@ -256,14 +256,15 @@ def _store_document(
         created_at=utcnow(),
     )
     session.add(document)
-    session.commit()
-    session.refresh(document)
-
+    # 先 flush 拿 id；索引成功时 index_document 内部提交，索引失败则整笔（文档+分块）
+    # 随会话关闭回滚，不会留下“文档已入库但没有分块”的半成品。
+    session.flush()
     chunk_count = 0
     if auto_index:
         chunk_count = indexing.index_document(session, document)
-        session.refresh(document)
-
+    else:
+        session.commit()
+    session.refresh(document)
     return {**document_payload(document), "indexed_chunks": chunk_count}
 
 
@@ -305,14 +306,16 @@ def _decode_upload(raw: bytes, filename: str) -> tuple[str, str]:
         return text.strip(), "pdf"
     if lower.endswith(".md"):
         return raw.decode("utf-8", errors="replace").strip(), "md"
-    return raw.decode("utf-8", errors="replace").strip(), "txt"
+    if lower.endswith(".txt"):
+        return raw.decode("utf-8", errors="replace").strip(), "txt"
+    raise HTTPException(status_code=422, detail="只支持 .txt / .md / .pdf 文件")
 
 
 @router.post("/knowledge/documents/upload", summary="上传资料文件（txt/md/pdf）")
 def upload_document(
     course_uuid: str = Form(...),
     title: str = Form(...),
-    license: str = Form(...),
+    license: str = Form(default=""),
     kp_id: Optional[int] = Form(default=None),
     auto_index: bool = Form(default=True),
     file: UploadFile = File(...),

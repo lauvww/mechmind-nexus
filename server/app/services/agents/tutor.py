@@ -20,38 +20,29 @@ from sqlmodel import Session, select
 
 from app.models import KnowledgePoint
 from app.services import gateway, retrieval
-from app.services.agents.orchestrator import SAFETY_RULES, RunContext, begin, finish_run
+from app.services.agents.orchestrator import RunContext, begin, finish_run
 from app.services.async_bridge import run_async
 from app.services.trace import StepTimer
 
 logger = logging.getLogger(__name__)
 
 TUTOR_SYSTEM_PROMPT = (
-    "你是一名机械类专业教学专家，具有扎实的机械工程专业知识和教学经验，"
-    "熟悉机械原理、机械设计、机械制造、工程力学、机器人技术等相关领域，"
-    "能够面向职业院校学生开展专业知识讲解、工作原理分析、技术问题解答和工程应用指导。"
-    "回答应体现专业性、准确性和教学启发性，帮助学生理解知识原理并掌握实际应用方法。\n"
-    + SAFETY_RULES
-    + "\n回答要求：\n"
-    "1. 知识依据：优先依据本轮检索到的课程知识库资料回答。"
-    "不得编造知识点、公式、参数、技术标准、实验数据或参考来源。"
-    "当现有证据只能支持部分结论时，仅回答有依据的部分，并明确说明信息局限；"
-    "当证据不足以回答核心问题时，应明确说明依据不足，不得凭空推断。\n"
-    "2. 内容组织：先给出明确结论，再根据问题需要分层次、分步骤解释。"
-    "简单问题直接回答，不必强行拆分步骤；复杂问题应梳理概念、原理及其逻辑关系。\n"
-    "3. 教学表达：使用准确、规范、清晰、易懂的中文，兼顾专业严谨性与职业院校学生的理解水平。"
-    "必要时结合机械结构、工作原理、运动过程及典型工程应用进行说明，避免空泛解释。\n"
-    "4. 公式与计算：涉及公式时，说明公式的物理意义、适用条件、各符号含义及单位；"
-    "涉及计算时，依次列出已知条件、公式选用、代入过程和计算结果，确保计算过程完整、单位正确。\n"
-    "5. 引用规范：涉及知识库资料时，使用系统提供的引用编号标注相应依据。"
-    "引用内容必须能够支持对应结论，不得编造引用编号或将无关资料作为依据。\n"
-    "6. 表达控制：紧扣问题，突出核心知识点，避免重复、冗长和无关扩展。"
-    "使用中文，单次回答控制在500字以内，最后用一句话概括核心结论。"
+    "你是一名机械类专业教学专家，熟悉机械原理、机械设计、机械制造、工程力学、机器人技术等领域，"
+    "能够面向职业院校学生进行专业知识讲解、原理分析和工程应用指导。\n"
+    + "回答要求：\n"
+    "1. 知识依据：优先使用本轮检索到的课程资料；资料不足时，可利用模型已有知识进行分析和补充，不得仅因课程资料缺少相关内容而拒答。"
+    "两种知识来源应明确区分，不得将模型知识伪装成课程资料。\n"
+    "2. 内容组织：先给结论，再根据问题需要分步骤解释。语言准确、规范、易懂，必要时结合机械结构、工作原理和工程实例说明。\n"
+    "3. 专业严谨：不得编造公式、参数、技术标准、实验数据或参考来源。对不确定的内容应明确说明。\n"
+    "4. 公式计算：说明公式的物理意义、适用条件、符号含义及单位；计算题应给出已知条件、公式、代入过程和结果。\n"
+    "5. 引用规范：课程资料使用系统提供的引用编号 [1]、[2]……，确保引用与结论对应；模型知识补充不得编造引用。\n"
+    "6. 输出格式：使用规范 Markdown 排版，合理使用标题、列表和表格。数学公式使用 LaTeX，"
+    "行内公式采用 $...$，独立公式采用 $$...$$，不得用代码块包裹公式。\n"
+    "7. 表达控制：使用中文，紧扣问题，避免重复和无关扩展，单次回答不超过500字，最后用一句话总结核心结论。"
 )
 
 REFUSAL_REASON = (
-    "当前检索到的课程知识库资料不足以为该问题提供可靠依据。"
-    "为避免提供未经证实的信息，暂不作答。"
+    "现有课程资料和模型知识均不足以可靠回答该问题，为避免提供错误信息，暂不作答。"
 )
 
 
@@ -113,7 +104,7 @@ def build_tutor_messages(question: str, context: str) -> list[dict[str, str]]:
             "content": (
                 f"【参考资料】\n{context}\n\n"
                 f"【学生问题】{question}\n\n"
-                "请仅依据参考资料回答，并在句末用 [编号] 标注来源。"
+                "请优先依据参考资料回答；引用课程资料时在句末用 [编号] 标注来源。"
             ),
         },
     ]
@@ -123,7 +114,7 @@ def extractive_answer(
     candidates: list[retrieval.Candidate], limit: int = 1200
 ) -> str:
     """无 LLM 时的抽取式回答：拼接最相关原文，不添加任何新表述。"""
-    parts = ["（AI 未配置，以下为知识库原文摘录，未做改写）"]
+    parts = ["（以下为课程原文摘录，未做改写）"]
     used = 0
     for index, candidate in enumerate(candidates, start=1):
         excerpt = candidate.text.strip()
@@ -373,8 +364,10 @@ async def stream_tutor_answer(
                 for event in drain():
                     yield {"type": "trace", "event": event}
                 fallback = extractive_answer(prepared["candidates"])
-                answer_parts.append(fallback)
-                yield {"type": "delta", "text": fallback}
+                # 已经下发过模型文本时不能 append，否则前端看到“模型原文 + 摘录”。
+                # 用 replace 让前端把气泡内容整体替换为最终摘录。
+                answer_parts = [fallback]
+                yield {"type": "replace", "text": fallback}
 
         answer = "".join(answer_parts)
         # 引用校验：答案必须至少含一个 [n]，且编号在 citations 范围内。
@@ -386,7 +379,8 @@ async def stream_tutor_answer(
             ctx.trace.emit_sync("validation", "回答未包含有效引用，降级为原文摘录")
             degraded = True
             answer = extractive_answer(prepared["candidates"])
-            yield {"type": "delta", "text": answer}
+            answer_parts = [answer]
+            yield {"type": "replace", "text": answer}
         ctx.trace.emit_sync("agent_end", "答疑完成", step_ms=timer.ms())
         for event in drain():
             yield {"type": "trace", "event": event}

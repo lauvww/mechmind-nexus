@@ -14,6 +14,7 @@ from datetime import timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
@@ -31,7 +32,7 @@ router = APIRouter()
 
 
 class ProviderCreate(BaseModel):
-    """创建/更新供应商。``api_key`` 为空表示"沿用原值"。"""
+    """创建供应商。``api_key`` 为空表示"沿用原值"。"""
 
     name: str = Field(min_length=1, max_length=120)
     base_url: str = Field(min_length=1, max_length=500)
@@ -44,6 +45,22 @@ class ProviderCreate(BaseModel):
     output_price_per_mtok: float = 0.0
     is_enabled: bool = True
     is_default: bool = False
+
+
+class ProviderUpdate(BaseModel):
+    """局部更新供应商：只改显式传入的字段。"""
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    base_url: Optional[str] = Field(default=None, min_length=1, max_length=500)
+    api_key: Optional[str] = Field(default=None, max_length=500)
+    model_fast: Optional[str] = None
+    model_standard: Optional[str] = None
+    model_pro: Optional[str] = None
+    embedding_model: Optional[str] = None
+    input_price_per_mtok: Optional[float] = None
+    output_price_per_mtok: Optional[float] = None
+    is_enabled: Optional[bool] = None
+    is_default: Optional[bool] = None
 
 
 def _checked_base_url(raw: str) -> str:
@@ -136,32 +153,33 @@ def create_provider(
 @router.patch("/admin/llm/providers/{provider_id}", summary="更新 LLM 供应商")
 def update_provider(
     provider_id: int,
-    body: ProviderCreate,
+    body: ProviderUpdate,
     session: Session = Depends(get_session),
     admin: User = Depends(require_admin),
 ) -> dict:
-    """更新供应商；``api_key`` 留空表示不修改已保存的密钥。"""
+    """局部更新供应商；``api_key`` 留空/不传表示不修改已保存的密钥。"""
     provider = session.get(LLMProvider, provider_id)
     if provider is None:
         raise HTTPException(status_code=404, detail="供应商不存在")
 
-    provider.name = body.name
-    provider.base_url = _checked_base_url(body.base_url)
-    if body.api_key:
-        provider.api_key_encrypted = encrypt_secret(body.api_key)
-    provider.model_fast = body.model_fast
-    provider.model_standard = body.model_standard
-    provider.model_pro = body.model_pro
-    provider.embedding_model = body.embedding_model
-    provider.input_price_per_mtok = body.input_price_per_mtok
-    provider.output_price_per_mtok = body.output_price_per_mtok
-    provider.is_enabled = body.is_enabled
-    provider.is_default = body.is_default
+    data = body.model_dump(exclude_unset=True)
+    if data.get("api_key"):
+        provider.api_key_encrypted = encrypt_secret(data.pop("api_key"))
+    else:
+        data.pop("api_key", None)
+    if "base_url" in data:
+        data["base_url"] = _checked_base_url(data["base_url"])
+    for field, value in data.items():
+        setattr(provider, field, value)
     provider.updated_at = utcnow()
     session.add(provider)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="供应商配置冲突，请刷新后重试") from None
     session.refresh(provider)
-    if body.is_default:
+    if data.get("is_default"):
         _clear_other_defaults(session, provider.id)
         session.commit()
     return payload(provider)

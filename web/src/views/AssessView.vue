@@ -50,7 +50,7 @@ async function refresh(): Promise<void> {
   loadError.value = ''
   try {
     const [list, rows] = await Promise.all([
-      mech.listResources({ course_uuid: courseUuid.value, resource_type: 'quiz' }),
+      mech.listResources({ course_uuid: courseUuid.value, resource_type: 'quiz', status: 'approved' }),
       mech.getMastery(courseUuid.value),
     ])
     // 学生只能取到 approved；教师能看到 draft，但只有 approved 适合作答
@@ -109,6 +109,8 @@ async function submit(): Promise<void> {
     })
     ElMessage.success('已批改')
     await refresh()
+  } catch {
+    // 422/403 的具体原因已由 http 拦截器统一提示，这里只结束 loading。
   } finally {
     submitting.value = false
   }
@@ -153,7 +155,7 @@ const scoreText = computed(() => {
             :description="loadError"
           />
           <div v-else-if="!quizzes.length" class="mm-muted empty">
-            还没有已通过审核的测验。教师需在「学习资源」生成并审核通过后才能作答。
+            还没有可作答的测验，请稍后再来看看。
           </div>
           <div
             v-for="quiz in quizzes"
@@ -288,7 +290,7 @@ const scoreText = computed(() => {
           <el-card v-if="result" shadow="never" class="block">
             <template #header><span>掌握度变化</span></template>
             <el-table :data="result.mastery" size="small">
-              <el-table-column prop="kp_id" label="知识点" width="90" />
+              <el-table-column prop="kp_title" label="知识点" min-width="160" />
               <el-table-column label="作答前" width="100">
                 <template #default="{ row }">{{ (row.before * 100).toFixed(0) }}%</template>
               </el-table-column>
@@ -327,7 +329,7 @@ const scoreText = computed(() => {
           <el-tag size="small" :type="row.correct ? 'success' : 'danger'" effect="plain">
             {{ row.correct ? '正确' : '错误' }}
           </el-tag>
-          <span class="mm-mono">题目 #{{ row.quiz_item_id }}</span>
+          <span>{{ row.stem || '题目内容' }}</span>
           <span class="mm-muted">得分 {{ (row.score * 100).toFixed(0) }}%</span>
           <div class="mm-muted detail-text">{{ row.feedback }}</div>
           <div v-if="row.explanation" class="mm-muted detail-text">解析：{{ row.explanation }}</div>

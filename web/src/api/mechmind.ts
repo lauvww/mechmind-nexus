@@ -169,8 +169,9 @@ export async function generateResource(payload: {
 export async function generateResourceStream(
   payload: { course_uuid: string; kp_id: number; resource_type: string; profile_hint?: string },
   onEvent: (event: SseEvent) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
-  await postSse('/v1/mechmind/resources/generate/stream', payload, onEvent)
+  await postSse('/v1/mechmind/resources/generate/stream', payload, onEvent, signal)
 }
 
 export async function listResources(params: {
@@ -181,6 +182,18 @@ export async function listResources(params: {
 }): Promise<Resource[]> {
   const { data } = await http.get<{ resources: Resource[] }>('/v1/mechmind/resources', { params })
   return data.resources
+}
+
+/** 与列表同一接口，保留总数；页面用总数提示“共 N 份”，搜索范围仍是当前页。 */
+export async function listResourcesWithTotal(params: {
+  course_uuid: string
+  resource_type?: string
+  status?: string
+  kp_id?: number
+  limit?: number
+}): Promise<{ items: Resource[]; total: number }> {
+  const { data } = await http.get<{ resources: Resource[]; total: number }>('/v1/mechmind/resources', { params })
+  return { items: data.resources, total: data.total ?? data.resources.length }
 }
 
 export async function getResource(resourceId: number): Promise<Resource> {

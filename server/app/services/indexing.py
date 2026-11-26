@@ -172,7 +172,7 @@ def _split_by_sentence(text: str, target: int, overlap: int) -> list[str]:
     return [chunk for chunk in chunks if chunk]
 
 
-def delete_document_chunks(session: Session, document_id: int) -> int:
+def delete_document_chunks(session: Session, document_id: int, *, commit: bool = True) -> int:
     """删除某文档的全部分块，返回删除条数。"""
     existing = list(
         session.exec(
@@ -181,8 +181,9 @@ def delete_document_chunks(session: Session, document_id: int) -> int:
     )
     count = len(existing)
     session.exec(delete(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id))
-    session.commit()
-    retrieval.invalidate_cache()
+    if commit:
+        session.commit()
+        retrieval.invalidate_cache()
     return count
 
 
@@ -192,7 +193,7 @@ def index_document(session: Session, document: KnowledgeDocument) -> int:
     该操作是幂等的：重复调用会先删除旧分块再重建，因此可以安全地在
     "资料编辑后重新索引"时调用。
     """
-    delete_document_chunks(session, int(document.id))
+    delete_document_chunks(session, int(document.id), commit=False)
 
     chunks = split_text(document.raw_text)
     created: list[KnowledgeChunk] = []

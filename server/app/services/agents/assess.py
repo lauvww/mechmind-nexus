@@ -169,7 +169,7 @@ def grade_subjective(
             {
                 "matched_points": [],
                 "missing_points": item.rubric or [],
-                "feedback": f"AI 未配置，按要点关键词覆盖率估算得分（覆盖率 {ratio:.0%}）。",
+                "feedback": f"按要点关键词覆盖率估算得分（覆盖率 {ratio:.0%}）。",
             },
             True,
         )
@@ -253,6 +253,7 @@ def run_assessment(
     resource_id: Optional[int],
     answers: list[dict],
     queue=None,
+    allow_unapproved: bool = True,
 ) -> dict:
     """批改一次作答并更新掌握度。
 
@@ -285,17 +286,27 @@ def run_assessment(
         # 旧写法在 resource_id 为空时加载**全库**题目，学生可以拿别的课程的
         # 题目在本课程下刷作答与掌握度。QuizItem 本身没有 course_uuid，
         # 通过所属资源间接限定。
+        resource_query = select(LearningResource).where(
+            LearningResource.course_uuid == course_uuid,
+            LearningResource.resource_type == "quiz",
+        )
+        if not allow_unapproved:
+            # 未指定资源时也必须把范围限制在已审核测验，否则学生可借提交接口
+            # 拿到草稿测验的答案与解析（详情接口是 403，提交接口却 200）。
+            resource_query = resource_query.where(LearningResource.status == "approved")
         course_resource_ids = [
             int(row.id)
-            for row in session.exec(
-                select(LearningResource).where(LearningResource.course_uuid == course_uuid)
-            ).all()
+            for row in session.exec(resource_query).all()
             if row.id is not None
         ]
         if resource_id is not None:
             if resource_id not in course_resource_ids:
                 finish_run(
-                    session, ctx.run, status="failed", trace=ctx.trace.events, error="资源不属于该课程"
+                    session,
+                    ctx.run,
+                    status="refused",
+                    trace=ctx.trace.events,
+                    error="资源不属于该课程",
                 )
                 return {
                     "attempt_id": None,
@@ -394,8 +405,12 @@ def run_assessment(
 
         # 分母必须是"本次应答题数"，而不是"实际批改了几题"。
         # 旧写法下，5 道题只提交 1 道且答对，就记 100 分。
-        expected_count = len(items) or 1
-        overall = total_score / expected_count
+        # 指定测验时，分母是该测验的全部题目；课程范围提交时，分母是本次
+        # 实际提交的题目数，避免“提交 2 题却被全课程 5 题摊薄”的语义漂移。
+        expected_count = (
+            len(items) if resource_id is not None else len(seen_items & set(item_map))
+        ) or 1
+        overall = min(1.0, total_score / expected_count)
         if graded_count < expected_count:
             ctx.trace.emit_sync(
                 "validation",
@@ -421,6 +436,8 @@ def run_assessment(
             mastery_changes.append(
                 {
                     "kp_id": kp_id,
+                    "kp_code": "",
+                    "kp_title": "",
                     "before": round(before, 4),
                     "after": record.mastery,
                     "attempts": record.attempts,
@@ -428,6 +445,16 @@ def run_assessment(
                 }
             )
         session.commit()
+
+        # 掌握度变化表要显示知识点名称，不能把内部 id 直接给用户。
+        point_rows = session.exec(
+            select(KnowledgePoint).where(KnowledgePoint.id.in_([c["kp_id"] for c in mastery_changes]))  # type: ignore[attr-defined]
+        ).all()
+        point_titles = {int(row.id): (row.code, row.title) for row in point_rows if row.id}
+        for change in mastery_changes:
+            code, title = point_titles.get(int(change["kp_id"]), ("", ""))
+            change["kp_code"] = code
+            change["kp_title"] = title
 
         weak_kp_ids = [
             change["kp_id"] for change in mastery_changes if change["after"] < WEAK_THRESHOLD

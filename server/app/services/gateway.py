@@ -61,7 +61,11 @@ class NoProviderConfigured(RuntimeError):
 
 
 class LLMCallError(RuntimeError):
-    """调用 LLM 失败且重试耗尽。"""
+    """调用 LLM 失败；HTTP 错误尽量带结构化状态码，供重试判定使用。"""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass(slots=True)
@@ -375,7 +379,7 @@ async def _post_chat(
         response = await client.post(url, headers=_headers(provider), json=payload)
     if response.status_code >= 400:
         body = response.text[:500]
-        raise LLMCallError(f"LLM 返回 {response.status_code}: {body}")
+        raise LLMCallError(f"LLM 返回 {response.status_code}: {body}", status_code=response.status_code)
     try:
         return response.json()
     except ValueError:
@@ -546,11 +550,12 @@ async def _try_provider(
 
 def _is_non_retryable(error: Exception) -> bool:
     """4xx（除 408/429）与鉴权问题不重试。"""
+    if isinstance(error, LLMCallError) and error.status_code is not None:
+        return error.status_code in {400, 401, 403, 404, 422}
+    # 兼容非 HTTP 的旧调用点：只把明确的格式错误视为不可重试，
+    # 不再让上游 500 响应体里恰好出现的“返回 400”误导重试策略。
     text = str(error)
-    for code in ("401", "403", "404", "422", "400"):
-        if f"返回 {code}" in text:
-            return True
-    return False
+    return "LLM 返回非 JSON" in text or "响应缺少 choices" in text
 
 
 async def generate_stream(
@@ -589,6 +594,7 @@ async def generate_stream(
         url = f"{provider.base_url}/chat/completions"
 
         parts: list[str] = []
+        reasoning_emitted = False
         prompt_tokens = 0
         completion_tokens = 0
         try:
@@ -596,7 +602,7 @@ async def generate_stream(
                 async with client.stream("POST", url, headers=_headers(provider), json=payload) as response:
                     if response.status_code >= 400:
                         body = (await response.aread()).decode("utf-8", "ignore")[:500]
-                        raise LLMCallError(f"LLM 返回 {response.status_code}: {body}")
+                        raise LLMCallError(f"LLM 返回 {response.status_code}: {body}", status_code=response.status_code)
                     async for raw_line in response.aiter_lines():
                         line = raw_line.strip()
                         if not line or not line.startswith("data:"):
@@ -618,6 +624,7 @@ async def generate_stream(
                             # 再吐最终答案。两者分开下发，前端才能实时展示"思考过程"。
                             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                             if isinstance(reasoning, str) and reasoning:
+                                reasoning_emitted = True
                                 yield {"type": "reasoning", "text": reasoning}
                             text = delta.get("content")
                             if isinstance(text, str) and text:
@@ -626,8 +633,8 @@ async def generate_stream(
         except (httpx.HTTPError, LLMCallError, ValueError, ImportError, OSError) as exc:
             logger.warning("LLM 流式调用失败（provider=%s）：%s", provider.name, exc)
             last_error = exc
-            if parts:
-                # 已经吐字了，换供应商会得到两段拼接的答案，只能降级
+            if parts or reasoning_emitted:
+                # 已经吐过任何内容（正文或思考），换供应商会让前端收到两段拼接，只能降级
                 yield {
                     "type": "degraded",
                     "result": DegradedResult(
@@ -651,6 +658,17 @@ async def generate_stream(
             )
         if not text.strip():
             last_error = LLMCallError("LLM 流式返回空内容")
+            if reasoning_emitted:
+                # 思考过程已经发给前端，换供应商会重复一段 reasoning。
+                yield {
+                    "type": "degraded",
+                    "result": DegradedResult(
+                        reason="LLM 流式返回空内容（已下发思考过程，不再切换供应商）",
+                        model=model,
+                        provider_id=provider.provider_id,
+                    ),
+                }
+                return
             logger.warning("LLM 流式返回空内容（provider=%s），尝试下一个", provider.name)
             continue
 

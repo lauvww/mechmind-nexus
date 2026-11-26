@@ -15,7 +15,7 @@
 * 几何按零件自身包围盒中心居中，装配位置写节点矩阵——查看器绕节点原点旋转，
   零件绕自己的中心转，而不是绕模型中心甩。
 * 包围盒最大边归一化到 1.0；原始毫米尺寸写 manifest 的 ``dimensions_mm``
-  与 ``scale_to_unit``，查看器可据此按真实比例显示。
+  与 ``scale_to_unit``，供运动学换算与数据核对（查看器只做归一化显示）。
 
 零件名：STL 不携带零件名。``--names`` 按面数降序给出中文名（如
 "曲柄,连杆,机架与导轨,滑块"），节点名清洗成蛇形；不给则用 part_N。
@@ -74,7 +74,7 @@ def _unique(name: str, used: set[str]) -> str:
 
 
 def convert(src: Path, out_dir: Path, model_id: str,
-            names: list[str] | None = None, display: str | None = None) -> Path:
+            names: list[str] | None = None) -> Path:
     mesh = trimesh.load_mesh(str(src), force="mesh", process=False)
     if isinstance(mesh, trimesh.Scene):
         mesh = mesh.dump(concatenate=True)

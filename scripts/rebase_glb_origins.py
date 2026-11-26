@@ -46,6 +46,10 @@ def main():
     R = rot_x(args.rotate_x)
     scene = trimesh.load(args.src, force='scene')
     graph = scene.graph
+    unknown = set(forced) - set(scene.geometry)
+    if unknown:
+        print(f'--force 指定的节点不存在：{", ".join(sorted(unknown))}', file=sys.stderr)
+        return 2
     out = trimesh.Scene()
 
     print(f'{"节点":<18}{"原点(场景单位)":>36}   尺寸')
@@ -77,6 +81,7 @@ def main():
 
     out.export(args.dst)
     print(f'\n→ {args.dst}')
+    print('提示：旋转/重定原点会改变包围盒轴序，manifest 的 dimensions_mm 必须按最终 GLB 重新量测。')
     return 0
 
 

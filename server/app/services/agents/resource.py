@@ -6,7 +6,7 @@
 两条硬性规则：
 1. **引用必填**：``citations`` 来自真实检索候选，为空则直接拒绝生成；
 2. **降级不伪装**：无可用 LLM 时用知识库原文汇编模板，``degraded=True``，
-   ``content.notice`` 明确写明"AI 未配置，本内容由知识库原文汇编"。
+   ``content.notice`` 明确写明"本内容由课程原文整理"。
 
 结构校验失败（重试后仍失败）时资源以 ``status=draft`` 落库，并写
 ``validation_error``，供教师审核时看到失败原因。
@@ -37,6 +37,7 @@ from app.services.agents.orchestrator import (
     objective_lines,
 )
 from app.services.async_bridge import run_async
+from app.services.resource_payload import resource_payload
 from app.services.trace import StepTimer
 from app.services.validators import (
     ValidationFailure,
@@ -81,7 +82,7 @@ TYPE_LABELS = {
     "animation": "教学动画脚本",
 }
 
-DEGRADED_NOTICE = "AI 未配置，本内容由知识库原文汇编"
+DEGRADED_NOTICE = "本内容由课程原文整理"
 
 
 # ---------------------------------------------------------------------------
@@ -301,8 +302,8 @@ def build_degraded_content(
             for index, (text, title) in enumerate(zip(excerpts, titles), start=1)
         ]
         return {
-            "title": f"{point.title}（原文汇编）",
-            "summary": f"按知识库原文整理的{point.title}学习材料，共 {len(sections)} 节。",
+            "title": f"{point.title}（课程原文）",
+            "summary": f"按课程原文整理的{point.title}学习材料，共 {len(sections)} 节。",
             "sections": sections,
             "degraded": True,
             "notice": DEGRADED_NOTICE,
@@ -333,7 +334,7 @@ def build_degraded_content(
                     "question_type": "short_answer",
                     "options": [],
                     "answer": text[:600],
-                    "explanation": f"答案直接摘自知识库资料《{titles[index - 1]}》原文。",
+                    "explanation": f"答案直接摘自课程资料《{titles[index - 1]}》。",
                     "difficulty": point.difficulty or "medium",
                     "rubric": ["覆盖原文关键术语", "表述与原文一致"],
                 }
@@ -347,14 +348,14 @@ def build_degraded_content(
                     "question_type": "short_answer",
                     "options": [],
                     "answer": "\n".join(excerpts)[:800],
-                    "explanation": "答案为本知识点全部知识库资料的原文拼接。",
+                    "explanation": "答案为本知识点全部课程资料的原文拼接。",
                     "difficulty": point.difficulty or "medium",
                     "rubric": [f"覆盖资料：《{title}》" for title in dict.fromkeys(titles)],
                 }
             )
         return {
-            "title": f"{point.title}·原文复述测验",
-            "instructions": "本题组由知识库原文直接生成，用于检查对原文要点的掌握程度。",
+            "title": f"{point.title}·内容复述测验",
+            "instructions": "本题组根据课程原文生成，用于检查对课程内容的掌握程度。",
             "questions": questions,
             "degraded": True,
             "notice": DEGRADED_NOTICE,
@@ -370,12 +371,12 @@ def build_degraded_content(
                 "title": f"{title} · 第 {index} 段",
                 "url": "",
                 "why": (meaningful_title(text, f"与「{point.title}」直接相关的原文段落", 80)),
-                "source": f"知识库资料：{title}",
+                "source": f"课程资料：{title}",
             }
             for index, (text, title) in enumerate(zip(excerpts, titles), start=1)
         ]
         return {
-            "title": f"{point.title}·延伸阅读（知识库原文）",
+            "title": f"{point.title}·延伸阅读（课程原文）",
             "items": items,
             "degraded": True,
             "notice": DEGRADED_NOTICE,
@@ -392,7 +393,7 @@ def build_degraded_content(
         for index, text in enumerate(excerpts[:5], start=1)
     ]
     return {
-        "title": f"{point.title}·分镜脚本（原文汇编）",
+        "title": f"{point.title}·分镜脚本（课程原文）",
         "scenes": scenes,
         "degraded": True,
         "notice": DEGRADED_NOTICE,
@@ -426,25 +427,6 @@ def _insert_quiz_items(
                 created_at=utcnow(),
             )
         )
-
-
-def _resource_payload(resource: LearningResource) -> dict:
-    """资源的对外结构。"""
-    return {
-        "id": resource.id,
-        "course_uuid": resource.course_uuid,
-        "kp_id": resource.kp_id,
-        "owner_user_id": resource.owner_user_id,
-        "resource_type": resource.resource_type,
-        "title": resource.title,
-        "content": resource.content,
-        "citations": resource.citations,
-        "status": resource.status,
-        "degraded": resource.degraded,
-        "validation_error": resource.validation_error,
-        "agent_run_id": resource.agent_run_id,
-        "created_at": resource.created_at.isoformat() if resource.created_at else None,
-    }
 
 
 def run_resource_generation(
@@ -675,7 +657,7 @@ def run_resource_generation(
         )
 
         return {
-            "resource": _resource_payload(resource),
+            "resource": resource_payload(resource),
             "refused": False,
             "degraded": degraded,
             "citations": citations,

@@ -44,6 +44,8 @@ function label(type: string): string {
 /** 摘要里只保留面向使用者的说法。 */
 function summary(text: string): string {
   return text
+    .replace(/课程知识库资料/g, '课程资料')
+    .replace(/知识库资料/g, '课程资料')
     .replace(/知识库/g, '课程资料')
     .replace(/检索/g, '查找')
     .replace(/画像/g, '学习情况')

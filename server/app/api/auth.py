@@ -88,6 +88,20 @@ def _check_password_bytes(value: str) -> str:
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
 
 
+def _normalize_username(value: str, *, allow_empty: bool = False) -> str:
+    """用户名是登录标识：去首尾空白，不允许 @（否则会被当成邮箱）。"""
+    username = value.strip()
+    if not username:
+        if allow_empty:
+            return ""
+        raise ValueError("用户名不能为空")
+    if "@" in username:
+        raise ValueError("用户名不能包含 @")
+    if len(username) > 60:
+        raise ValueError("用户名过长（最多 60 个字符）")
+    return username
+
+
 class RegisterRequest(BaseModel):
     """注册请求。"""
 
@@ -109,6 +123,11 @@ class RegisterRequest(BaseModel):
             raise ValueError("邮箱格式不正确")
         return value
 
+    @field_validator("username")
+    @classmethod
+    def _check_username(cls, value: str) -> str:
+        return _normalize_username(value, allow_empty=True)
+
 
 class LoginRequest(BaseModel):
     """登录请求：identifier 为新字段，email 保留给旧客户端。"""
@@ -116,6 +135,13 @@ class LoginRequest(BaseModel):
     identifier: str = Field(default="", max_length=255)
     email: str = Field(default="", max_length=255)
     password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        # bcrypt 只取前 72 字节；登录也必须拒绝超长密码，
+        # 否则 72 字节之后的任意后缀都能通过校验。
+        return _check_password_bytes(value)
 
 
 class ChangePasswordRequest(BaseModel):
@@ -143,6 +169,11 @@ class UserUpdateRequest(BaseModel):
     def _check_password(cls, value: Optional[str]) -> Optional[str]:
         return None if value is None else _check_password_bytes(value)
 
+    @field_validator("username")
+    @classmethod
+    def _check_username(cls, value: Optional[str]) -> Optional[str]:
+        return None if value is None else _normalize_username(value)
+
 
 def user_payload(user: User) -> dict:
     """用户的对外结构（绝不含 password_hash）。"""
@@ -166,6 +197,8 @@ def register(payload: RegisterRequest, session: Session = Depends(get_session)) 
     if exists is not None:
         raise HTTPException(status_code=409, detail="该邮箱已注册")
     username = payload.username.strip() or email.split("@")[0]
+    if "@" in username:
+        raise HTTPException(status_code=422, detail="用户名不能包含 @")
     taken = session.exec(
         select(User).where(func.lower(User.username) == username.lower())
     ).first()
@@ -180,10 +213,11 @@ def register(payload: RegisterRequest, session: Session = Depends(get_session)) 
     session.add(user)
     try:
         session.commit()
-    except IntegrityError:
-        # 并发注册同一邮箱时，先查后插会漏；这里兜住数据库唯一约束。
+    except IntegrityError as exc:
+        # 并发注册时先查后插会漏；数据库唯一索引兜底。
         session.rollback()
-        raise HTTPException(status_code=409, detail="该邮箱已注册") from None
+        detail = "该用户名已被使用" if "username" in str(exc).lower() else "该邮箱已注册"
+        raise HTTPException(status_code=409, detail=detail) from None
     session.refresh(user)
     return {"access_token": create_access_token(user), "token_type": "bearer", "user": user_payload(user)}
 
@@ -195,15 +229,17 @@ def login(payload: LoginRequest, session: Session = Depends(get_session)) -> dic
     三重防护：失败限速（429）、用户不存在时也跑一次 bcrypt（防时序枚举）、
     统一错误文案（不区分"无此账号"与"密码错误"）。
     """
-    raw = (payload.identifier or payload.email).strip()
+    # 老客户端可能发送 email；identifier 为空或全空格时回退到 email。
+    raw = (payload.identifier or "").strip() or (payload.email or "").strip()
     if not raw:
         raise HTTPException(status_code=422, detail="请输入邮箱或用户名")
     key = raw.lower()
     _assert_login_allowed(key)
 
+    user = None
     if "@" in raw:
         user = session.exec(select(User).where(func.lower(User.email) == key)).first()
-    else:
+    if user is None:
         matches = list(
             session.exec(select(User).where(func.lower(User.username) == key)).all()
         )
@@ -212,6 +248,10 @@ def login(payload: LoginRequest, session: Session = Depends(get_session)) -> dic
                 status_code=409, detail="该用户名对应多个账号，请使用邮箱登录"
             )
         user = matches[0] if matches else None
+    user_key = f"user:{user.id}" if user is not None else ""
+    if user_key:
+        # 同一账号用邮箱/用户名两个别名尝试时不能各拿一份配额。
+        _assert_login_allowed(user_key)
     if user is None:
         # 让不存在的账号也消耗一次 bcrypt，响应时间与真实账号一致。
         verify_password(payload.password, _DUMMY_HASH)
@@ -219,10 +259,12 @@ def login(payload: LoginRequest, session: Session = Depends(get_session)) -> dic
         raise HTTPException(status_code=401, detail="账号或密码错误")
     if not verify_password(payload.password, user.password_hash):
         _record_failure(key)
+        _record_failure(user_key)
         raise HTTPException(status_code=401, detail="账号或密码错误")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="账号已被禁用")
     _clear_failures(key)
+    _clear_failures(user_key)
     return {"access_token": create_access_token(user), "token_type": "bearer", "user": user_payload(user)}
 
 
@@ -312,7 +354,12 @@ def update_user(
         user.password_hash = hash_password(payload.new_password)
         user.token_version += 1
     session.add(user)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        detail = "该用户名已被使用" if "username" in str(exc).lower() else "该邮箱已注册"
+        raise HTTPException(status_code=409, detail=detail) from None
     session.refresh(user)
     return user_payload(user)
 

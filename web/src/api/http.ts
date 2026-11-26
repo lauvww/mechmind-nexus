@@ -8,7 +8,8 @@
 import axios, { AxiosError, type AxiosInstance } from 'axios'
 import { ElMessage } from 'element-plus'
 
-const TOKEN_KEY = 'mechmind_token'
+export const TOKEN_KEY = 'mechmind_token'
+export const USER_KEY = 'mechmind_user'
 
 export const http: AxiosInstance = axios.create({
   baseURL: '/api',
@@ -23,6 +24,32 @@ http.interceptors.request.use((config) => {
   }
   return config
 })
+
+/** 统一 401：只清理一次并跳转，避免并发请求刷出多条提示/多次路由替换。 */
+let lastUnauthorizedAt = 0
+
+export function handleUnauthorized(): void {
+  const now = Date.now()
+  if (now - lastUnauthorizedAt < 1200) return
+  lastUnauthorizedAt = now
+  localStorage.removeItem(TOKEN_KEY)
+  localStorage.removeItem(USER_KEY)
+  // 只删 localStorage 不够：Pinia 里的 user 还在，界面继续显示"已登录"。
+  window.dispatchEvent(new CustomEvent('mechmind:unauthorized'))
+}
+
+/** 非 2xx 的 SSE 响应：保留状态码，页面不再靠 message.includes('401') 猜。 */
+export class SseRequestError extends Error {
+  status: number
+  detail: string
+
+  constructor(status: number, detail: string) {
+    super(detail || `SSE 请求失败 ${status}`)
+    this.name = 'SseRequestError'
+    this.status = status
+    this.detail = detail
+  }
+}
 
 http.interceptors.response.use(
   (response) => response,
@@ -41,14 +68,9 @@ http.interceptors.response.use(
       message = JSON.stringify(detail)
     }
 
-    if (status === 401) {
-      localStorage.removeItem(TOKEN_KEY)
-      localStorage.removeItem('mechmind_user')
-      // 只删 localStorage 不够：Pinia 里的 user 还在，界面继续显示"已登录"，
-      // 之后每个受保护接口都 401，用户卡在"登录了但什么都用不了"的半登录态。
-      // 用事件通知 main.ts 重置 store 并走 router.replace（不产生后退记录）。
-      window.dispatchEvent(new CustomEvent('mechmind:unauthorized'))
-    }
+    // 登录/注册接口的 401 是“密码错误”，不是会话过期；不能清掉别的标签页令牌。
+    const isAuthRequest = Boolean(error.config?.url?.includes('/auth/login') || error.config?.url?.includes('/auth/register'))
+    if (status === 401 && !isAuthRequest) handleUnauthorized()
     ElMessage.error(message)
     return Promise.reject(error)
   },
@@ -60,7 +82,7 @@ export function setToken(token: string): void {
 
 export function clearToken(): void {
   localStorage.removeItem(TOKEN_KEY)
-  localStorage.removeItem('mechmind_user')
+  localStorage.removeItem(USER_KEY)
 }
 
 export function getToken(): string | null {
@@ -94,7 +116,15 @@ export async function postSse(
   })
   if (!response.ok) {
     const text = await response.text()
-    throw new Error(`SSE 请求失败 ${response.status}: ${text.slice(0, 300)}`)
+    let detail = text.slice(0, 300)
+    try {
+      const parsed = JSON.parse(text) as { detail?: unknown }
+      if (typeof parsed.detail === 'string') detail = parsed.detail
+    } catch {
+      // 非 JSON 错误响应保留截断文本
+    }
+    if (response.status === 401) handleUnauthorized()
+    throw new SseRequestError(response.status, detail)
   }
   if (!response.body) {
     throw new Error('浏览器不支持流式响应')

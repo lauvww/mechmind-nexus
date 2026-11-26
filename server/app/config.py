@@ -26,6 +26,8 @@ _WEAK_SECRETS = {
     "change-me",
     "secret",
     "please-change",
+    # 2026-11-26 之前 .env.example 自带的占位值：长度足够但完全可猜，必须拒绝。
+    "please-change-this-to-a-random-48-char-secret",
 }
 
 _SECRET_FILE = BASE_DIR / "data" / ".jwt_secret"

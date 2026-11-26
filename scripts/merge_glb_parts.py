@@ -55,6 +55,9 @@ def main(argv):
     unknown = grouped - set(all_nodes)
     if unknown:
         raise SystemExit(f'config 里的节点在 GLB 中不存在：{sorted(unknown)}')
+    expected = sum(len(g['nodes']) for g in cfg['groups'])
+    if expected != len(grouped):
+        raise SystemExit('同一节点不能出现在多个 group 中')
 
     out = trimesh.Scene()
     report = []
@@ -77,6 +80,7 @@ def main(argv):
     for name, n, faces, size in report:
         print(f'{name:<16}{n:>6}{faces:>8}  {size}')
     print(f'\n→ {dst}  节点 {len(report)} 个')
+    print('提示：合并后的节点原点是世界原点；若要绕自身轴线转动，必须再跑 rebase_glb_origins.py。')
     return 0
 
 

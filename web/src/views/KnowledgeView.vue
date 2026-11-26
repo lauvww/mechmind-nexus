@@ -10,13 +10,17 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as mech from '@/api/mechmind'
+import { useAuthStore } from '@/stores/auth'
 import { useCourseStore } from '@/stores/course'
 import MarkdownView from '@/components/MarkdownView.vue'
 import type { IndexStatus, KnowledgeDocument, KnowledgePoint, SearchHit } from '@/api/types'
 
 const route = useRoute()
+const auth = useAuthStore()
 const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
+/** 课程资料维护与后端 ensure_can_edit 对齐：仅课程负责人或管理员。 */
+const canEdit = computed(() => auth.canEditCourse(store.current?.course ?? null))
 
 const status = ref<IndexStatus | null>(null)
 const documents = ref<KnowledgeDocument[]>([])
@@ -52,6 +56,10 @@ const points = computed<KnowledgePoint[]>(() => store.current?.knowledge_points 
 
 onMounted(async () => {
   await store.loadCourse(courseUuid.value)
+  if (!canEdit.value) {
+    loadError.value = '你不是这门课程的负责人，不能维护课程资料。'
+    return
+  }
   await refresh()
 })
 
@@ -138,7 +146,23 @@ async function submit(): Promise<void> {
 }
 
 function onFileChange(uploadFile: { raw?: File }): void {
-  fileList.value = uploadFile.raw ? [uploadFile.raw] : []
+  const file = uploadFile.raw
+  if (!file) {
+    fileList.value = []
+    return
+  }
+  const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
+  if (!['txt', 'md', 'pdf'].includes(extension)) {
+    ElMessage.warning('只支持 .txt / .md / .pdf 文件')
+    fileList.value = []
+    return
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    ElMessage.warning('单个文件不能超过 20MB')
+    fileList.value = []
+    return
+  }
+  fileList.value = [file]
 }
 
 async function openChunks(doc: KnowledgeDocument): Promise<void> {
@@ -188,8 +212,8 @@ async function search(): Promise<void> {
         <div class="mm-muted sub">上传与管理课程讲义、资料，供学习与练习使用</div>
       </div>
       <div class="actions">
-        <el-button :loading="reindexing" @click="reindex">重新整理</el-button>
-        <el-button type="primary" @click="openDialog">上传资料</el-button>
+        <el-button :loading="reindexing" :disabled="!canEdit" @click="reindex">重新整理</el-button>
+        <el-button type="primary" :disabled="!canEdit" @click="openDialog">上传资料</el-button>
       </div>
     </div>
 
@@ -233,7 +257,7 @@ async function search(): Promise<void> {
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="130">
+        <el-table-column v-if="canEdit" label="操作" width="130">
           <template #default="{ row }">
             <el-button text size="small" @click="openChunks(row)">段落</el-button>
             <el-button text size="small" type="danger" @click="removeDoc(row)">删除</el-button>
@@ -273,7 +297,7 @@ async function search(): Promise<void> {
           clearable
           @keyup.enter="search"
         />
-        <el-button type="primary" :loading="searching" @click="search">查找</el-button>
+        <el-button type="primary" :loading="searching" :disabled="!canEdit" @click="search">查找</el-button>
       </div>
 
       <el-alert
@@ -334,7 +358,7 @@ async function search(): Promise<void> {
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="授权协议 / 来源" required>
+        <el-form-item label="授权协议 / 来源">
           <el-input v-model="form.license" placeholder="例如：CC BY 4.0 / 课程组自编" maxlength="255" />
         </el-form-item>
 
@@ -347,7 +371,7 @@ async function search(): Promise<void> {
           <el-input v-model="form.raw_text" type="textarea" :rows="8" placeholder="粘贴讲义/教材片段" />
         </el-form-item>
         <el-form-item v-else label="文件" required>
-          <el-upload :auto-upload="false" :limit="1" :on-change="onFileChange" :file-list="[]">
+          <el-upload :auto-upload="false" :limit="1" accept=".txt,.md,.pdf" :on-change="onFileChange">
             <el-button>选择文件</el-button>
             <template #tip>
               <div class="mm-muted tip">支持 .txt / .md / .pdf，单份不超过 20MB</div>

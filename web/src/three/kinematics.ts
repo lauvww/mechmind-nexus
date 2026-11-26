@@ -87,6 +87,10 @@ export interface MechanismBuild {
   scale: number
   /** 构件 id → 建模位姿下节点原点在根坐标系里的位置（场景单位） */
   home: Map<string, THREE.Vector3>
+  /** 构件 id → 建模位姿下的局部四元数（GLB 节点可能带 CAD 旋转） */
+  homeQuaternion?: Map<string, THREE.Quaternion>
+  /** 构件 id → 建模位姿下的世界矩阵（记录关节局部坐标用） */
+  homeWorldMatrix?: Map<string, THREE.Matrix4>
 }
 
 export interface KinematicPose {

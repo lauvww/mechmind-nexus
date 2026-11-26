@@ -171,22 +171,31 @@ function applyAxis(geometry: THREE.BufferGeometry, axis: PrimitiveAxis | undefin
   return geometry
 }
 
-/** 手工合并（不引 BufferGeometryUtils，减少依赖面） */
+/** 手工合并（不引 BufferGeometryUtils，减少依赖面）。 */
 function mergeSimple(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  // Box/Cylinder/Sphere 都是 indexed geometry；直接拷 position 数组会把
+  // 顶点当成“未展开的共享顶点”，三角形索引丢失。先 toNonIndexed 展开再合并。
+  const expanded = parts.map((p) => (p.index ? p.toNonIndexed() : p))
   let count = 0
-  for (const p of parts) count += p.attributes.position.count
+  for (const p of expanded) count += p.attributes.position.count
   const positions = new Float32Array(count * 3)
   const normals = new Float32Array(count * 3)
+  const uvs = new Float32Array(count * 2)
   let offset = 0
-  for (const p of parts) {
+  for (const p of expanded) {
     positions.set(p.attributes.position.array as Float32Array, offset * 3)
     if (p.attributes.normal) normals.set(p.attributes.normal.array as Float32Array, offset * 3)
+    if (p.attributes.uv) uvs.set(p.attributes.uv.array as Float32Array, offset * 2)
     offset += p.attributes.position.count
-    p.dispose()
   }
   const merged = new THREE.BufferGeometry()
   merged.setAttribute('position', new THREE.BufferAttribute(positions, 3))
   merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
+  for (const p of expanded) p.dispose()
+  for (const p of parts) {
+    if (!expanded.includes(p)) p.dispose()
+  }
   return merged
 }
 

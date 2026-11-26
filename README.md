@@ -8,9 +8,9 @@
 mechmind-nexus/
 ├── server/     FastAPI 单体后端（SQLite + SQLModel）
 ├── web/        Vue 3 + TypeScript + Element Plus 前端
-├── data/       RAG 语料（72 份资料 / 501 万字）与评测集
+├── data/       RAG 语料核对产物（正式语料在 server/data/mechmind.db）
 ├── assets3d/   3D 资产规范与 manifest 示例
-├── scripts/    语料导入、OCR、索引绑定、服务重启脚本
+├── scripts/    转换、索引、服务重启与验收脚本（历史一次性脚本在 scripts/archive/）
 └── docx/       项目文档（技术方案真相源）
 ```
 
@@ -33,11 +33,11 @@ open http://127.0.0.1:8000
 
 | 项 | 状态 |
 |---|---|
-| 后端 | 52 个端点，`app/` 8,827 行，**170 项测试全绿** |
+| 后端 | 70 个业务端点，`app/` 约 1.2 万行，**238 项测试通过 / 1 项跳过** |
 | 前端 | 11 个页面，`vue-tsc` 零错误，`vite build` 通过 |
-| 知识库 | 72 份资料 / 18,478 块 / 501 万字，BM25 索引已建 |
-| 知识点 | 115 个（教材 15 章 105 节 + 6 个模块级） |
-| 浏览器验收 | Playwright + Chromium 实测 11 页，控制台零错误 |
+| 知识库 | 896 份资料 / 30,075 块 / 30,075 条本地向量，BM25 + 向量融合可用 |
+| 知识点 | 161 个（课程库当前值） |
+| 浏览器验收 | 开发期用 Playwright + Chromium 手工验收；仓库不含前端 E2E 测试 |
 
 ## 五类智能体
 

@@ -27,6 +27,8 @@ const store = useCourseStore()
 
 const assets = ref<Asset3D[]>([])
 const categories = ref<AssetCategory[]>([])
+const uploadRef = ref<{ clearFiles: () => void } | null>(null)
+const saving = ref(false)
 /** null = 全部资产 */
 const selectedCategoryId = ref<number | null>(null)
 const catalogOpen = ref(false)
@@ -163,6 +165,7 @@ const hotspotsText = ref('[]')
 const form = reactive({
   name: '',
   category_id: null as number | null,
+  course_uuid: '',
   glb_path: '',
   kp_id: null as number | null,
   status: 'draft',
@@ -171,6 +174,8 @@ const form = reactive({
 })
 
 const points = computed(() => store.current?.knowledge_points ?? [])
+// 只列当前教师能编辑的课程；全局资源（不选课程）也是合法归属。
+const courseOptions = computed(() => store.courses.filter((course) => auth.canEditCourse(course)))
 
 // ---------------------------------------------------------------------------
 // 模型预览（不入库）
@@ -241,6 +246,7 @@ async function uploadGlb(uploadFile: { raw?: File }): Promise<void> {
   } finally {
     uploadingGlb.value = false
   }
+  uploadRef.value?.clearFiles()
 }
 
 async function refresh(): Promise<void> {
@@ -250,6 +256,7 @@ async function refresh(): Promise<void> {
     mech.listAssets(undefined, auth.isTeacher),
     mech.listAssetCategories(),
   ])
+  if (auth.isTeacher && !store.courses.length) await store.loadCourses()
   assets.value = assetRows
   categories.value = categoryRows
   // 保存后要用新对象替换 active：否则页面还渲染旧 manifest，看不到刚改的 label
@@ -277,6 +284,10 @@ async function openCreate(): Promise<void> {
   editingId.value = null
   form.name = ''
   form.category_id = selectedCategoryId.value
+  form.course_uuid = auth.canEditCourse(store.current?.course ?? null)
+    ? store.current!.course.course_uuid
+    : (courseOptions.value[0]?.course_uuid ?? '')
+  if (form.course_uuid) await store.loadCourse(form.course_uuid)
   form.glb_path = ''
   form.kp_id = null
   form.status = 'draft'
@@ -297,6 +308,7 @@ function openEdit(asset: Asset3D): void {
   editingId.value = asset.id
   form.name = asset.name
   form.category_id = asset.category_id
+  form.course_uuid = asset.course_uuid ?? ''
   form.glb_path = asset.glb_path
   form.kp_id = asset.kp_id
   form.status = asset.status
@@ -337,31 +349,38 @@ async function save(): Promise<void> {
   }
   form.hotspots = hotspots
 
-  if (editingId.value) {
-    await mech.updateAsset(editingId.value, {
-      name: form.name,
-      category_id: form.category_id,
-      glb_path: form.glb_path,
-      kp_id: form.kp_id,
-      status: form.status,
-      manifest: form.manifest,
-      hotspots: form.hotspots,
-    })
-  } else {
-    await mech.createAsset({
-      course_uuid: store.current?.course.course_uuid ?? '',
-      name: form.name,
-      category_id: form.category_id,
-      glb_path: form.glb_path,
-      kp_id: form.kp_id,
-      status: form.status,
-      manifest: form.manifest,
-      hotspots: form.hotspots,
-    })
+  saving.value = true
+  try {
+    if (editingId.value) {
+      await mech.updateAsset(editingId.value, {
+        name: form.name,
+        category_id: form.category_id,
+        glb_path: form.glb_path,
+        kp_id: form.kp_id,
+        status: form.status,
+        manifest: form.manifest,
+        hotspots: form.hotspots,
+      })
+    } else {
+      await mech.createAsset({
+        course_uuid: form.course_uuid,
+        name: form.name,
+        category_id: form.category_id,
+        glb_path: form.glb_path,
+        kp_id: form.kp_id,
+        status: form.status,
+        manifest: form.manifest,
+        hotspots: form.hotspots,
+      })
+    }
+    ElMessage.success('已保存')
+    dialog.value = false
+    await refresh()
+  } catch {
+    // 失败原因由 http 拦截器统一提示；这里只结束按钮 loading。
+  } finally {
+    saving.value = false
   }
-  ElMessage.success('已保存')
-  dialog.value = false
-  await refresh()
 }
 
 async function remove(asset: Asset3D): Promise<void> {
@@ -370,10 +389,14 @@ async function remove(asset: Asset3D): Promise<void> {
   } catch {
     return
   }
-  await mech.deleteAsset(asset.id)
-  if (active.value?.id === asset.id) active.value = null
-  ElMessage.success('已删除')
-  await refresh()
+  try {
+    await mech.deleteAsset(asset.id)
+    if (active.value?.id === asset.id) active.value = null
+    ElMessage.success('已删除')
+    await refresh()
+  } catch {
+    // 失败原因由 http 拦截器统一提示。
+  }
 }
 
 // 切换资源时清空热点名与节点缓存，避免上一个模型的节点名挂到新模型下
@@ -504,12 +527,29 @@ watch(
               style="width: 100%"
             />
           </el-form-item>
+          <el-form-item label="所属课程">
+            <el-select
+              v-model="form.course_uuid"
+              clearable
+              placeholder="不关联课程（全局资源）"
+              style="width: 100%"
+              :disabled="Boolean(editingId)"
+              @change="async (value: string) => { form.kp_id = null; if (value) await store.loadCourse(value) }"
+            >
+              <el-option
+                v-for="course in courseOptions"
+                :key="course.course_uuid"
+                :label="course.title"
+                :value="course.course_uuid"
+              />
+            </el-select>
+          </el-form-item>
           <el-form-item label="关联知识点">
             <el-select v-model="form.kp_id" clearable placeholder="可选" style="width: 100%">
               <el-option
                 v-for="point in points"
                 :key="point.id"
-                :label="`${point.code} ${point.title}`"
+                :label="point.code === 'ROOT' ? '课程总览' : `${point.code} ${point.title}`"
                 :value="point.id"
               />
             </el-select>
@@ -533,6 +573,7 @@ watch(
               :limit="1"
               accept=".glb"
               :show-file-list="false"
+              ref="uploadRef"
               :on-change="uploadGlb"
             >
               <el-button :loading="uploadingGlb">上传文件</el-button>
@@ -551,7 +592,7 @@ watch(
       </el-form>
       <template #footer>
         <el-button @click="dialog = false">取消</el-button>
-        <el-button type="primary" @click="save">保存</el-button>
+        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
       </template>
     </el-dialog>
 

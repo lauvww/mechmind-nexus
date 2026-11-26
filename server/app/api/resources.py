@@ -16,6 +16,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from app.core.deps import (
@@ -30,6 +31,7 @@ from app.db import get_session
 from app.models import LearningPathStep, LearningResource, User, UserRole
 from app.models.resources import RESOURCE_TYPES
 from app.models.user import utcnow
+from app.services.resource_payload import resource_payload as payload
 from app.services.agents import resource as resource_agent
 
 logger = logging.getLogger(__name__)
@@ -51,58 +53,6 @@ class ResourceReviewRequest(BaseModel):
 
     decision: str = Field(pattern="^(approve|reject)$")
     note: str = Field(default="", max_length=2000)
-
-
-def _strip_answers(content: Optional[dict]) -> Optional[dict]:
-    """把测验内容里的参考答案与解析抹掉（学生视角）。
-
-    ``/resources/{id}/quiz-items`` 早就对学生置空了 answer/explanation，
-    但资源详情与列表直接返回 ``content``，把标准答案一起下发了——
-    学生打开详情页就能看到答案，测验与掌握度数据全部失效。
-    """
-    if not isinstance(content, dict):
-        return content
-    questions = content.get("questions")
-    if not isinstance(questions, list):
-        return content
-    cleaned = []
-    for item in questions:
-        if isinstance(item, dict):
-            copy = dict(item)
-            copy["answer"] = None
-            copy["explanation"] = None
-            cleaned.append(copy)
-        else:
-            cleaned.append(item)
-    return {**content, "questions": cleaned}
-
-
-def payload(resource: LearningResource, *, viewer: Optional[User] = None) -> dict:
-    """资源的对外结构。
-
-    ``viewer`` 为学生时剥离测验答案；教师/管理员保留（审核需要）。
-    """
-    content = resource.content
-    if viewer is not None and viewer.role == UserRole.STUDENT:
-        content = _strip_answers(content)
-    return {
-        "id": resource.id,
-        "course_uuid": resource.course_uuid,
-        "kp_id": resource.kp_id,
-        "owner_user_id": resource.owner_user_id,
-        "resource_type": resource.resource_type,
-        "title": resource.title,
-        "content": content,
-        "citations": resource.citations,
-        "status": resource.status,
-        "degraded": resource.degraded,
-        "validation_error": resource.validation_error,
-        "reviewed_by": resource.reviewed_by,
-        "review_note": resource.review_note,
-        "reviewed_at": resource.reviewed_at.isoformat() if resource.reviewed_at else None,
-        "agent_run_id": resource.agent_run_id,
-        "created_at": resource.created_at.isoformat() if resource.created_at else None,
-    }
 
 
 def _check_type(resource_type: str) -> None:
@@ -200,10 +150,17 @@ def list_resources(
     # 先 LIMIT 再过滤会让大量草稿把已审核资源挤出结果（实测 60 条草稿把 1 条 approved 挤成 0）。
     if user.role == UserRole.STUDENT:
         statement = statement.where(LearningResource.status == "approved")
+    total = int(
+        session.exec(select(func.count()).select_from(statement.subquery())).one()  # type: ignore[arg-type]
+    )
     rows = list(
         session.exec(statement.order_by(LearningResource.id.desc()).limit(limit)).all()  # type: ignore[attr-defined]
     )
-    return {"count": len(rows), "resources": [payload(row, viewer=user) for row in rows]}
+    return {
+        "count": len(rows),
+        "total": total,
+        "resources": [payload(row, viewer=user) for row in rows],
+    }
 
 
 @router.get("/resources/{resource_id}", summary="资源详情")

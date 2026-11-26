@@ -109,17 +109,29 @@ def build_rule_plan(
         else:
             goal_text = str(goal_value or "")
     goal_terms = [term for term in re.split(r"[\s,，、;；/]+", goal_text) if len(term) >= 2]
+    # 中文目标通常是一整句（“我想学齿轮传动”），只按空格切词永远不会命中标题。
+    # 用标题与目标的二元字串交集判定，过滤掉“机构/传动”这类几乎每章都有的通用词。
+    generic_terms = {"机构", "传动", "设计", "机械", "原理", "零件", "系统", "分析", "计算", "方法", "概述", "绪论"}
+
+    def goal_matches(title: str) -> bool:
+        if not goal_text or not title:
+            return False
+        if title in goal_text or goal_text in title:
+            return True
+        if any(term in title for term in goal_terms):
+            return True
+        for index in range(len(title) - 1):
+            pair = title[index : index + 2]
+            if pair not in generic_terms and pair in goal_text:
+                return True
+        return False
 
     def priority(point: KnowledgePoint) -> tuple[int, int, float, int]:
         record = mastery.get(int(point.id or 0))
         score = record.mastery if record else 0.0
         # 画像里明确提到薄弱 → 最高优先级
         hinted = 0 if (weakness_text and point.title and point.title in weakness_text) else 1
-        matched_goal = (
-            0
-            if goal_terms and point.title and any(term in point.title for term in goal_terms)
-            else 1
-        )
+        matched_goal = 0 if goal_matches(point.title or "") else 1
         return (hinted, matched_goal, score, point.order_index)
 
     ordered = sorted(points, key=priority)
@@ -178,8 +190,26 @@ def build_rule_plan(
 
     return {
         "goal": f"完成《{points[0].title}》等 {len(steps)} 个知识点的学习与巩固",
-        "rationale": "依据掌握度由低到高排序，优先补齐薄弱环节（规则规划，未调用 LLM）。",
+        "rationale": "按掌握度由低到高安排，优先补齐薄弱环节。",
         "steps": steps,
+    }
+
+
+def _step_payload(step: LearningPathStep, point_map: dict[int, KnowledgePoint]) -> dict:
+    """路径步骤的唯一序列化形状；详情与生成接口共用，避免字段漂移。"""
+    point = point_map.get(step.kp_id)
+    return {
+        "id": step.id,
+        "order_index": step.order_index,
+        "kp_id": step.kp_id,
+        "kp_code": point.code if point else "",
+        "kp_title": point.title if point else "",
+        "action": step.action,
+        "est_minutes": step.est_minutes,
+        "reason": step.reason,
+        "resource_id": step.resource_id,
+        "status": step.status,
+        "completed_at": step.completed_at.isoformat() if step.completed_at else None,
     }
 
 
@@ -198,19 +228,7 @@ def _path_payload(
         "agent_run_id": path.agent_run_id,
         "created_at": path.created_at.isoformat() if path.created_at else None,
         "steps": [
-            {
-                "id": step.id,
-                "order_index": step.order_index,
-                "kp_id": step.kp_id,
-                "kp_code": point_map[step.kp_id].code if step.kp_id in point_map else "",
-                "kp_title": point_map[step.kp_id].title if step.kp_id in point_map else "",
-                "action": step.action,
-                "est_minutes": step.est_minutes,
-                "reason": step.reason,
-                "resource_id": step.resource_id,
-                "status": step.status,
-                "completed_at": step.completed_at.isoformat() if step.completed_at else None,
-            }
+            _step_payload(step, point_map)
             for step in sorted(steps, key=lambda row: row.order_index)
         ],
         "completed_steps": sum(1 for step in steps if step.status == "completed"),
@@ -448,21 +466,7 @@ def run_path_generation(
             session.refresh(row)
 
         point_map = {int(point.id): point for point in points if point.id is not None}
-        steps_payload = [
-            {
-                "id": row.id,
-                "order_index": row.order_index,
-                "kp_id": row.kp_id,
-                "kp_code": point_map[row.kp_id].code if row.kp_id in point_map else "",
-                "kp_title": point_map[row.kp_id].title if row.kp_id in point_map else "",
-                "action": row.action,
-                "est_minutes": row.est_minutes,
-                "resource_id": row.resource_id,
-                "status": row.status,
-                "reason": plan["steps"][index].get("reason", ""),
-            }
-            for index, row in enumerate(step_rows)
-        ]
+        steps_payload = [_step_payload(row, point_map) for row in step_rows]
 
         output = {
             "path_id": path.id,
@@ -470,6 +474,8 @@ def run_path_generation(
             "rationale": path.rationale,
             "degraded": degraded,
             "steps": steps_payload,
+            "completed_steps": sum(1 for row in step_rows if row.status == "completed"),
+            "total_steps": len(step_rows),
         }
         ctx.trace.emit_sync("agent_end", "路径生成完成", path_id=path.id)
         finish_run(

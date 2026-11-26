@@ -2,8 +2,8 @@
   "model_id": "planetary_gear",
   "dimensions_mm": [
     220.0,
-    50.0,
-    220.0
+    220.0,
+    50.0
   ],
   "scale_to_unit": 0.004545454545454545,
   "nodes": {

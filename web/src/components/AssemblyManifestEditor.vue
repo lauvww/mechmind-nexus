@@ -207,7 +207,10 @@ function commitNodeKp(name: string): void {
 }
 
 function addNode(): void {
-  const name = `part_${Object.keys(nodeMap.value).length + 1}`
+  const names = new Set(Object.keys(nodeMap.value))
+  let index = 1
+  while (names.has(`part_${index}`)) index += 1
+  const name = `part_${index}`
   draft.value.nodes = { ...nodeMap.value, [name]: { label: '' } }
   commit()
 }
@@ -217,12 +220,29 @@ function removeNode(name: string): void {
   if (!(name in nodes)) return
   delete nodes[name]
   draft.value.nodes = nodes
+  // 删除节点时同步清理所有引用，否则保存后 Viewer 会对每个悬空引用报警、装配队列空转。
+  if (Array.isArray(draft.value.assembly_steps)) {
+    draft.value.assembly_steps = draft.value.assembly_steps.filter((item) => item !== name)
+  }
+  if (Array.isArray(draft.value.motions)) {
+    draft.value.motions = draft.value.motions.filter(
+      (motion) => motion.node !== name && motion.parent !== name && motion.orbit?.node !== name,
+    )
+  }
+  const explode = (draft.value.explode ?? {}) as Record<string, unknown>
+  if (Array.isArray(explode.nodes)) {
+    explode.nodes = (explode.nodes as string[]).filter((item) => item !== name)
+    draft.value.explode = explode
+  }
   commit()
 }
 
 function setNodeKp(name: string, value: string): void {
   const nodes = { ...nodeMap.value }
-  nodes[name] = { ...(nodes[name] ?? {}), kp_id: value.trim() || null }
+  const entry = { ...(nodes[name] ?? {}) }
+  if (value.trim()) entry.kp_id = value.trim()
+  else delete entry.kp_id
+  nodes[name] = entry
   draft.value.nodes = nodes
   commit()
 }
@@ -239,7 +259,11 @@ function setMotion(index: number, patch: Partial<Omit<MotionRow, 'raw'>>): void 
   if (patch.rpm !== undefined) next.rpm = Number(patch.rpm) || 0
   if (patch.parent !== undefined) {
     if (patch.parent) next.parent = patch.parent
-    else delete next.parent
+    else {
+      delete next.parent
+      // 清空公转载体时同时清掉 orbit，否则运行时仍按 orbit 公转。
+      delete next.orbit
+    }
   }
   if (next.type === 'fixed') {
     delete next.axis

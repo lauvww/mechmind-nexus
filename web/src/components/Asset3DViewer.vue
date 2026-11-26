@@ -94,19 +94,39 @@ function setStatus(text: string, kind: 'info' | 'warn' | 'error' = 'info'): void
   if (kind === 'warn') ElMessage.warning(text)
 }
 
+let viewerPromise: Promise<AssemblyViewer | null> | null = null
+let componentDisposed = false
+
 async function ensureViewer(): Promise<AssemblyViewer | null> {
   if (viewer.value) return viewer.value
   if (!container.value) return null
-  const module = await import('@/three/assemblyViewer')
-  if (!container.value) return null
-  const instance = new module.AssemblyViewer(container.value, {
-    onStatus: (text, kind) => setStatus(text, kind),
-    onSelection: (name) => {
-      activeNode.value = name
-    },
-  })
-  viewer.value = instance
-  return instance
+  // 并发 load（glbPath watcher + manifest watcher / 快速切资产）只能创建一个 Viewer；
+  // 否则会建出两个 canvas 和两个 WebGL context，前一个永远不释放。
+  if (!viewerPromise) {
+    viewerPromise = (async () => {
+      try {
+        const module = await import('@/three/assemblyViewer')
+        if (componentDisposed || !container.value) return null
+        const instance = new module.AssemblyViewer(container.value, {
+          onStatus: (text, kind) => setStatus(text, kind),
+          onSelection: (name) => {
+            activeNode.value = name
+          },
+        })
+        viewer.value = instance
+        return instance
+      } catch (error) {
+        console.error('创建模型查看器失败', error)
+        status.value = 'error'
+        message.value = '模型查看器初始化失败，请刷新页面重试'
+        messageKind.value = 'error'
+        return null
+      } finally {
+        viewerPromise = null
+      }
+    })()
+  }
+  return viewerPromise
 }
 
 function readManifest(): AssemblyManifest | null {
@@ -121,8 +141,7 @@ function readManifest(): AssemblyManifest | null {
 }
 
 async function load(): Promise<void> {
-  // 换模型时收起零件面板：否则面板里还列着上一个模型的零件名
-  partsOpen.value = false
+  // 换模型不收起零件面板：用户要连续对比多个模型，清单跟随当前资产即可。
   const request = ++loadSeq
   const manifest = readManifest()
   parsedManifest.value = manifest
@@ -146,7 +165,11 @@ async function load(): Promise<void> {
       return
     }
     const instance = await ensureViewer()
-    if (!instance) return
+    if (request !== loadSeq) return
+    if (!instance) {
+      status.value = 'error'
+      return
+    }
     status.value = 'loading'
     message.value = '正在加载模型…'
     try {
@@ -160,14 +183,25 @@ async function load(): Promise<void> {
       emit('loaded', parts.value)
     } catch (error) {
       if (request !== loadSeq) return
+      console.error('参数化模型加载失败', error)
       status.value = 'error'
       message.value = '模型加载失败，请稍后重试'
+      messageKind.value = 'error'
+      loadedGlbPath = ''
+      parts.value = []
+      assemblyTotal.value = 0
+      activeNode.value = ''
+      emit('loaded', [])
     }
     return
   }
 
   const instance = await ensureViewer()
-  if (!instance) return
+  if (request !== loadSeq) return
+  if (!instance) {
+    status.value = 'error'
+    return
+  }
   status.value = 'loading'
   message.value = '正在加载模型…'
   try {
@@ -185,11 +219,15 @@ async function load(): Promise<void> {
     emit('loaded', parts.value)
   } catch (error) {
     if (request !== loadSeq) return
+    console.error('模型加载失败', error)
     status.value = 'error'
     loadedGlbPath = ''
-    message.value = `模型加载失败：${(error as Error).message || String(error)}`
+    message.value = '模型加载失败，请稍后重试'
     messageKind.value = 'error'
     parts.value = []
+    assemblyTotal.value = 0
+    activeNode.value = ''
+    emit('loaded', [])
   }
 }
 
@@ -341,6 +379,7 @@ watch(
 watch(
   () => props.manifest,
   () => {
+    const previous = parsedManifest.value
     const next = readManifest()
     parsedManifest.value = next
     if (manifestError.value) {
@@ -356,7 +395,9 @@ watch(
     // 参数化资产的几何由 manifest.primitive 生成：换了资产就是换了几何，
     // 必须整体重建。只调 updateManifest 会沿用上一件的几何（两个参数化资产的
     // glb_path 都是空串，watch(glbPath) 也不会触发，实测切资产后零件不动）。
-    if (next?.primitive) {
+    // 只有 primitive 几何本身变了才重建；只改 label / 爆炸配置时走下面的热更新，
+    // 否则每改一个字都会重置播放、爆炸和相机。
+    if (next?.primitive && JSON.stringify(next.primitive) !== JSON.stringify(previous?.primitive)) {
       load()
       return
     }
@@ -367,6 +408,7 @@ watch(
     // 所以只要检测到"该加载的还没加载完"，就直接让给 load()。
     if (props.glbPath !== loadedGlbPath) return
     instance.updateManifest(next)
+    activeNode.value = ''
     explode.value = 0
     playing.value = false
     assemblyDone.value = 0
@@ -377,6 +419,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  componentDisposed = true
   loadSeq += 1
   if (driverAngleTimer) window.clearInterval(driverAngleTimer)
   viewer.value?.dispose()
@@ -573,13 +616,33 @@ onBeforeUnmount(() => {
 
 .viewer-head {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 5px 6px;
   padding: 4px 6px;
   background: #fff;
   border-bottom: 1px solid var(--mm-border);
   font-size: 13px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+/* 每组控制必须作为一个整体，不能把标签和按钮拆到两行。 */
+.ctl {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  white-space: nowrap;
+}
+
+.ctl-slider {
+  width: 70px;
+  margin: 0 3px;
+}
+
+.view-select {
+  width: 82px;
 }
 
 .head-actions {

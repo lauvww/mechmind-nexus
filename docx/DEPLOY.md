@@ -40,20 +40,20 @@ npm run dev        # http://localhost:5173，/api 代理到 8000
 npm run build      # 产出 web/dist，由 FastAPI 静态托管
 ```
 
-生产访问 **`http://localhost:8000`**。不要用 `127.0.0.1`：登录 cookie 的域与 localhost 不一致，
-会出现「登录成功但下一页掉线」。
+生产访问 **`http://localhost:8000`**（或部署机实际域名）。认证使用 `Authorization: Bearer` + localStorage，
+不使用 cookie；127.0.0.1 与 localhost 的差异只会影响 CORS/代理配置，不会导致“登录后掉线”。
 
 ## 3. 环境变量（`server/.env`，不提交）
 
 | 变量 | 说明 |
 |---|---|
-| `MECHMIND_JWT_SECRET` | 必填，≥32 字符；同时用于 LLM key 的 Fernet 派生密钥 |
+| `MECHMIND_JWT_SECRET` | 建议显式配置 ≥32 字符；留空时首次启动生成 `server/data/.jwt_secret`（0600）。同时用于 LLM key 的 Fernet 派生密钥 |
 | `MECHMIND_DB_PATH` | SQLite 路径，默认 `server/data/mechmind.db` |
 | `MECHMIND_UPLOAD_DIR` | 上传目录，默认 `server/data/uploads` |
-| `MECHMIND_ADMIN_EMAIL` / `MECHMIND_ADMIN_PASSWORD` | 首次启动创建的管理员 |
+| `MECHMIND_ADMIN_EMAIL` / `MECHMIND_ADMIN_PASSWORD` | 首次启动创建的管理员；口令留空时生成一次性随机密码并打印到控制台 |
 | `MECHMIND_EMBEDDING_ENABLED` | 本地向量检索开关，默认 `true`；`false` 时退回纯 BM25 |
 | `MECHMIND_EMBEDDING_MODEL_DIR` | 模型目录，默认 `models/granite-embedding-97m-multilingual-r2` |
-| `MECHMIND_LLM_PROVIDER` / `_BASE_URL` / `_API_KEY` / `_MODEL_*` | LLM 兜底配置；生产建议在管理端加密入库 |
+| `MECHMIND_LLM_BASE_URL` / `_API_KEY` / `_MODEL_*` | LLM 兜底配置；生产建议在管理端加密入库 |
 
 无任何 LLM 配置时进入**降级模式**：页面全部可用，资源生成走知识库原文模板并明确标注。
 

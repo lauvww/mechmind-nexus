@@ -21,7 +21,7 @@ from app.core.deps import (
 )
 from app.core.security import get_current_user, get_optional_user
 from app.db import get_session
-from app.models import Asset3D, AssetCategory, KnowledgePoint, MediaFile, User
+from app.models import Asset3D, AssetCategory, CourseStatus, KnowledgePoint, MediaFile, User
 from app.models.user import UserRole, utcnow
 
 router = APIRouter()
@@ -50,6 +50,20 @@ class Asset3DUpdate(BaseModel):
     status: Optional[str] = Field(default=None, pattern="^(draft|published|archived)$")
     kp_id: Optional[int] = None
     category_id: Optional[int] = None
+
+
+def can_view(asset: Asset3D, user: Optional[User], session: Session) -> bool:
+    """课程内资产跟随课程可见性；无课程的全局资产按自身状态公开。"""
+    if not asset.course_uuid:
+        return True
+    course = get_course_or_404(session, asset.course_uuid)
+    if course.status == CourseStatus.PUBLISHED:
+        return True
+    if user is None:
+        return False
+    if user.role in (UserRole.TEACHER, UserRole.ADMIN):
+        return True
+    return course.owner_id == user.id
 
 
 def can_manage(asset: Asset3D, user: Optional[User]) -> bool:
@@ -204,6 +218,8 @@ def list_assets(
             for row in rows
             if row.status == "published" or row.owner_id == user.id
         ]
+    # 课程草稿/归档里的 published 资产不能因为资产自身 status 而绕过课程可见性。
+    rows = [row for row in rows if can_view(row, user, session)]
     return {"count": len(rows), "assets": [payload(row, user) for row in rows]}
 
 
@@ -218,7 +234,7 @@ def create_asset(
         course = get_course_or_404(session, body.course_uuid)
         ensure_can_edit(user, course)
     else:
-        if user.role == "student":
+        if user.role == UserRole.STUDENT:
             raise HTTPException(status_code=403, detail="只有教师或管理员可以创建 3D 资源")
     _validate_kp(session, body.kp_id, body.course_uuid)
     _validate_category(session, body.category_id)
@@ -253,10 +269,12 @@ def get_asset(
     asset = session.get(Asset3D, asset_id)
     if asset is None:
         raise HTTPException(status_code=404, detail="3D 资源不存在")
+    if asset.status == "published" and not can_view(asset, user, session):
+        raise HTTPException(status_code=404, detail="3D 资源不存在")
     if asset.status != "published":
         visible = False
         if user is not None:
-            if user.role == UserRole.ADMIN:
+            if user.role == UserRole.ADMIN or asset.owner_id == user.id:
                 visible = True
             elif asset.course_uuid:
                 course = get_course_or_404(session, asset.course_uuid)
@@ -280,7 +298,7 @@ def update_asset(
     if asset.course_uuid:
         course = get_course_or_404(session, asset.course_uuid)
         ensure_can_edit(user, course)
-    elif user.role == "student":
+    elif user.role == UserRole.STUDENT:
         raise HTTPException(status_code=403, detail="只有教师或管理员可以维护 3D 资源")
     if not can_manage(asset, user):
         raise HTTPException(status_code=403, detail="只能修改自己上传的模型")
@@ -314,7 +332,7 @@ def delete_asset(
     if asset.course_uuid:
         course = get_course_or_404(session, asset.course_uuid)
         ensure_can_edit(user, course)
-    elif user.role == "student":
+    elif user.role == UserRole.STUDENT:
         raise HTTPException(status_code=403, detail="只有教师或管理员可以维护 3D 资源")
     if not can_manage(asset, user):
         raise HTTPException(status_code=403, detail="只能删除自己上传的模型")

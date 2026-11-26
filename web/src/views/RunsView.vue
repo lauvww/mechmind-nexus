@@ -9,6 +9,7 @@ import { useAuthStore } from '@/stores/auth'
 import TracePanel from '@/components/TracePanel.vue'
 import CitationList from '@/components/CitationList.vue'
 import type { AgentRun, Citation, TraceEvent } from '@/api/types'
+import { formatDateTime } from '@/utils/format'
 
 const auth = useAuthStore()
 const runs = ref<AgentRun[]>([])
@@ -43,7 +44,10 @@ const PAGE_SIZE = 50
 /** 已加载条数：轨迹是排障入口，只有"最近 50 条"会让更早的失败无法追溯。 */
 const loaded = ref(0)
 
+let loadSeq = 0
+
 async function load(reset = true): Promise<void> {
+  const request = ++loadSeq
   loading.value = true
   try {
     const rows = await mech.listRuns({
@@ -53,10 +57,11 @@ async function load(reset = true): Promise<void> {
       limit: PAGE_SIZE,
       offset: reset ? 0 : runs.value.length,
     })
+    if (request !== loadSeq) return
     runs.value = reset ? rows : [...runs.value, ...rows]
     loaded.value = rows.length
   } finally {
-    loading.value = false
+    if (request === loadSeq) loading.value = false
   }
 }
 
@@ -72,6 +77,8 @@ async function open(run: AgentRun): Promise<void> {
 /** 运行原因里不展示底层术语。 */
 function readable(text: string | null | undefined): string {
   return (text || '')
+    .replace(/课程知识库资料/g, '课程资料')
+    .replace(/知识库资料/g, '课程资料')
     .replace(/知识库/g, '课程资料')
     .replace(/检索/g, '查找')
     .replace(/LLM/g, '智能服务')
@@ -82,6 +89,9 @@ function statusType(value: string): string {
   if (value === 'succeeded') return 'success'
   if (value === 'degraded') return 'warning'
   if (value === 'refused') return 'info'
+  if (value === 'running') return 'warning'
+  if (value === 'cancelled') return 'info'
+  if (value === 'archived') return 'info'
   return 'danger'
 }
 </script>
@@ -98,16 +108,18 @@ function statusType(value: string): string {
     <el-card shadow="never" class="block">
       <template #header>
         <div class="filters">
-          <el-select v-model="agentType" clearable placeholder="全部功能" size="small" style="width: 140px" @change="load">
+          <el-select v-model="agentType" clearable placeholder="全部功能" size="small" style="width: 140px" @change="() => load()">
             <el-option v-for="(label, key) in AGENT_LABEL" :key="key" :label="label" :value="key" />
           </el-select>
-          <el-select v-model="status" clearable placeholder="全部状态" size="small" style="width: 130px" @change="load">
+          <el-select v-model="status" clearable placeholder="全部状态" size="small" style="width: 130px" @change="() => load()">
             <el-option label="成功" value="succeeded" />
             <el-option label="原文摘录" value="degraded" />
             <el-option label="无法回答" value="refused" />
             <el-option label="失败" value="failed" />
+            <el-option label="处理中" value="running" />
+            <el-option label="已取消" value="cancelled" />
           </el-select>
-          <el-radio-group v-if="auth.isAdmin" v-model="scope" size="small" @change="load">
+          <el-radio-group v-if="auth.isAdmin" v-model="scope" size="small" @change="() => load()">
             <el-radio-button value="self">我的</el-radio-button>
             <el-radio-button value="all">全站</el-radio-button>
           </el-radio-group>
@@ -141,7 +153,7 @@ function statusType(value: string): string {
           <template #default="{ row }">{{ readable(row.error) || '—' }}</template>
         </el-table-column>
         <el-table-column label="开始时间" width="170">
-          <template #default="{ row }">{{ row.started_at ?? '—' }}</template>
+          <template #default="{ row }">{{ formatDateTime(row.started_at) }}</template>
         </el-table-column>
         <el-table-column label="操作" width="80">
           <template #default="{ row }">

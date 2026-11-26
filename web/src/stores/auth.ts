@@ -7,10 +7,9 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import * as authApi from '@/api/auth'
-import { clearToken, getToken, setToken } from '@/api/http'
-import type { Role, User } from '@/api/types'
-
-const USER_KEY = 'mechmind_user'
+import { clearToken, getToken, setToken, USER_KEY } from '@/api/http'
+import type { Course, Role, User } from '@/api/types'
+import { useCourseStore } from '@/stores/course'
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(readCachedUser())
@@ -23,6 +22,11 @@ export const useAuthStore = defineStore('auth', () => {
   const isTeacher = computed(() => role.value === 'teacher' || role.value === 'admin')
   const isAdmin = computed(() => role.value === 'admin')
   const displayName = computed(() => user.value?.username || user.value?.email || '未登录')
+
+  /** 与后端 ensure_can_edit 对齐：管理员，或课程负责人。 */
+  function canEditCourse(course: Course | null | undefined): boolean {
+    return isAdmin.value || Boolean(course?.owner_id && course.owner_id === user.value?.id)
+  }
 
   function readCachedUser(): User | null {
     try {
@@ -48,6 +52,7 @@ export const useAuthStore = defineStore('auth', () => {
       const result = await authApi.login(identifier, password)
       setToken(result.access_token)
       persist(result.user)
+      useCourseStore().reset()
     } finally {
       loading.value = false
     }
@@ -59,6 +64,7 @@ export const useAuthStore = defineStore('auth', () => {
       const result = await authApi.register(email, password, username)
       setToken(result.access_token)
       persist(result.user)
+      useCourseStore().reset()
     } finally {
       loading.value = false
     }
@@ -77,6 +83,7 @@ export const useAuthStore = defineStore('auth', () => {
   function logout(): void {
     clearToken()
     persist(null)
+    useCourseStore().reset()
   }
 
   return {
@@ -87,6 +94,7 @@ export const useAuthStore = defineStore('auth', () => {
     isTeacher,
     isAdmin,
     displayName,
+    canEditCourse,
     login,
     register,
     refresh,

@@ -168,7 +168,6 @@ def chapter_payload(chapter: Chapter) -> dict:
     return {
         "id": chapter.id,
         "chapter_uuid": chapter.chapter_uuid,
-        "course_uuid": None,
         "title": chapter.title,
         "description": chapter.description,
         "order_index": chapter.order_index,
@@ -351,6 +350,8 @@ def delete_course(
     现在按依赖顺序显式删除，并在**同一个事务**内提交：
     作答 → 路径步骤 → 路径 → 题目 → 资源 → 分块 → 文档 → 3D 资产 →
     内容块 → 知识点 → 章节 → 课程。
+    媒体文件不随课程删除：``MediaFile`` 没有课程外键，可能被其他课程/资产共享，
+    由媒体管理接口按引用检查后清理。
     """
     from app.models import (
         Asset3D,
@@ -361,7 +362,6 @@ def delete_course(
         LearningPath,
         LearningPathStep,
         LearningResource,
-        MediaFile,
         QuizAttempt,
         QuizItem,
     )
@@ -511,6 +511,8 @@ def delete_chapter(
     for point in session.exec(
         select(KnowledgePoint).where(KnowledgePoint.chapter_id == chapter.id)
     ).all():
+        # 不依赖数据库 ON DELETE SET NULL：显式解除归属，同时清掉冗余的章节标题。
+        point.chapter_id = None
         point.chapter = ""
     session.delete(chapter)
     session.commit()
@@ -633,13 +635,50 @@ def update_point(
 
     data = _update_fields(
         payload,
-        ("code", "title", "chapter", "objectives", "difficulty", "keywords", "content", "order_index"),
+        ("code", "title", "objectives", "difficulty", "keywords", "content", "order_index"),
     )
-    if "chapter_id" in data and data["chapter_id"] is not None:
-        chapter = session.get(Chapter, data["chapter_id"])
-        if chapter is None or chapter.course_id != course.id:
-            raise HTTPException(status_code=422, detail="章节不存在或不属于该课程")
-        data["chapter"] = chapter.title
+    if "chapter_id" in data:
+        if data["chapter_id"] is None:
+            # 知识点移出章节时同步清空冗余标题；否则检索/资源提示词会读到旧章节名。
+            data["chapter"] = ""
+        else:
+            chapter = session.get(Chapter, data["chapter_id"])
+            if chapter is None or chapter.course_id != course.id:
+                raise HTTPException(status_code=422, detail="章节不存在或不属于该课程")
+            data["chapter"] = chapter.title
+    if "parent_code" in data and data["parent_code"]:
+        parent_code = str(data["parent_code"]).strip()
+        if parent_code == (data.get("code") or point.code):
+            raise HTTPException(status_code=422, detail="知识点不能把自己设为父节点")
+        parent = session.exec(
+            select(KnowledgePoint).where(
+                KnowledgePoint.course_uuid == point.course_uuid,
+                KnowledgePoint.code == parent_code,
+            )
+        ).first()
+        if parent is None:
+            raise HTTPException(status_code=422, detail="父知识点不存在")
+        # 沿父链向上走：如果走回当前知识点，说明这次修改会形成环。
+        seen = {parent_code}
+        cursor = parent
+        while cursor.parent_code:
+            if cursor.parent_code == (data.get("code") or point.code):
+                raise HTTPException(status_code=422, detail="知识点父子关系不能形成环")
+            if cursor.parent_code in seen:
+                raise HTTPException(status_code=422, detail="现有父链已经存在环")
+            seen.add(cursor.parent_code)
+            cursor = session.exec(
+                select(KnowledgePoint).where(
+                    KnowledgePoint.course_uuid == point.course_uuid,
+                    KnowledgePoint.code == cursor.parent_code,
+                )
+            ).first()
+            if cursor is None:
+                break
+        data["parent_code"] = parent_code
+    elif "parent_code" in data:
+        data["parent_code"] = None
+
     if "code" in data and data["code"] != point.code:
         duplicate = session.exec(
             select(KnowledgePoint).where(

@@ -7,6 +7,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'v
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
+import { SseRequestError } from '@/api/http'
 import { useCourseStore } from '@/stores/course'
 import MarkdownView from '@/components/MarkdownView.vue'
 
@@ -36,6 +37,7 @@ const composing = ref(false)
 
 /** 当前流式请求的取消器：离开页面时中止，避免后端继续消耗 token。 */
 let abortController: AbortController | null = null
+let componentUnmounted = false
 
 onMounted(async () => {
   await store.loadCourse(courseUuid.value)
@@ -67,6 +69,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  componentUnmounted = true
   abortController?.abort()
 })
 
@@ -143,6 +146,9 @@ async function ask(): Promise<void> {
           void scrollThinking()
         } else if (event.event === 'delta') {
           turn.answer += (event.data as { text: string }).text
+        } else if (event.event === 'replace') {
+          // 后端在降级/引用校验失败时用最终摘录整体替换已流出的模型文本。
+          turn.answer = (event.data as { text: string }).text
         } else if (event.event === 'refused') {
           const payload = event.data as { reason: string }
           turn.refused = true
@@ -160,16 +166,21 @@ async function ask(): Promise<void> {
       abortController.signal,
     )
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    if (message.includes('401')) {
-      turn.error = '登录状态已失效，请重新登录后再提问'
-    } else if (message.includes('abort')) {
+    // 主动离开页面时的 abort 不是错误，不要在新页面弹“请求已取消”。
+    if (componentUnmounted) return
+    if (error instanceof SseRequestError) {
+      turn.error = error.status === 401
+        ? '登录状态已失效，请重新登录后再提问'
+        : `提问失败：${readableError(error.detail)}`
+    } else if (error instanceof DOMException && error.name === 'AbortError') {
       turn.error = '请求已取消'
     } else {
+      const message = error instanceof Error ? error.message : String(error)
       turn.error = `提问失败：${readableError(message.slice(0, 200))}`
     }
-    ElMessage.error(turn.error)
+    if (turn.error) ElMessage.error(turn.error)
   } finally {
+    if (componentUnmounted) return
     turn.streaming = false
     asking.value = false
     // 收尾时思考块会折叠、内容高度变化，必须强制回到最新一条

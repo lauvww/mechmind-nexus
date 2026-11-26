@@ -38,6 +38,22 @@ a {
   padding: 20px 24px 40px;
 }
 
+/* 基础工具类：全站 70+ 处使用，此前只在个别 scoped 组件里有定义，
+   导致副标题/编号实际上都是正文色，视觉层级扁平。 */
+.mm-muted {
+  color: var(--mm-muted);
+}
+
+.mm-mono {
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+}
+
+.mm-excerpt {
+  color: var(--mm-muted);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
 .mm-page-title {
   display: flex;
   align-items: center;

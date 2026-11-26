@@ -48,15 +48,15 @@ assets3d/
 
 | 字段 | 类型 | 作用 | 缺失时行为 |
 |---|---|---|---|
-| `dimensions_mm` | `[x, y, z]` | CAD 原始外形尺寸（毫米），查看器据此把 GLB 归一到长边 1.0 | 按 GLB 顶点包围盒归一 |
-| `scale_to_unit` | number | GLB 归一化系数（mm × 该值 = 场景单位） | 由 `dimensions_mm` 推算（长边 → 1.0） |
+| `dimensions_mm` | `[x, y, z]` | CAD 原始外形尺寸（毫米），用于运动学毫米→场景换算与数据核对；**查看器不据此缩放 GLB**（GLB 在转换时已归一化） | 运动学换算回退到 `scale_to_unit`，再回退到 1/最大边 |
+| `scale_to_unit` | number | 兼容字段：毫米 × 该值 = 场景单位；当前等于 `1 / max(dimensions_mm)` | 由 `dimensions_mm` 推算 |
 | `explode.mode` | `radial` / `axis` / `custom` | 爆炸方式 | 有 `direction` 按 `axis`，否则 `radial` |
 | `explode.nodes` | `{node: {direction:[x,y,z], distance?}}` | `custom` 模式逐零件方向；`[0,0,0]` = 该件不散开 | 缺失的零件按径向处理并提示 |
 | `motions[].parent` | string | 公转载体节点（行星轮随行星架转） | 只自转 |
 | `motions[].orbit` | `{node, axis?, rpm?, center?}` | `parent` 的显式写法，可指定圆心 | 只自转 |
 | `motions[].scale` | number | 与 `rpm` 相乘的方向/比例系数 | 等价于 1 |
 
-**单位约定**：GLB 内最大边归一到 1.0 场景单位；`dimensions_mm` 是原始毫米尺寸，只用于算这个归一化系数。
+**单位约定**：GLB 在转换阶段已把最大边归一到 1.0 场景单位；`dimensions_mm` 是原始毫米尺寸，用于运动学换算与核对，不是查看器的缩放指令。
 查看器始终按归一化显示（真实比例模式已移除），相机取景、爆炸距离、关节坐标都在归一化空间里。
 
 ## 转换器用法

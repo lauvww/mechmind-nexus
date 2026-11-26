@@ -332,6 +332,8 @@ export class AssemblyViewer {
 
     this.root.updateMatrixWorld(true)
     const home = new Map<string, THREE.Vector3>()
+    const homeQuaternion = new Map<string, THREE.Quaternion>()
+    const homeWorldMatrix = new Map<string, THREE.Matrix4>()
     this.kinematicsNodes.clear()
     for (const body of spec.bodies) {
       const node = this.root.getObjectByName(body.node)
@@ -341,9 +343,13 @@ export class AssemblyViewer {
       // getWorldPosition → root.worldToLocal：自动穿过包装 group，得到根坐标系位置
       const world = node.getWorldPosition(new THREE.Vector3())
       home.set(body.id, this.root.worldToLocal(world))
+      // GLB 节点可能带 CAD 建模旋转（例如锥齿轮 90°）；求解器的 dθ 是相对
+      // 建模位姿的增量，写回时必须乘回原始四元数，否则加载即把姿态清零。
+      homeQuaternion.set(body.id, node.quaternion.clone())
+      homeWorldMatrix.set(body.id, node.matrixWorld.clone())
       this.kinematicsNodes.set(body.id, node)
     }
-    return { scale, home }
+    return { scale, home, homeQuaternion, homeWorldMatrix }
   }
 
   /**
@@ -462,22 +468,48 @@ export class AssemblyViewer {
         const world = this.root.localToWorld(
           new THREE.Vector3(p[0] * build.scale, p[1] * build.scale, (p[2] ?? 0) * build.scale),
         )
-        map.set(key, node.worldToLocal(world))
+        // 用建模位姿的逆矩阵，而不是当前播放位姿的逆矩阵：关节局部坐标
+        // 必须在 home 姿态下固定，否则带旋转的节点会随驱动角漂移。
+        const homeMatrix = build.homeWorldMatrix?.get(body.id)
+        const local = homeMatrix
+          ? world.applyMatrix4(homeMatrix.clone().invert())
+          : node.worldToLocal(world)
+        map.set(key, local)
       }
       if (map.size) this.jointLocals.set(body.node, map)
     }
   }
 
   /** 把根坐标系的目标位姿写到节点父空间（穿过 GLB 包装 group / 父级缩放）。 */
-  private writeRootPose(node: THREE.Object3D, target: THREE.Vector3, rotation: number): void {
+  private writeRootPose(
+    bodyId: string,
+    node: THREE.Object3D,
+    target: THREE.Vector3,
+    rotation: number,
+  ): void {
     const root = this.root
     if (!root) return
     const world = root.localToWorld(target.clone())
     const local = node.parent ? node.parent.worldToLocal(world) : world
     node.position.copy(local)
-    // 绕 Z 的等效角：dθ 是累加量（一整圈后到 2π），渲染前折到 [-π, π]，
-    // 避免长时间播放后欧拉角数值过大损失精度；物理位姿不变。
-    node.rotation.set(0, 0, Math.atan2(Math.sin(rotation), Math.cos(rotation)))
+
+    // dθ 是相对建模位姿的增量：世界姿态 = Rz(dθ) · homeWorldQuat。
+    // 不能直接 node.rotation.set(0,0,dθ)，否则带建模旋转的 GLB 会被清零。
+    const homeQuat = this.kinematicsBuild?.homeQuaternion?.get(bodyId)
+    if (homeQuat) {
+      const homeWorldQuat = (node.parent?.getWorldQuaternion(new THREE.Quaternion())
+        ?? new THREE.Quaternion()).multiply(homeQuat)
+      const targetWorldQuat = new THREE.Quaternion()
+        .setFromAxisAngle(new THREE.Vector3(0, 0, 1), rotation)
+        .multiply(homeWorldQuat)
+      const parentWorldQuat = node.parent
+        ? node.parent.getWorldQuaternion(new THREE.Quaternion())
+        : new THREE.Quaternion()
+      node.quaternion.copy(parentWorldQuat.invert().multiply(targetWorldQuat))
+    } else {
+      // 兼容外部直接构造的 MechanismBuild（只给 home/scale 的测试代码）。
+      node.rotation.set(0, 0, Math.atan2(Math.sin(rotation), Math.cos(rotation)))
+    }
   }
 
   /**
@@ -522,7 +554,7 @@ export class AssemblyViewer {
     for (const [bodyId, pos] of pose.position) {
       const node = this.kinematicsNodes.get(bodyId)
       if (!node) throw new Error(`运动学找不到构件「${bodyId}」对应的节点`)
-      this.writeRootPose(node, pos, pose.rotation.get(bodyId) ?? 0)
+      this.writeRootPose(bodyId, node, pos, pose.rotation.get(bodyId) ?? 0)
       // 记下纯净位姿供 applyPositions 做爆炸基准（见 kinematicPositions 注释）
       this.kinematicPositions.set(node.name, node.position.clone())
     }
@@ -578,6 +610,8 @@ export class AssemblyViewer {
    */
   private unifyMaterials(): void {
     if (!this.root) return
+    const originals = new Set<THREE.Material>()
+    const droppedTextures = new Set<THREE.Texture>()
     // 不变量：**每个 mesh 独占自己的材质实例**。
     //
     // 高亮是写 ``material.emissive``，只要有两个网格共用材质，点一个零件就会连带点亮另一个；
@@ -593,16 +627,24 @@ export class AssemblyViewer {
       // 整个模型渲染成纯黑。这类贴图必须丢掉，按无贴图走统一金属色。
       const hasUv = Boolean(mesh.geometry.getAttribute('uv'))
       const owned = list.map((material) => {
+        originals.add(material)
         const standard = material.clone() as THREE.MeshStandardMaterial
         if (!standard.isMeshStandardMaterial) return standard
         standard.metalness = 0.85
         standard.roughness = 0.38
         if (!hasUv) {
-          standard.map = null
-          standard.normalMap = null
-          standard.metalnessMap = null
-          standard.roughnessMap = null
-          standard.aoMap = null
+          // 无 UV 时所有贴图采样都会落到同一颗 texel；把这些贴图槽清空，
+          // 并把“只被这个原始材质引用”的贴图记下来，换完材质后统一释放。
+          const slots = [
+            'map', 'normalMap', 'metalnessMap', 'roughnessMap', 'aoMap',
+            'emissiveMap', 'alphaMap', 'bumpMap', 'displacementMap', 'lightMap',
+            'specularMap',
+          ] as const
+          for (const slot of slots) {
+            const texture = (standard as unknown as Record<string, THREE.Texture | null>)[slot]
+            if (texture && texture.isTexture) droppedTextures.add(texture)
+            ;(standard as unknown as Record<string, THREE.Texture | null>)[slot] = null
+          }
         }
         // 只对"没有可用贴图"的材质统一色调：有贴图的保留原贴图（那是真实表面信息）
         if (!standard.map && !standard.normalMap) {
@@ -613,6 +655,24 @@ export class AssemblyViewer {
       })
       mesh.material = Array.isArray(mesh.material) ? owned : owned[0]
     })
+    // 原始材质已从场景替换掉：释放它们本身；贴图只在没有任何新材质仍引用时释放。
+    const usedTextures = new Set<THREE.Texture>()
+    this.root.traverse((child) => {
+      const mesh = child as THREE.Mesh
+      if (!mesh.isMesh || !mesh.material) return
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      for (const material of materials) {
+        for (const value of Object.values(material as unknown as Record<string, unknown>)) {
+          if (value && typeof value === 'object' && 'isTexture' in value) {
+            usedTextures.add(value as THREE.Texture)
+          }
+        }
+      }
+    })
+    for (const texture of droppedTextures) {
+      if (!usedTextures.has(texture)) texture.dispose()
+    }
+    for (const material of originals) material.dispose()
   }
 
   private adoptRoot(object: THREE.Object3D): void {
@@ -1271,12 +1331,18 @@ export class AssemblyViewer {
 
     if (!this.motions.length) return
     const seconds = this.motionTime
+    // 先写所有自转；公转补偿读的是载体 matrixWorld，必须等载体本帧的
+    // quaternion 已经刷新到矩阵，否则行星轮会比行星架慢一帧（掉帧时更明显）。
     for (const state of this.motions) {
       const angle = (state.rpm / 60) * Math.PI * 2 * seconds
       const quaternion = new THREE.Quaternion().setFromAxisAngle(state.axis, angle)
       // 父空间轴：premultiply，零件绕"装配上的轴"转，而不是绕自身局部轴
       state.node.quaternion.copy(quaternion).multiply(state.homeQuaternion)
-
+    }
+    if (this.motions.some((state) => state.orbit && state.node.parent)) {
+      this.root.updateMatrixWorld(true)
+    }
+    for (const state of this.motions) {
       // 公转补偿：载体世界矩阵相对装配姿态的增量，作用在节点的装配世界位置上，
       // 再换算回父空间作为位移偏移。只写 position，不改 GLB 层级。
       if (state.orbit && state.node.parent) {
@@ -1350,6 +1416,9 @@ export class AssemblyViewer {
       return
     }
     this.manifest = manifest
+    // 编辑器删掉某个节点后，旧高亮和旧关节缓存不能继续指向已不在清单里的对象。
+    this.clearHighlight()
+    this.jointLocals.clear()
     this.explodeTarget = 0
     this.explodeCurrent = 0
     this.playing = false
@@ -1684,6 +1753,7 @@ export class AssemblyViewer {
     if (Array.isArray(gridMaterial)) gridMaterial.forEach((item) => item.dispose())
     else gridMaterial.dispose()
     this.renderer.dispose()
+    this.renderer.forceContextLoss()
     if (this.renderer.domElement.parentNode) {
       this.renderer.domElement.parentNode.removeChild(this.renderer.domElement)
     }

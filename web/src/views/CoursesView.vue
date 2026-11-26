@@ -14,7 +14,7 @@ const router = useRouter()
 
 const dialogVisible = ref(false)
 const submitting = ref(false)
-const form = reactive({ title: '', description: '', status: 'published' })
+const form = reactive({ title: '', description: '', status: 'draft' })
 
 onMounted(async () => {
   await store.loadCourses()
@@ -127,7 +127,7 @@ function tone(index: number): string {
         <el-form-item label="发布状态">
           <el-radio-group v-model="form.status">
             <el-radio value="draft">草稿</el-radio>
-            <el-radio value="published">直接发布</el-radio>
+            <el-radio value="published">创建后发布</el-radio>
           </el-radio-group>
         </el-form-item>
       </el-form>
@@ -263,6 +263,11 @@ function tone(index: number): string {
   line-height: 1.4;
   letter-spacing: 0.5px;
   overflow-wrap: anywhere;
+  /* 课程名最长 200 字：不截断会把简介和页脚挤出封面。 */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .book-title.is-long {
@@ -286,7 +291,7 @@ function tone(index: number): string {
   line-height: 1.75;
   color: rgba(255, 255, 255, 0.75);
   display: -webkit-box;
-  -webkit-line-clamp: 5;
+  -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }

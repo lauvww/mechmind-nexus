@@ -34,6 +34,8 @@ const router = useRouter()
 const courseUuid = computed(() => String(route.params.courseUuid))
 const detail = computed(() => store.current)
 const loading = ref(false)
+/** 只有课程负责人（或管理员）能编辑；与后端 ensure_can_edit 一致。 */
+const canEdit = computed(() => auth.canEditCourse(detail.value?.course ?? null))
 
 const chapterDialog = ref(false)
 const chapterForm = reactive({ title: '', description: '' })
@@ -72,7 +74,7 @@ const entries = computed(() => [
 ])
 
 const visibleEntries = computed(() =>
-  entries.value.filter((item) => !item.teacherOnly || auth.isTeacher),
+  entries.value.filter((item) => !item.teacherOnly || canEdit.value),
 )
 
 async function addChapter(): Promise<void> {
@@ -90,7 +92,10 @@ async function addChapter(): Promise<void> {
 
 async function removeChapter(chapterId: number): Promise<void> {
   try {
-    await ElMessageBox.confirm('删除章节？该章节下的知识点会保留但解除关联。', '确认删除', {
+    await ElMessageBox.confirm(
+      '删除章节？该章节下的知识点会移出章节并保留，本章内容块会一并删除。',
+      '确认删除',
+      {
       type: 'warning',
     })
   } catch {
@@ -177,7 +182,17 @@ async function removePoint(point: KnowledgePoint): Promise<void> {
 
 async function togglePublish(): Promise<void> {
   if (!detail.value) return
-  const next = detail.value.course.status === 'published' ? 'draft' : 'published'
+  const current = detail.value.course.status
+  const next = current === 'published' ? 'draft' : 'published'
+  if (current === 'archived') {
+    try {
+      await ElMessageBox.confirm('该课程已归档，重新发布后会再次对学生可见。', '重新发布', {
+        type: 'warning',
+      })
+    } catch {
+      return
+    }
+  }
   await api.updateCourse(courseUuid.value, { status: next })
   ElMessage.success(next === 'published' ? '已发布' : '已转为草稿')
   await load()
@@ -226,8 +241,8 @@ function blockText(block: ContentBlock): string {
         </div>
         <div class="actions">
           <el-tag :type="courseStatusTone" effect="plain">{{ courseStatusLabel }}</el-tag>
-          <el-button v-if="auth.isTeacher" size="small" @click="togglePublish">
-            {{ detail.course.status === 'published' ? '转为草稿' : '发布课程' }}
+          <el-button v-if="canEdit" size="small" :disabled="loading" @click="togglePublish">
+            {{ detail.course.status === 'published' ? '转为草稿' : detail.course.status === 'archived' ? '重新发布' : '发布课程' }}
           </el-button>
         </div>
       </div>
@@ -253,13 +268,20 @@ function blockText(block: ContentBlock): string {
             <span class="block-title">{{ block.title || '未命名内容' }}</span>
             <span class="mm-muted block-chapter">{{ chapterName(block.chapter_id) }}</span>
           </div>
-          <MarkdownView :content="blockText(block)" />
+          <MarkdownView v-if="block.block_type === 'markdown'" :content="blockText(block)" />
+          <el-alert
+            v-else
+            type="info"
+            :closable="false"
+            show-icon
+            title="暂不支持的内容类型"
+          />
         </div>
       </div>
 
       <div class="section-head">
         <h3>章节与知识点</h3>
-        <div v-if="auth.isTeacher" class="actions">
+        <div v-if="canEdit" class="actions">
           <el-button size="small" @click="chapterDialog = true">新建章节</el-button>
           <el-button size="small" type="primary" @click="openCreatePoint">新建知识点</el-button>
         </div>
@@ -273,7 +295,7 @@ function blockText(block: ContentBlock): string {
       <div v-for="chapter in detail.chapters" :key="chapter.id" class="chapter">
         <div class="chapter-head">
           <span class="chapter-title">{{ chapterLabel(chapter) }}</span>
-          <el-button v-if="auth.isTeacher" text size="small" @click="removeChapter(chapter.id)">
+          <el-button v-if="canEdit" text size="small" @click="removeChapter(chapter.id)">
             删除
           </el-button>
         </div>
@@ -293,7 +315,7 @@ function blockText(block: ContentBlock): string {
             <div v-if="point.objectives.length" class="mm-muted objectives">
               目标：{{ point.objectives.join('；') }}
             </div>
-            <div v-if="auth.isTeacher" class="point-actions">
+            <div v-if="canEdit" class="point-actions">
               <el-button text size="small" @click="openEditPoint(point)">编辑</el-button>
               <el-button text size="small" @click="removePoint(point)">删除</el-button>
             </div>
@@ -312,7 +334,7 @@ function blockText(block: ContentBlock): string {
               <el-tag size="small" effect="plain" class="code">{{ point.code }}</el-tag>
               <span class="point-title">{{ point.title }}</span>
             </div>
-            <div v-if="auth.isTeacher" class="point-actions">
+            <div v-if="canEdit" class="point-actions">
               <el-button text size="small" @click="openEditPoint(point)">编辑</el-button>
               <el-button text size="small" @click="removePoint(point)">删除</el-button>
             </div>
