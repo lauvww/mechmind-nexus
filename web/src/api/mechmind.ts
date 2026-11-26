@@ -260,25 +260,6 @@ export async function completeStep(stepId: number): Promise<Record<string, unkno
 // 辅导
 // ---------------------------------------------------------------------------
 
-export async function askTutor(
-  courseUuid: string,
-  question: string,
-): Promise<{
-  refused: boolean
-  reason?: string
-  answer: string
-  degraded: boolean
-  citations: Array<Record<string, unknown>>
-  run_id: number
-  trace: TraceEvent[]
-}> {
-  const { data } = await http.post('/v1/mechmind/tutor/ask', {
-    course_uuid: courseUuid,
-    question,
-  })
-  return data
-}
-
 export async function askTutorStream(
   payload: { course_uuid: string; question: string },
   onEvent: (event: SseEvent) => void,
