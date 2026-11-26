@@ -277,6 +277,7 @@ export async function tutorHistory(
     status: string
     question: string
     answer: string
+    reasoning?: string
     citations?: unknown
     created_at: string | null
   }>

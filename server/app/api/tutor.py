@@ -102,6 +102,7 @@ def tutor_history(
                 "status": row.status,
                 "question": (row.input or {}).get("question", ""),
                 "answer": (row.output or {}).get("answer", ""),
+                "reasoning": (row.output or {}).get("reasoning", ""),
                 "citations": row.citations,
                 "created_at": row.started_at.isoformat() if row.started_at else None,
             }

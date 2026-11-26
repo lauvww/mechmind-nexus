@@ -487,6 +487,32 @@ def test_tutor_stream_sse_events(client: TestClient, student_headers, corpus):
     assert "event: done" in text
 
 
+def test_tutor_stream_persists_reasoning_for_history(
+    client: TestClient, student_headers, corpus, monkeypatch: pytest.MonkeyPatch
+):
+    """流式思考过程要落库；刷新后 /tutor/history 仍能取回。"""
+
+    async def _fake_stream(session, **kwargs):  # noqa: ANN001, ARG001
+        yield {"type": "reasoning", "text": "先确认机械臂的组成。"}
+        yield {"type": "delta", "text": "机械臂由基座、连杆、关节与末端执行器组成 [1]。"}
+
+    monkeypatch.setattr("app.services.agents.tutor.gateway.generate_stream", _fake_stream)
+    response = client.post(
+        "/api/v1/mechmind/tutor/ask/stream",
+        json={"course_uuid": corpus["course"].course_uuid, "question": "机械臂由哪些部分组成？"},
+        headers=student_headers,
+    )
+    assert response.status_code == 200
+    assert "event: reasoning" in response.text
+
+    history = client.get(
+        "/api/v1/mechmind/tutor/history",
+        params={"course_uuid": corpus["course"].course_uuid},
+        headers=student_headers,
+    ).json()
+    assert history["runs"][0]["reasoning"] == "先确认机械臂的组成。"
+
+
 def test_resource_stream_sse_events(client: TestClient, teacher_headers, corpus):
     response = client.post(
         "/api/v1/mechmind/resources/generate/stream",

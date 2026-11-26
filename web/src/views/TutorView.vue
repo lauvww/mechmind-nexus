@@ -53,7 +53,7 @@ onMounted(async () => {
       .map((run) => ({
         question: run.question,
         answer: run.answer || '',
-        reasoning: '',
+        reasoning: run.reasoning || '',
         refused: run.status === 'refused',
         reason: '',
         error: run.status === 'failed' ? '该次回答执行失败' : '',
@@ -195,7 +195,7 @@ async function ask(): Promise<void> {
               <summary>
                 {{ turn.streaming ? '正在思考…' : '已深度思考' }}
               </summary>
-              <div class="thinking-body">{{ turn.reasoning }}</div>
+              <div class="thinking-body">{{ displayAnswer(turn.reasoning) }}</div>
             </details>
 
             <div v-if="turn.refused" class="notice warn">

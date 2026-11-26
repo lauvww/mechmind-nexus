@@ -351,6 +351,7 @@ async def stream_tutor_answer(
             yield {"type": "trace", "event": event}
 
         answer_parts: list[str] = []
+        reasoning_parts: list[str] = []
         degraded = False
         async for chunk in gateway.generate_stream(
             session,
@@ -361,6 +362,7 @@ async def stream_tutor_answer(
             temperature=0.2,
         ):
             if chunk["type"] == "reasoning":
+                reasoning_parts.append(chunk["text"])
                 yield {"type": "reasoning", "text": chunk["text"]}
             elif chunk["type"] == "delta":
                 answer_parts.append(chunk["text"])
@@ -392,7 +394,12 @@ async def stream_tutor_answer(
             session,
             ctx.run,
             status="degraded" if degraded else "succeeded",
-            output={"answer": answer, "degraded": degraded},
+            output={
+                "answer": answer,
+                "degraded": degraded,
+                # 思考过程与回答一起落库，刷新后仍可展开查看
+                "reasoning": "".join(reasoning_parts),
+            },
             citations=citations,
             trace=ctx.trace.events,
         )
