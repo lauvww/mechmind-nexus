@@ -116,7 +116,7 @@ def test_degraded_generation_uses_corpus_text(session: Session, corpus: dict, te
     assert content["notice"] == resource_agent.DEGRADED_NOTICE
     assert len(content["questions"]) >= 3
     # 答案必须是原文片段，而不是凭空生成
-    corpus_text = "".join(doc.raw_text for doc in corpus["documents"])
+    corpus_text = "".join(doc.content for doc in corpus["documents"])
     assert any(question["answer"][:15] in corpus_text for question in content["questions"])
 
 

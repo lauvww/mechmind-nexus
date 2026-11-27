@@ -1,7 +1,7 @@
 # 知识库与 RAG 语料
 
 > 只记录**当前库的真实状态**、来源与授权、分块/检索策略和已知限制。
-> 历史批次的操作流水、一次性脚本与中间统计不再保留；处理过程存档在 `scripts/archive/`。
+> 历史批次的操作流水、一次性脚本与中间统计不再保留；处理过程见版本历史。
 
 ## 1. 当前规模
 
@@ -14,10 +14,10 @@
 | 材料与热处理 | 7 | 268 |
 | 工程力学与动力学 | 3 | 2,364 |
 | 润滑与轴承寿命 | 2 | 251 |
-| **合计** | **896** | **30,075** |
+| **合计** | **896** | **29,954** |
 
-知识点 161 个，覆盖教材章节、行业模块与机械原理专题。分块与向量一一对应
-（`mm_knowledge_chunk` / `mm_chunk_vector` 均为 30,075）。
+知识点 37 个（章级），规范知识内容 29,734 条（按正文哈希合并完全重复的 220 条），
+内容-知识点关联 29,754 条，向量 29,734 条（一项内容一行）。
 
 ## 2. 来源与授权
 
@@ -47,9 +47,13 @@
 ## 4. 检索
 
 - **BM25 ∪ 向量**：BM25 用 rank-bm25 + 字符二元组（中文不引入 jieba）；
-  向量用本地 granite embedding，落在 SQLite。
-- 资源生成按同章知识点限定范围：节级取兄弟节点 + 父节点，章级取全部子节点；
-  范围内一条都没命中时才退回全课程；只有 1 条高相关证据时保留该条，避免假拒答。
+  向量用本地 granite embedding，落在 SQLite（`mm_chunk_vector`，唯一键
+  `(chunk_id, model_name, model_version)`）。
+- 范围统一由 `RetrievalScope` 描述：`GLOBAL_VISIBLE`（已发布课程）/ `for_course(uuid)` /
+  `for_points(uuid, kp_ids)`（指定知识点 + 其 related/extension 关联知识点）。
+  课程过滤一律经 `mm_chunk_knowledge_point` → `mm_knowledge_point.course_id` 得到，
+  知识内容本身没有课程字段。
+- 知识点范围里一条都没命中时**不退回整门课程**（跨章串味比少召回更糟）。
 - 依据判定为多信号（词面覆盖、稀有词、向量相似度等），无依据明确拒答；
   生成内容必须带 citations，证据冲突降置信。
 - 中英跨语言已由向量检索解决，不再依赖「给英文资料配中文摘要」的方案。
@@ -67,14 +71,15 @@
 ## 6. 维护
 
 ```bash
-# 改了 raw_text 后重建分块（幂等，按当前正文重算）
-.venv/bin/python scripts/reindex_all.py --apply
-
-# 全量重建向量索引（增量可不带 --all）
+# 全量/增量重建向量索引（按 content_hash 跳过未变内容）
 .venv/bin/python scripts/build_vector_index.py --all
+
+# 清理没有任何知识点关联的孤儿内容
+.venv/bin/python scripts/prune_orphan_chunks.py --apply
 ```
 
 - 清洗规则必须带上下文校验，**禁止用单字或两字母 key 做全库替换**。
   历史事故：`apply_ocr_fixes.py` 的 `机` / `4` / `CE` 条目把 36,529 处正常文本打成「（见图）」，
-  2026-11-26 才按上下文恢复（`scripts/archive/repair_figure_placeholders.py`），随后重建了全部分块与向量。
-- 新增资料走正常上传/导入路径，入库前确认正文不含来源痕迹；导入后复跑检索抽查。
+  2026-11-26 才按上下文恢复（当时的一次性修复脚本已删除），随后重建了全部分块与向量。
+- 新增资料走正常导入路径（`POST /api/v1/mechmind/knowledge/chunks`），入库前确认正文不含来源痕迹；
+  导入后复跑检索抽查。

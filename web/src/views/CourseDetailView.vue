@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
- * 课程详情：课程信息 + 章节/知识点编辑（教师）+ 各功能入口。
- * 学生看到的是只读的知识点树和功能入口卡片。
+ * 课程详情：课程信息 + 章级知识点编辑（教师）+ 各功能入口。
+ * 学生看到的是只读的知识点列表和功能入口卡片。
+ * 结构上没有独立章节层：课程直接包含章级知识点。
  */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -37,20 +38,14 @@ const loading = ref(false)
 /** 只有课程负责人（或管理员）能编辑；与后端 ensure_can_edit 一致。 */
 const canEdit = computed(() => auth.canEditCourse(detail.value?.course ?? null))
 
-const chapterDialog = ref(false)
-const chapterForm = reactive({ title: '', description: '' })
-
 const pointDialog = ref(false)
 const pointForm = reactive({
   id: 0,
-  chapter_id: null as number | null,
   code: '',
-  parent_code: '',
   title: '',
-  objectivesText: '',
-  keywordsText: '',
-  difficulty: 'medium',
-  content: '',
+  description: '',
+  chapter_no: 1,
+  sort_order: 10,
 })
 const editing = ref(false)
 
@@ -69,7 +64,6 @@ const entries = computed(() => [
   { title: '课程资料', desc: '上传与管理课程讲义、资料', path: 'knowledge', icon: 'Files', teacherOnly: true },
   { title: '学习资源', desc: '讲义、导图、测验等学习材料', path: 'resources', icon: 'Reading', teacherOnly: false },
   { title: '学习路径', desc: '按学习情况安排学习顺序', path: 'paths', icon: 'Guide', teacherOnly: false },
-  { title: '智能辅导', desc: '围绕课程内容随时提问', path: 'tutor', icon: 'ChatDotRound', teacherOnly: false },
   { title: '练习测评', desc: '随堂练习、批改与薄弱点分析', path: 'assess', icon: 'EditPen', teacherOnly: false },
 ])
 
@@ -77,47 +71,16 @@ const visibleEntries = computed(() =>
   entries.value.filter((item) => !item.teacherOnly || canEdit.value),
 )
 
-async function addChapter(): Promise<void> {
-  if (!chapterForm.title.trim()) {
-    ElMessage.warning('请填写章节标题')
-    return
-  }
-  await api.createChapter(courseUuid.value, { ...chapterForm })
-  ElMessage.success('章节已创建')
-  chapterDialog.value = false
-  chapterForm.title = ''
-  chapterForm.description = ''
-  await load()
-}
-
-async function removeChapter(chapterId: number): Promise<void> {
-  try {
-    await ElMessageBox.confirm(
-      '删除章节？该章节下的知识点会移出章节并保留，本章内容块会一并删除。',
-      '确认删除',
-      {
-      type: 'warning',
-    })
-  } catch {
-    return
-  }
-  await api.deleteChapter(chapterId)
-  ElMessage.success('已删除')
-  await load()
-}
-
 function openCreatePoint(): void {
   editing.value = false
+  const last = detail.value?.knowledge_points.at(-1)
   Object.assign(pointForm, {
     id: 0,
-    chapter_id: detail.value?.chapters[0]?.id ?? null,
     code: '',
-    parent_code: '',
     title: '',
-    objectivesText: '',
-    keywordsText: '',
-    difficulty: 'medium',
-    content: '',
+    description: '',
+    chapter_no: last ? last.chapter_no + 1 : 1,
+    sort_order: last ? last.sort_order + 10 : 10,
   })
   pointDialog.value = true
 }
@@ -126,14 +89,11 @@ function openEditPoint(point: KnowledgePoint): void {
   editing.value = true
   Object.assign(pointForm, {
     id: point.id,
-    chapter_id: point.chapter_id,
     code: point.code,
-    parent_code: point.parent_code ?? '',
     title: point.title,
-    objectivesText: (point.objectives ?? []).join('\n'),
-    keywordsText: (point.keywords ?? []).join('、'),
-    difficulty: point.difficulty,
-    content: point.content,
+    description: point.description ?? '',
+    chapter_no: point.chapter_no,
+    sort_order: point.sort_order,
   })
   pointDialog.value = true
 }
@@ -144,23 +104,14 @@ async function savePoint(): Promise<void> {
     return
   }
   const payload = {
-    chapter_id: pointForm.chapter_id,
-    code: pointForm.code,
-    parent_code: pointForm.parent_code || null,
-    title: pointForm.title,
-    objectives: pointForm.objectivesText
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean),
-    keywords: pointForm.keywordsText
-      .split(/[、,，\s]+/)
-      .map((word) => word.trim())
-      .filter(Boolean),
-    difficulty: pointForm.difficulty,
-    content: pointForm.content,
+    code: pointForm.code.trim(),
+    title: pointForm.title.trim(),
+    description: pointForm.description,
+    chapter_no: pointForm.chapter_no,
+    sort_order: pointForm.sort_order,
   }
   if (editing.value) {
-    await api.updateKnowledgePoint(pointForm.id, payload as Partial<KnowledgePoint>)
+    await api.updateKnowledgePoint(pointForm.id, payload)
   } else {
     await api.createKnowledgePoint(courseUuid.value, payload)
   }
@@ -202,12 +153,10 @@ function go(path: string): void {
   router.push({ name: path, params: { courseUuid: courseUuid.value } })
 }
 
-const DIFFICULTY: Record<string, string> = { easy: '入门', medium: '进阶', hard: '挑战' }
-
-/** 章节标题里如果已经带「第 N 章」，显示时去掉，避免和序号重复。 */
-function chapterLabel(chapter: { order_index: number; title: string }): string {
-  const title = chapter.title.replace(/^第\s*\d+\s*章[\s·、:：-]*/, '').trim()
-  return `第 ${chapter.order_index} 章 · ${title || chapter.title}`
+/** 知识点标题里如果已经带「第 N 章」，显示时去掉，避免和章号重复。 */
+function chapterLabel(point: { chapter_no: number; title: string }): string {
+  const title = point.title.replace(/^第\s*\d+\s*章[\s·、:：-]*/, '').trim()
+  return `第 ${point.chapter_no} 章 · ${title || point.title}`
 }
 
 /** 内容块：只展示 visible 的；markdown 走 MarkdownView，其他类型给明确占位。 */
@@ -215,13 +164,13 @@ const visibleBlocks = computed<ContentBlock[]>(() =>
   (detail.value?.content_blocks ?? []).filter((block) => block.visible),
 )
 
-const chapterName = computed(() => {
+const pointName = computed(() => {
   const map = new Map<number, string>()
-  for (const chapter of detail.value?.chapters ?? []) {
-    map.set(chapter.id, chapter.title)
+  for (const point of detail.value?.knowledge_points ?? []) {
+    map.set(point.id, point.title)
   }
-  return (chapterId: number | null): string =>
-    chapterId === null ? '课程公共内容' : (map.get(chapterId) ?? '其他内容')
+  return (kpId: number | null): string =>
+    kpId === null ? '课程公共内容' : (map.get(kpId) ?? '其他内容')
 })
 
 function blockText(block: ContentBlock): string {
@@ -236,7 +185,7 @@ function blockText(block: ContentBlock): string {
     <template v-else-if="detail">
       <div class="mm-page-title">
         <div>
-          <h2>{{ detail.course.title }}</h2>
+          <h2>{{ detail.course.name }}</h2>
           <div class="mm-muted sub">{{ detail.course.description || '暂无简介' }}</div>
         </div>
         <div class="actions">
@@ -266,7 +215,7 @@ function blockText(block: ContentBlock): string {
         <div v-for="block in visibleBlocks" :key="block.id" class="content-block">
           <div class="block-head">
             <span class="block-title">{{ block.title || '未命名内容' }}</span>
-            <span class="mm-muted block-chapter">{{ chapterName(block.chapter_id) }}</span>
+            <span class="mm-muted block-chapter">{{ pointName(block.kp_id) }}</span>
           </div>
           <MarkdownView v-if="block.block_type === 'markdown'" :content="blockText(block)" />
           <el-alert
@@ -280,124 +229,59 @@ function blockText(block: ContentBlock): string {
       </div>
 
       <div class="section-head">
-        <h3>章节与知识点</h3>
+        <h3>知识点</h3>
         <div v-if="canEdit" class="actions">
-          <el-button size="small" @click="chapterDialog = true">新建章节</el-button>
           <el-button size="small" type="primary" @click="openCreatePoint">新建知识点</el-button>
         </div>
       </div>
 
       <el-empty
-        v-if="!detail.chapters.length && !detail.knowledge_points.length"
-        description="还没有章节与知识点"
+        v-if="!detail.knowledge_points.length"
+        description="还没有知识点，先新建章级知识点再导入知识内容"
       />
 
-      <div v-for="chapter in detail.chapters" :key="chapter.id" class="chapter">
-        <div class="chapter-head">
-          <span class="chapter-title">{{ chapterLabel(chapter) }}</span>
-          <el-button v-if="canEdit" text size="small" @click="removeChapter(chapter.id)">
-            删除
-          </el-button>
-        </div>
-        <div class="points">
-          <div
-            v-for="point in detail.knowledge_points.filter((item) => item.chapter_id === chapter.id)"
-            :key="point.id"
-            class="point"
-          >
-            <div class="point-main">
-              <el-tag size="small" effect="plain" class="code">{{ point.code }}</el-tag>
-              <span class="point-title">{{ point.title }}</span>
-              <el-tag v-if="point.difficulty" size="small" type="info" effect="plain">
-                {{ DIFFICULTY[point.difficulty] ?? point.difficulty }}
-              </el-tag>
-            </div>
-            <div v-if="point.objectives.length" class="mm-muted objectives">
-              目标：{{ point.objectives.join('；') }}
-            </div>
-            <div v-if="canEdit" class="point-actions">
-              <el-button text size="small" @click="openEditPoint(point)">编辑</el-button>
-              <el-button text size="small" @click="removePoint(point)">删除</el-button>
-            </div>
+      <div v-else class="chapter">
+        <div
+          v-for="point in detail.knowledge_points"
+          :key="point.id"
+          class="point"
+        >
+          <div class="point-main">
+            <el-tag size="small" effect="plain" class="code">{{ point.code }}</el-tag>
+            <span class="point-title">{{ chapterLabel(point) }}</span>
+            <el-tag v-if="point.chunk_count !== undefined" size="small" type="info" effect="plain">
+              {{ point.chunk_count }} 条内容
+            </el-tag>
           </div>
-          <div v-if="!detail.knowledge_points.some((item) => item.chapter_id === chapter.id)" class="mm-muted empty">
-            本章还没有知识点
+          <div v-if="point.description" class="mm-muted objectives">
+            {{ point.description }}
           </div>
-        </div>
-      </div>
-
-      <div v-if="detail.knowledge_points.some((item) => !item.chapter_id)" class="chapter">
-        <div class="chapter-head"><span class="chapter-title">其他知识点</span></div>
-        <div class="points">
-          <div v-for="point in detail.knowledge_points.filter((item) => !item.chapter_id)" :key="point.id" class="point">
-            <div class="point-main">
-              <el-tag size="small" effect="plain" class="code">{{ point.code }}</el-tag>
-              <span class="point-title">{{ point.title }}</span>
-            </div>
-            <div v-if="canEdit" class="point-actions">
-              <el-button text size="small" @click="openEditPoint(point)">编辑</el-button>
-              <el-button text size="small" @click="removePoint(point)">删除</el-button>
-            </div>
+          <div v-if="canEdit" class="point-actions">
+            <el-button text size="small" @click="openEditPoint(point)">编辑</el-button>
+            <el-button text size="small" @click="removePoint(point)">删除</el-button>
           </div>
         </div>
       </div>
     </template>
 
-    <el-dialog v-model="chapterDialog" title="新建章节" width="480px">
-      <el-form label-position="top">
-        <el-form-item label="标题" required>
-          <el-input v-model="chapterForm.title" maxlength="200" />
-        </el-form-item>
-        <el-form-item label="说明">
-          <el-input v-model="chapterForm.description" type="textarea" :rows="2" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="chapterDialog = false">取消</el-button>
-        <el-button type="primary" @click="addChapter">创建</el-button>
-      </template>
-    </el-dialog>
-
-    <el-dialog v-model="pointDialog" :title="editing ? '编辑知识点' : '新建知识点'" width="620px">
+    <el-dialog v-model="pointDialog" :title="editing ? '编辑知识点' : '新建知识点'" width="560px">
       <el-form label-position="top">
         <div class="row2">
           <el-form-item label="编码" required>
-            <el-input v-model="pointForm.code" placeholder="1.1" maxlength="64" />
+            <el-input v-model="pointForm.code" placeholder="y1" maxlength="64" />
           </el-form-item>
-          <el-form-item label="父知识点编码">
-            <el-input v-model="pointForm.parent_code" placeholder="留空表示根节点" maxlength="64" />
+          <el-form-item label="章号" required>
+            <el-input-number v-model="pointForm.chapter_no" :min="1" :max="200" style="width: 100%" />
           </el-form-item>
         </div>
         <el-form-item label="标题" required>
-          <el-input v-model="pointForm.title" maxlength="200" />
+          <el-input v-model="pointForm.title" maxlength="200" placeholder="第1章 绪论" />
         </el-form-item>
-        <div class="row2">
-          <el-form-item label="所属章节">
-            <el-select v-model="pointForm.chapter_id" clearable placeholder="不归章" style="width: 100%">
-              <el-option
-                v-for="chapter in detail?.chapters ?? []"
-                :key="chapter.id"
-                :label="chapter.title"
-                :value="chapter.id"
-              />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="难度">
-            <el-select v-model="pointForm.difficulty" style="width: 100%">
-              <el-option label="入门" value="easy" />
-              <el-option label="进阶" value="medium" />
-              <el-option label="挑战" value="hard" />
-            </el-select>
-          </el-form-item>
-        </div>
-        <el-form-item label="学习目标（每行一条）">
-          <el-input v-model="pointForm.objectivesText" type="textarea" :rows="2" />
+        <el-form-item label="内容说明（可选）">
+          <el-input v-model="pointForm.description" type="textarea" :rows="3" />
         </el-form-item>
-        <el-form-item label="关键词（顿号/逗号分隔）">
-          <el-input v-model="pointForm.keywordsText" />
-        </el-form-item>
-        <el-form-item label="正文（可选，供生成资源时参考）">
-          <el-input v-model="pointForm.content" type="textarea" :rows="3" />
+        <el-form-item label="排序（越小越靠前）">
+          <el-input-number v-model="pointForm.sort_order" :min="0" :max="9999" style="width: 100%" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -478,6 +362,7 @@ function blockText(block: ContentBlock): string {
   border-radius: var(--mm-radius);
   margin-bottom: 12px;
   overflow: hidden;
+  padding: 0 14px;
 }
 
 .blocks {
@@ -512,24 +397,6 @@ function blockText(block: ContentBlock): string {
   margin-left: auto;
 }
 
-
-.chapter-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px;
-  background: #fafbfc;
-  border-bottom: 1px solid var(--mm-border);
-}
-
-.chapter-title {
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.points {
-  padding: 6px 14px 12px;
-}
 
 .point {
   padding: 10px 0;

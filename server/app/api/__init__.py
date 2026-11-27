@@ -12,15 +12,14 @@ from app.api import (
     admin_llm,
     assess,
     assets3d,
+    assistant,
     auth,
     courses,
     knowledge,
     media,
     paths,
-    profile,
     resources,
     runs,
-    tutor,
 )
 from app.core.security import get_current_user
 
@@ -32,7 +31,7 @@ base_router.include_router(media.router, tags=["media"])
 
 # 机理智枢业务路由：统一要求登录
 mechmind_router = APIRouter(dependencies=[Depends(get_current_user)])
-for module in (knowledge, profile, resources, paths, tutor, assess, assets3d, admin_llm, runs):
+for module in (knowledge, assistant, resources, paths, assess, assets3d, admin_llm, runs):
     mechmind_router.include_router(module.router)
 
 __all__ = ["base_router", "mechmind_router"]

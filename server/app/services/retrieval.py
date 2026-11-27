@@ -15,10 +15,14 @@
 为什么用 ``BM25Plus`` 而不是 ``BM25Okapi``：
 Okapi 的 IDF 是 ln((N - df + 0.5)/(df + 0.5))，当语料只有 2~3 个分块时，
 只出现在 1 个分块里的词项 IDF 会退化为 0，导致"明明有资料却检索不到"。
-BM25Plus 把 IDF 取为 ln((N + 1)/df) 并保留 delta 项，小语料下依然有区分度。
+BM25Plus 把 IDF 取为 ln((N+1)/df) 并保留 delta 项，小语料下依然有区分度。
 
-索引按课程 uuid 缓存在进程内，并带版本号；新建/删除分块后调用
+索引按「范围」缓存在进程内，并带版本号；内容增删后调用
 :func:`invalidate_cache` 使缓存失效。
+
+**多知识点**：一段知识内容可以关联多个知识点（含跨课程）。索引快照里保存
+``kp_ids``（关联的全部知识点）与 ``course_uuids``（这些知识点所属课程），
+因此一条候选可以在引用里同时标注多个知识点，也能按课程边界过滤。
 """
 
 from __future__ import annotations
@@ -36,7 +40,9 @@ from typing import Iterable, Optional
 from rank_bm25 import BM25Plus
 from sqlmodel import Session, select
 
-from app.models import KnowledgeChunk, KnowledgeDocument
+from app.models import KnowledgeChunk
+from app.services.scope import RetrievalScope
+from app.services import scope as scope_mod
 
 logger = logging.getLogger(__name__)
 
@@ -88,14 +94,19 @@ _STOP_BIGRAMS = {
 
 @dataclass(slots=True)
 class Candidate:
-    """一条检索候选。"""
+    """一条检索候选（一段规范知识内容）。
+
+    ``kp_ids`` 是该内容关联的全部知识点；``kp_id`` 是其中的主归属（core），
+    检索结果按 core 的课程归属排序与展示；引用里两者都会带上。
+    """
 
     chunk_id: int
-    document_id: int
-    kp_id: Optional[int]
+    kp_ids: tuple[int, ...]
     title: str
     text: str
     score: float
+    # 主归属知识点（core 关联）；没有 core 关联时取第一个关联知识点
+    kp_id: Optional[int] = None
     # 命中的查询词项数（含单字，用于展示）
     matched_terms: int = 0
     # 命中的"显著词项"数（二元组/英文词，不含单字与疑问词），用于依据判定
@@ -112,17 +123,20 @@ class Candidate:
     # 查询中"整个语料都没出现过"的词占的权重比例。
     # 「农业生产」里"农业"从未出现，占比 0.48 —— 明显不属于本课程域。
     unseen_share: float = 0.0
-    source_type: str = ""
-    license: str = ""
+    # 该内容的 content_type（text/formula/example/reference）
+    content_type: str = "text"
+    # 关联知识点所属课程（去重后按 core 优先排序）；全库检索时用于标注来源
+    course_uuids: tuple[str, ...] = ()
+    course_titles: tuple[str, ...] = ()
     # ---------- 向量信号（混合检索时填充；纯 BM25 下为 None/0） ----------
     # 该候选与查询的余弦相似度（向量已 L2 归一化，等价于点积）
     cosine: float = 0.0
     # 本候选的 BM25 原始分与"本批归一化分"（后者只用于融合排序）
     bm25_raw: float = 0.0
     bm25_norm: float = 0.0
-    # 整门课上余弦分布的关键统计：top1 / top5 均值 / 均值 / 标准差。
-    # top1 是**全课程**统计而不是候选自己的余弦：判定"这门课里到底有没有一条
-    # 真答案"要看全库最高分，而不是被融合排序排到前面的某一条。
+    # 整片语料上余弦分布的关键统计：top1 / top5 均值 / 均值 / 标准差。
+    # top1 是**全范围**统计而不是候选自己的余弦：判定"这片语料里到底有没有一条
+    # 真答案"要看最高分，而不是被融合排序排到前面的某一条。
     cosine_top1: float = 0.0
     cosine_top5: float = 0.0
     cosine_mean: float = 0.0
@@ -140,6 +154,16 @@ class Candidate:
     # 恒为 0；而"硬度/洛氏/淬透性"这些中文词在中文资料里是存在的，
     # 用 seen_coverage 才能判断"这门课里到底有没有这个主题"。
     seen_coverage: float = 0.0
+
+    @property
+    def course_uuid(self) -> str:
+        """主归属课程 uuid（第一个关联课程）；无课程关联时为空。"""
+        return self.course_uuids[0] if self.course_uuids else ""
+
+    @property
+    def course_title(self) -> str:
+        """主归属课程名称（第一个关联课程）。"""
+        return self.course_titles[0] if self.course_titles else ""
 
 
 def tokenize(text: str) -> list[str]:
@@ -181,26 +205,29 @@ def count_tokens_estimate(text: str) -> int:
 
 @dataclass(slots=True)
 class _ChunkSnapshot:
-    """分块的纯数据快照。
+    """知识内容的纯数据快照。
 
     索引缓存必须脱离 ORM 会话：缓存被下一个请求命中时，原始 Session 早已关闭，
     直接持有 ``KnowledgeChunk`` 实例会抛 DetachedInstanceError（已实测）。
     """
 
     id: int
-    document_id: int
-    kp_id: Optional[int]
+    title: str
     text: str
     bm25_terms: list[str]
+    kp_ids: tuple[int, ...]
+    core_kp_id: Optional[int]
+    course_uuids: tuple[str, ...]
+    course_titles: tuple[str, ...]
+    content_type: str
 
 
 @dataclass
 class _CachedIndex:
-    """一个课程的进程内 BM25 索引（纯数据，不含 ORM 对象）。"""
+    """一片范围的进程内 BM25 索引（纯数据，不含 ORM 对象）。"""
 
     version: str
     chunks: list[_ChunkSnapshot]
-    documents: dict[int, dict]
     bm25: BM25Plus
     # 词项 → 包含它的分块数（document frequency），用于 IDF 加权覆盖率
     doc_freq: dict[str, int] = field(default_factory=dict)
@@ -213,55 +240,76 @@ _global_version = 0
 
 
 def invalidate_cache() -> None:
-    """使全部 BM25 缓存失效（新建/删除分块后调用）。"""
+    """使全部 BM25 缓存失效（新建/删除内容后调用）。"""
     global _global_version
     with _cache_lock:
         _global_version += 1
         _cache.clear()
 
 
-def _load_index(session: Session, course_uuid: str) -> _CachedIndex:
-    """加载（或复用）某课程的分块索引。"""
+def _load_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
+    """加载（或复用）索引。范围由 :class:`RetrievalScope` 显式描述。
+
+    可见集合一律由 :func:`app.services.scope.scope_links` 给出：内容本身没有
+    课程字段，课程边界来自"内容 → 知识点 → 课程"的关联。
+    """
+    key = scope.cache_key
     with _cache_lock:
-        cached = _cache.get(course_uuid)
+        cached = _cache.get(key)
         if cached is not None and cached.version == str(_global_version):
             return cached
 
-    rows = list(
-        session.exec(
-            select(KnowledgeChunk)
-            .where(KnowledgeChunk.course_uuid == course_uuid)
-            .order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
-        ).all()
-    )
-    chunks = [
-        _ChunkSnapshot(
-            id=int(row.id or 0),
-            document_id=row.document_id,
-            kp_id=row.kp_id,
-            text=row.text,
-            bm25_terms=list(row.bm25_terms or tokenize(row.text)),
+    links = scope_mod.scope_links(session, scope)
+    # chunk_id → (kp_id, relation_type, course_id, course_uuid, course_name)
+    by_chunk: dict[int, list[tuple]] = {}
+    for chunk_id, kp_id, relation_type, course_id, course_uuid, course_name in links:
+        by_chunk.setdefault(int(chunk_id), []).append(
+            (int(kp_id), relation_type, int(course_id), str(course_uuid), str(course_name))
         )
-        for row in rows
-    ]
 
-    documents: dict[int, dict] = {}
-    if chunks:
-        doc_ids = {chunk.document_id for chunk in chunks}
-        docs = session.exec(
-            select(KnowledgeDocument).where(KnowledgeDocument.id.in_(doc_ids))  # type: ignore[attr-defined]
-        ).all()
-        documents = {
-            int(doc.id): {
-                "title": doc.title,
-                "source_type": doc.source_type,
-                "license": doc.license,
-            }
-            for doc in docs
-            if doc.id is not None
-        }
+    snapshots: list[_ChunkSnapshot] = []
+    if by_chunk:
+        # SQLite 的变量上限是 32766（3.32+），全库 29k 块已接近上限；
+        # 分批查询，避免语料扩充后一次性 IN 直接失败。
+        ids = sorted(by_chunk)
+        rows = []
+        for start in range(0, len(ids), 5000):
+            rows.extend(
+                session.exec(
+                    select(KnowledgeChunk)
+                    .where(KnowledgeChunk.id.in_(ids[start : start + 5000]))  # type: ignore[attr-defined]
+                    .order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
+                ).all()
+            )
+        rows.sort(key=lambda row: int(row.id or 0))
+        for row in rows:
+            chunk_id = int(row.id or 0)
+            meta = by_chunk.get(chunk_id) or []
+            # core 优先，其次 supplementary/reference，最后按知识点 id 稳定排序
+            order = {"core": 0, "supplementary": 1, "reference": 2}
+            meta.sort(key=lambda item: (order.get(item[1], 9), item[0]))
+            kp_ids = tuple(dict.fromkeys(item[0] for item in meta))
+            core = next((item[0] for item in meta if item[1] == "core"), None)
+            courses: list[tuple[str, str]] = []
+            for item in meta:
+                pair = (item[3], item[4])
+                if pair not in courses:
+                    courses.append(pair)
+            snapshots.append(
+                _ChunkSnapshot(
+                    id=chunk_id,
+                    title=row.title,
+                    text=row.content,
+                    bm25_terms=tokenize(row.content),
+                    kp_ids=kp_ids,
+                    core_kp_id=core if core is not None else (kp_ids[0] if kp_ids else None),
+                    course_uuids=tuple(pair[0] for pair in courses),
+                    course_titles=tuple(pair[1] for pair in courses),
+                    content_type=row.content_type,
+                )
+            )
 
-    corpus = [chunk.bm25_terms for chunk in chunks] or [["__empty__"]]
+    corpus = [chunk.bm25_terms for chunk in snapshots] or [["__empty__"]]
     bm25 = BM25Plus(corpus)
 
     doc_freq: Counter[str] = Counter()
@@ -270,13 +318,12 @@ def _load_index(session: Session, course_uuid: str) -> _CachedIndex:
 
     index = _CachedIndex(
         version=str(_global_version),
-        chunks=chunks,
-        documents=documents,
+        chunks=snapshots,
         bm25=bm25,
         doc_freq=dict(doc_freq),
     )
     with _cache_lock:
-        _cache[course_uuid] = index
+        _cache[key] = index
     return index
 
 
@@ -392,12 +439,11 @@ def _is_numeric_query(units: list[str]) -> bool:
 
 def search(
     session: Session,
-    course_uuid: str,
+    scope: RetrievalScope,
     query: str,
     top_k: int = DEFAULT_TOP_K,
     *,
     use_vector: bool = True,
-    scope_kp_ids: Optional[set[int]] = None,
 ) -> list[Candidate]:
     """检索入口，返回按分数降序的候选列表。
 
@@ -413,9 +459,13 @@ def search(
        （远程 API 重排，保留为兼容路径）；
     3. 都不行 → 纯 BM25。
 
-    ``scope_kp_ids`` 限定只在绑定到这些知识点的资料里检索。资源生成时传入
-    所属章的知识点，避免通用词（「失效形式」）把相邻章节（蜗轮、带传动）
-    的分块拉进结果；若限定范围内结果不足，自动退回全课程检索。
+    范围由调用场景决定，见 :mod:`app.services.scope`：
+    学习助手 → ``GLOBAL_VISIBLE``；课程资料页 → ``for_course``；
+    资源生成 / 评测 → ``for_points``（种子知识点 + 关联知识点）。
+
+    知识点范围里若一条都没命中，**不退回整门课程**：那会让"知识点 A 的
+    资源生成"读到课程里任意章节的内容，跨章串味。范围为空就返回空列表，
+    由调用方明确拒答或换数据。
     """
     query_terms = tokenize(query)
     if not query_terms:
@@ -432,30 +482,22 @@ def search(
     if use_vector:
         from app.services import hybrid
 
-        fused = hybrid.search_hybrid(
-            session, course_uuid, query, top_k=top_k, scope_kp_ids=scope_kp_ids
-        )
+        fused = hybrid.search_hybrid(session, scope, query, top_k=top_k)
         if fused is not None:
             return fused[:top_k]
 
     return _search_bm25(
-        session,
-        course_uuid,
-        query,
-        top_k=top_k,
-        use_vector=use_vector,
-        scope_kp_ids=scope_kp_ids,
+        session, scope, query, top_k=top_k, use_vector=use_vector
     )
 
 
 def _search_bm25(
     session: Session,
-    course_uuid: str,
+    scope: RetrievalScope,
     query: str,
     top_k: int,
     *,
     use_vector: bool,
-    scope_kp_ids: Optional[set[int]] = None,
 ) -> list[Candidate]:
     """纯 BM25 检索 + 可选远程向量重排（降级路径，逻辑保持原样）。"""
     query_terms = tokenize(query)
@@ -464,36 +506,14 @@ def _search_bm25(
     if _is_numeric_query(content_units(query)):
         return []
 
-    index = _load_index(session, course_uuid)
+    index = _load_index(session, scope)
     if not index.chunks:
         return []
-
-    scoped_indices: Optional[set[int]] = None
-    if scope_kp_ids:
-        scoped_indices = {
-            position
-            for position, chunk in enumerate(index.chunks)
-            if chunk.kp_id in scope_kp_ids
-        }
-        if not scoped_indices:
-            scoped_indices = None  # 范围内没有分块，退回全课程
 
     scores = [float(score) for score in index.bm25.get_scores(query_terms)]
     order = sorted(range(len(index.chunks)), key=lambda i: scores[i], reverse=True)
     pool_size = max(top_k * 3, top_k)
-    if scoped_indices is None:
-        pool = [i for i in order[:pool_size] if scores[i] > 0]
-    else:
-        pool = [
-            i
-            for i in order
-            if i in scoped_indices and scores[i] > 0
-        ][:pool_size]
-        if not pool:
-            # 范围内**一条都没命中**才退回全课程。
-            # 旧条件是 ``len(pool) < 2``：范围内唯一一条高度相关的证据会被
-            # 丢掉，改用全课程 top-k，跨章无关内容反而被带进来。
-            pool = [i for i in order[:pool_size] if scores[i] > 0]
+    pool = [i for i in order[:pool_size] if scores[i] > 0]
     if not pool:
         return []
 
@@ -504,7 +524,6 @@ def _search_bm25(
         for term in query_set
         if _is_significant(term) and term not in _STOP_BIGRAMS
     }
-    max_score = max(scores[i] for i in pool) or 1.0
     total_chunks = len(index.chunks)
     # 短查询要求更高的加权覆盖率：单元越少，"蒙对一半"越容易
     query_units = content_units(query)
@@ -515,7 +534,6 @@ def _search_bm25(
     candidates: list[Candidate] = []
     for i in pool:
         chunk = index.chunks[i]
-        document = index.documents.get(chunk.document_id) or {}
         chunk_set = set(chunk.bm25_terms)
         matched = len(query_set.intersection(chunk_set))
         significant_matched = len(significant_query.intersection(chunk_set))
@@ -531,9 +549,9 @@ def _search_bm25(
         candidates.append(
             Candidate(
                 chunk_id=chunk.id,
-                document_id=chunk.document_id,
-                kp_id=chunk.kp_id,
-                title=document.get("title") or f"资料 #{chunk.document_id}",
+                kp_ids=chunk.kp_ids,
+                kp_id=chunk.core_kp_id,
+                title=chunk.title or f"知识内容 #{chunk.id}",
                 text=chunk.text,
                 score=round(combined, 6),
                 matched_terms=matched,
@@ -543,8 +561,9 @@ def _search_bm25(
                 rare_matched=rare_matched,
                 required_coverage=required_coverage,
                 unseen_share=unseen_share,
-                source_type=document.get("source_type", ""),
-                license=document.get("license", ""),
+                content_type=chunk.content_type,
+                course_uuids=chunk.course_uuids,
+                course_titles=chunk.course_titles,
             )
         )
 
@@ -672,8 +691,13 @@ def build_context(
     """把候选拼成带编号的上下文，并返回引用列表。
 
     返回 ``(context_text, citations)``，其中 citations 的每一项包含
-    ``chunk_id`` / ``document_id`` / ``kp_id`` / ``title`` / ``excerpt`` /
-    ``source_type`` / ``license`` / ``score``，可直接存进资源表并回传前端。
+    ``chunk_id`` / ``kp_id`` / ``kp_ids`` / ``title`` / ``excerpt`` /
+    ``content_type`` / ``course_uuid`` / ``course_title`` / ``score``，
+    可直接存进资源表并回传前端。
+
+    知识内容没有书名/作者/来源字段：引用标题用内容标题，来源用课程名
+    （否则十几门课的相近章节混在一起，学生看不出答案来自哪门课）。
+    一段内容关联多个知识点时，``kp_ids`` 全部带上，``kp_id`` 保留主归属。
     """
     lines: list[str] = []
     citations: list[dict] = []
@@ -685,17 +709,24 @@ def build_context(
         if not excerpt:
             break
         used += len(excerpt)
-        lines.append(f"[{number}] 《{candidate.title}》\n{excerpt}")
+        label = (
+            f"{candidate.course_title} · {candidate.title}"
+            if candidate.course_title
+            else candidate.title
+        )
+        lines.append(f"[{number}] 《{label}》\n{excerpt}")
         citations.append(
             {
                 "index": number,
                 "chunk_id": candidate.chunk_id,
-                "document_id": candidate.document_id,
                 "kp_id": candidate.kp_id,
+                "kp_ids": list(candidate.kp_ids),
                 "title": candidate.title,
                 "excerpt": excerpt[:400],
-                "source_type": candidate.source_type,
-                "license": candidate.license,
+                "content_type": candidate.content_type,
+                # 跨课程检索时标明"这条内容属于哪门课"，单课检索时与请求课程一致
+                "course_uuid": candidate.course_uuid,
+                "course_title": candidate.course_title,
                 "score": round(candidate.score, 6),
             }
         )
@@ -705,13 +736,15 @@ def build_context(
 
 
 def index_status(chunks: Iterable[KnowledgeChunk]) -> dict:
-    """汇总索引状态（文档数、分块数、token 估算）。"""
+    """汇总索引状态（内容数、token 估算、类型分布）。"""
     rows = list(chunks)
-    documents = {chunk.document_id for chunk in rows}
+    by_type: dict[str, int] = {}
+    for row in rows:
+        by_type[row.content_type] = by_type.get(row.content_type, 0) + 1
     return {
-        "document_count": len(documents),
         "chunk_count": len(rows),
-        "token_estimate": sum(chunk.tokens for chunk in rows),
+        "token_estimate": sum(row.token_count for row in rows),
+        "by_type": by_type,
     }
 
 

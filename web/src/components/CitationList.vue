@@ -1,15 +1,20 @@
 <script setup lang="ts">
 /**
- * 引用列表组件：展示 citations（来源 id + 摘录 + 协议）。
+ * 引用列表组件：展示 citations（内容标题 + 摘录 + 所属课程/知识点/类型）。
  *
  * A3 要求"所有生成内容必须带 citations"，因此每个资源卡片与答疑答案
- * 都要渲染这个组件——它同时承担"可追溯"与"合规标注（license）"两个职责。
+ * 都要渲染这个组件。知识库只存纯净知识内容，来源登记在语料台账，
+ * 界面不再展示书名/授权标签。
  */
 import type { Citation } from '@/api/types'
 
-defineProps<{
-  citations: Citation[]
-}>()
+defineProps<{ citations: Citation[] }>()
+
+const CONTENT_TYPE: Record<string, string> = {
+  formula: '公式',
+  example: '例题',
+  reference: '参考',
+}
 </script>
 
 <template>
@@ -22,10 +27,13 @@ defineProps<{
       <div class="citation-head">
         <span class="index">[{{ item.index }}]</span>
         <span class="doc">{{ item.title }}</span>
-        <el-tag v-if="item.license" size="small" effect="plain" type="info">
-          {{ item.license }}
+        <el-tag v-if="item.course_title" size="small" effect="plain" type="info">
+          {{ item.course_title }}
         </el-tag>
         <el-tag v-if="item.kp_title" size="small" effect="plain">{{ item.kp_title }}</el-tag>
+        <el-tag v-if="item.content_type && item.content_type !== 'text'" size="small" effect="plain">
+          {{ CONTENT_TYPE[item.content_type] ?? item.content_type }}
+        </el-tag>
       </div>
       <div class="mm-excerpt">{{ item.excerpt }}</div>
     </div>

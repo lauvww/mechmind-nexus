@@ -7,8 +7,9 @@
 2. :class:`RunContext`：一次执行的 run + trace 记录器；
 3. 提示词与消息构造的小工具，避免各 Agent 重复拼字符串。
 
-``status`` 取值：``succeeded``（正常）、``degraded``（无 LLM，模板结果）、
-``refused``（检索无依据拒答）、``failed``（异常）。
+``status`` 取值：``succeeded``（正常）、``degraded``（无 LLM，模板结果/原文摘录）、
+``refused``（资源生成要求"必须有资料"时的拒生成）、``failed``（异常）。
+注意：学习助手**不产生 refused**——检索不到资料时由模型用通用知识回答。
 """
 
 from __future__ import annotations
@@ -123,13 +124,6 @@ def dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2, default=str)
 
 
-def objective_lines(objectives: list[str] | None) -> str:
-    """把学习目标列表渲染成提示词里的一行行项目符号。"""
-    if not objectives:
-        return "（未提供）"
-    return "\n".join(f"- {item}" for item in objectives)
-
-
 def profile_summary(dimensions: dict, confidence: dict) -> str:
     """把画像渲染成提示词片段，并标出低置信度维度。"""
     labels = {
@@ -165,7 +159,6 @@ __all__ = [
     "begin",
     "dumps",
     "finish_run",
-    "objective_lines",
     "profile_summary",
     "start_run",
 ]

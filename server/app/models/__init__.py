@@ -6,10 +6,23 @@
 
 from app.models.asset_category import AssetCategory
 from app.models.content import BlockType, ContentBlock, MediaFile
-from app.models.course import Chapter, Course, CourseStatus, KnowledgePoint, new_uuid
-from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
-from app.models.vector import ChunkVector, EmbeddingMeta
-from app.models.profile import PROFILE_DIMENSIONS, LearningProfile, ProfileMessage
+from app.models.course import Course, CourseStatus, KnowledgePoint, PointStatus, new_uuid
+from app.models.knowledge import (
+    CHUNK_STATUSES,
+    CONTENT_TYPES,
+    INDEX_STATUSES,
+    INDEX_TYPES,
+    POINT_RELATION_TYPES,
+    QUALITY_STATUSES,
+    RELATION_TYPES,
+    UNDIRECTED_POINT_RELATIONS,
+    ChunkKnowledgePoint,
+    KnowledgeChunk,
+    KnowledgeIndex,
+    KnowledgePointRelation,
+    content_hash,
+)
+from app.models.profile import PROFILE_DIMENSIONS, LearningProfile
 from app.models.resources import (
     RESOURCE_TYPES,
     Asset3D,
@@ -22,6 +35,7 @@ from app.models.resources import (
 )
 from app.models.runs import AgentRun, LLMProvider, TokenUsage
 from app.models.user import User, UserRole, utcnow
+from app.models.vector import ChunkVector, EmbeddingMeta
 
 __all__ = [
     # 用户 / 课程 / 内容
@@ -29,20 +43,30 @@ __all__ = [
     "UserRole",
     "Course",
     "CourseStatus",
-    "Chapter",
     "KnowledgePoint",
+    "PointStatus",
     "new_uuid",
     "ContentBlock",
     "BlockType",
     "MediaFile",
     # 知识库
-    "KnowledgeDocument",
     "KnowledgeChunk",
+    "ChunkKnowledgePoint",
+    "KnowledgePointRelation",
+    "KnowledgeIndex",
+    "CONTENT_TYPES",
+    "QUALITY_STATUSES",
+    "CHUNK_STATUSES",
+    "RELATION_TYPES",
+    "POINT_RELATION_TYPES",
+    "UNDIRECTED_POINT_RELATIONS",
+    "INDEX_TYPES",
+    "INDEX_STATUSES",
+    "content_hash",
     "ChunkVector",
     "EmbeddingMeta",
     # 画像
     "LearningProfile",
-    "ProfileMessage",
     "PROFILE_DIMENSIONS",
     # 运行与 LLM
     "AgentRun",

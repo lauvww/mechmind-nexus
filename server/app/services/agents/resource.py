@@ -21,8 +21,8 @@ from typing import Optional
 from sqlmodel import Session, func, select
 
 from app.models import (
+    ChunkKnowledgePoint,
     KnowledgeChunk,
-    KnowledgeDocument,
     KnowledgePoint,
     LearningResource,
     QuizItem,
@@ -30,11 +30,11 @@ from app.models import (
 from app.models.resources import RESOURCE_TYPES
 from app.models.user import utcnow
 from app.services import gateway, retrieval
+from app.services import scope as scope_mod
 from app.services.agents.orchestrator import (
     RunContext,
     begin,
     finish_run,
-    objective_lines,
 )
 from app.services.async_bridge import run_async
 from app.services.resource_payload import resource_payload
@@ -91,72 +91,53 @@ DEGRADED_NOTICE = "本内容由课程原文整理"
 
 
 def query_from_point(point: KnowledgePoint) -> str:
-    """用知识点标题、关键词与目标构造检索查询。
+    """用知识点标题与其简介构造检索查询。
 
-    刻意**不包含章节名**：章节名（如「模块二 连接与传动」）里的通用词
-    （「传动」「连接」）会在整门课程的 BM25 里拉到带传动、蜗杆传动等无关分块，
-    把真正对应的知识点挤出候选池。章节归属只用于组织展示，不参与检索。
+    刻意**不包含课程名与章号**：课程名里的通用词（「机械设计」「传动」）
+    会在整门课的 BM25 里拉到无关章节，把真正对应的知识点挤出候选池。
+    章号只用于组织展示，不参与检索。
     """
-    parts = [point.title]
-    parts.extend(point.objectives or [])
-    parts.extend(point.keywords or [])
-    return " ".join(part for part in parts if part)
+    parts = [point.title, point.description or ""]
+    return " ".join(part for part in parts if part).strip()
 
 
 def query_for_point(session: Session, point: KnowledgePoint, scope_ids: Optional[set[int]]) -> str:
-    """构造检索查询；模块级知识点额外用所绑资料的标题做查询扩展。
+    """构造检索查询；章级知识点额外用第一章内容的标题做查询扩展。
 
-    模块级知识点（``m6-1`` 等）只有一个概括性标题（「材料与热处理」），
-    而它绑定的资料是英文的（MatEdU 系列）。中文标题的二元组在英文正文里
-    一个也匹配不上，检索结果全为 0，于是被判定「无依据」而拒答。
-    这里把所绑资料的标题并进查询，让 BM25 有可匹配的英文词。
+    部分知识点只有一个概括性标题（「材料与热处理」），而它关联的资料是英文的
+    （MatEdU 系列）。中文标题的二元组在英文正文里一个也匹配不上，检索结果全为 0，
+    于是被判定「无依据」而拒答。这里把所关联内容的标题并进查询，让 BM25 有可
+    匹配的英文词。
     """
     base = query_from_point(point)
-    if point.parent_code or not scope_ids:
+    if not scope_ids:
         return base
 
     titles = session.exec(
-        select(KnowledgeDocument.title).where(
-            KnowledgeDocument.kp_id.in_(scope_ids),  # type: ignore[attr-defined]
-            KnowledgeDocument.course_uuid == point.course_uuid,
-        )
+        select(KnowledgeChunk.title)
+        .join(ChunkKnowledgePoint, ChunkKnowledgePoint.chunk_id == KnowledgeChunk.id)
+        .where(ChunkKnowledgePoint.kp_id.in_(scope_ids))  # type: ignore[attr-defined]
+        .limit(20)
     ).all()
     # 只取前 3 个标题：查询越长，覆盖率分母越大，反而更容易被判成「无依据」。
     extra = " ".join(list(dict.fromkeys(title for title in titles if title))[:3])
     return f"{base} {extra}".strip()
 
 
-def point_has_corpus(session: Session, point: KnowledgePoint, scope_ids: Optional[set[int]]) -> bool:
-    """模块级知识点的整组兜底：范围内有足够资料即可生成。
+def point_has_corpus(
+    session: Session, point: KnowledgePoint, scope_ids: Optional[set[int]]
+) -> bool:
+    """范围内是否至少有一条关联内容。
 
-    适用场景很窄：``m6-1 材料与热处理`` 这类模块级知识点只有一个概括标题，
-    而它绑定的是英文资料（MatEdU 系列）。中文标题的二元组在英文正文里一个
-    都匹配不上，加权覆盖率为 0，会被依据判定一律拒答。
-
-    因此只对**模块级**（``parent_code`` 为空且**没有子节点**）放行；
-    章级知识点（如 ``c1``，有 ``1-1``/``1-2`` 子节）不放行——它们有更具体的
-    子节可用，不应该退回"整章随便抓"。
-
-    早期实现只判断 ``parent_code``，章级知识点同样会被放行，
-    实测 ``c1`` 在 ``has_evidence=False`` 时仍生成了资源。
+    只用于"内容存在但词面完全对不上（中文标题 + 英文正文）"的兜底：
+    内容仍是原文摘录，不引入任何新事实。
     """
-    if point.parent_code or not scope_ids:
-        return False
-    has_children = session.exec(
-        select(KnowledgePoint.id).where(
-            KnowledgePoint.course_uuid == point.course_uuid,
-            KnowledgePoint.parent_code == point.code,
-        )
-    ).first()
-    if has_children is not None:
+    if not scope_ids:
         return False
     count = session.exec(
         select(func.count())
-        .select_from(KnowledgeChunk)
-        .where(
-            KnowledgeChunk.course_uuid == point.course_uuid,
-            KnowledgeChunk.kp_id.in_(scope_ids),  # type: ignore[attr-defined]
-        )
+        .select_from(ChunkKnowledgePoint)
+        .where(ChunkKnowledgePoint.kp_id.in_(scope_ids))  # type: ignore[attr-defined]
     ).one()
     return bool(count)
 
@@ -167,46 +148,16 @@ def load_point(session: Session, kp_id: int) -> Optional[KnowledgePoint]:
 
 
 def related_point_ids(session: Session, point: KnowledgePoint) -> Optional[set[int]]:
-    """返回与当前知识点同一父节点下的全部知识点 id，用于限定检索范围。
+    """当前知识点 + 其同主题关联知识点，用于限定检索范围。
 
-    - 节级知识点（有 ``parent_code``）：取同一章的全部知识点；
-    - 章级知识点（无 ``parent_code``）：取以它为父的全部节；
-    - 都没有时返回 ``None``，检索退回全课程。
+    关联来自 ``mm_knowledge_point_relation``（``related`` / ``extension``，可跨课程），
+    这正是辅助资料跨课程复用的落点。没有关联时至少包含它自己。
     """
-    codes = {point.code}
-    if point.parent_code:
-        # 资料是按章绑定的（document.kp_id = 章级知识点），所以检索范围必须
-        # 同时包含章级父节点本身和它的全部子节点，否则范围内的分块为 0。
-        codes.add(point.parent_code)
-        siblings = session.exec(
-            select(KnowledgePoint).where(
-                KnowledgePoint.course_uuid == point.course_uuid,
-                KnowledgePoint.parent_code == point.parent_code,
-            )
-        ).all()
-        codes.update(sibling.code for sibling in siblings)
-    else:
-        children = session.exec(
-            select(KnowledgePoint).where(
-                KnowledgePoint.course_uuid == point.course_uuid,
-                KnowledgePoint.parent_code == point.code,
-            )
-        ).all()
-        codes.update(child.code for child in children)
-        # 模块级知识点（m5-1 等）没有子节点，但它自己就绑着整组资料，
-        # 因此范围至少包含它自己，不能返回 None 退回全课程检索。
-        if not children:
-            return {int(point.id)} if point.id is not None else None
-
-    if not codes:
+    if point.id is None:
         return None
-    rows = session.exec(
-        select(KnowledgePoint).where(
-            KnowledgePoint.course_uuid == point.course_uuid,
-            KnowledgePoint.code.in_(codes),  # type: ignore[attr-defined]
-        )
-    ).all()
-    ids = {int(row.id) for row in rows if row.id is not None}
+    from app.services.scope import related_point_ids as _related
+
+    ids = {int(point.id)} | _related(session, int(point.id))
     return ids or None
 
 
@@ -225,8 +176,7 @@ def build_prompt(
     )
     user = (
         f"【知识点】{point.code} {point.title}\n"
-        f"【所属章节】{point.chapter}\n"
-        f"【学习目标】\n{objective_lines(point.objectives)}\n"
+        f"【内容说明】{point.description or '（暂无）'}\n"
         f"【学习者画像】\n{profile_hint}\n\n"
         f"【参考资料】\n{context}\n\n"
         f"请生成一份{TYPE_LABELS.get(resource_type, resource_type)}，"
@@ -335,7 +285,7 @@ def build_degraded_content(
                     "options": [],
                     "answer": text[:600],
                     "explanation": f"答案直接摘自课程资料《{titles[index - 1]}》。",
-                    "difficulty": point.difficulty or "medium",
+                    "difficulty": "medium",
                     "rubric": ["覆盖原文关键术语", "表述与原文一致"],
                 }
             )
@@ -349,7 +299,7 @@ def build_degraded_content(
                     "options": [],
                     "answer": "\n".join(excerpts)[:800],
                     "explanation": "答案为本知识点全部课程资料的原文拼接。",
-                    "difficulty": point.difficulty or "medium",
+                    "difficulty": "medium",
                     "rubric": [f"覆盖资料：《{title}》" for title in dict.fromkeys(titles)],
                 }
             )
@@ -450,7 +400,10 @@ def run_resource_generation(
     point = load_point(session, kp_id)
     if point is None:
         raise ValueError("知识点不存在")
-    if point.course_uuid != course_uuid:
+    from app.models import Course
+
+    course = session.get(Course, point.course_id)
+    if course is None or course.course_uuid != course_uuid:
         raise ValueError("知识点不属于该课程")
 
     ctx: RunContext = begin(
@@ -467,10 +420,9 @@ def run_resource_generation(
         scope_ids = related_point_ids(session, point)
         candidates = retrieval.search(
             session,
-            course_uuid,
+            scope_mod.for_points(course_uuid, scope_ids),
             query_for_point(session, point, scope_ids),
             top_k=6,
-            scope_kp_ids=scope_ids,
         )
         context, citations = retrieval.build_context(candidates)
         ctx.trace.emit_sync(

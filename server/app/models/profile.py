@@ -1,10 +1,13 @@
-"""机理智枢：学习画像与画像对话消息模型。
+"""机理智枢：学习情况模型。
 
 六个画像维度由 A3 赛题要求固定，键名不可更改：
 ``knowledge_base``（知识基础）、``cognitive_style``（认知风格）、``pace``（学习节奏）、
 ``goal``（学习目标）、``weaknesses``（薄弱环节）、``interests``（兴趣方向）。
 
-每一维同时保存置信度（0~1），供前端展示"画像是否可信"以及后续教师干预使用。
+每一维同时保存置信度（0~1），供前端展示"信息是否可信"以及后续教师干预使用。
+
+学习情况由学习助手在每次提问时静默更新（见 ``services/agents/profile.py``），
+不再有独立的"画像对话"记录表。
 """
 
 from __future__ import annotations
@@ -45,6 +48,11 @@ class LearningProfile(SQLModel, table=True):
     dimensions: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     confidence: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     # 最近一次更新画像的执行者标识：agent:<run_id> 或 rule:<原因>
+    # 乐观并发版本号 + 上一句已处理文本的指纹：
+    # 两轮问答几乎同时完成时，靠 revision 做条件更新，避免后写的覆盖先写的；
+    # 靠 last_evidence_hash 去重，同一句话不会重复记。
+    revision: int = Field(default=0)
+    last_evidence_hash: str = Field(default="", max_length=64)
     updated_by_agent: str = Field(default="", max_length=120)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime, nullable=False)
@@ -54,29 +62,4 @@ class LearningProfile(SQLModel, table=True):
     )
 
 
-class ProfileMessage(SQLModel, table=True):
-    """画像对话历史（一轮问答两条：user / assistant）。"""
-
-    __tablename__ = "mm_profile_message"
-    __table_args__ = (Index("ix_mm_profile_message_user", "user_id", "created_at"),)
-
-    id: Optional[int] = Field(default=None, primary_key=True)
-    user_id: int = Field(
-        sa_column=Column(Integer, ForeignKey("mm_user.id", ondelete="CASCADE"), nullable=False)
-    )
-    # user | assistant
-    role: str = Field(default="user", max_length=16)
-    content: str = Field(default="", sa_column=Column(Text, nullable=False))
-    # 该条消息产生的 agent 运行 id（assistant 消息才有）
-    agent_run_id: Optional[int] = Field(
-        default=None,
-        sa_column=Column(
-            Integer, ForeignKey("mm_agent_run.id", ondelete="SET NULL"), nullable=True
-        ),
-    )
-    created_at: datetime = Field(
-        default_factory=utcnow, sa_column=Column(DateTime, nullable=False)
-    )
-
-
-__all__ = ["PROFILE_DIMENSIONS", "LearningProfile", "ProfileMessage"]
+__all__ = ["PROFILE_DIMENSIONS", "LearningProfile"]

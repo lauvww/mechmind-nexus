@@ -63,14 +63,14 @@ npm run build      # 产出 web/dist，由 FastAPI 静态托管
 # 下载模型（117.8 MB，带 sha256 校验；HF 直连不通时走代理）
 .venv/bin/python scripts/fetch_embedding_model.py
 
-# 全量建/重建索引；语料增删后必跑（增量续跑，按 text_sha 跳过未变块）
+# 全量建/重建索引；内容增删后必跑（增量续跑，按 content_hash 跳过未变内容）
 .venv/bin/python scripts/build_vector_index.py --all
 
 # 状态：按课程列出已建/总数
 .venv/bin/python scripts/build_vector_index.py --status
 ```
 
-当前规模 30,075 块，全量重建实测约 25 分钟。`mm_chunk_vector` 为空时检索静默退回 BM25，
+当前规模 29,734 条内容，全量重建实测约 25 分钟。`mm_chunk_vector` 为空时检索静默退回 BM25，
 日志有 `向量检索不可用`。
 
 阈值（`server/app/services/evidence.py` 的 `THRESHOLDS`）是在当前语料上标定的，
@@ -83,11 +83,13 @@ npm run build      # 产出 web/dist，由 FastAPI 静态托管
 
 ## 5. 运维注意
 
-- 改了 `raw_text` 必须 `scripts/reindex_all.py --apply` 重建分块，再重建向量；
-  只改正文不重建，检索仍是旧内容。
+- 导入知识内容走 `POST /api/v1/mechmind/knowledge/chunks`（或 `/chunks/upload`）：
+  正文按 Markdown 标题切块、按 `content_hash` 合并完全重复内容，再按需重建向量。
+  只改正文不重建向量，语义检索仍是旧向量（BM25 即时生效）。
+- 迁移旧库到 v2 结构：`server/scripts/migrate_knowledge_v2.py --dry-run|--apply`（幂等，自动备份到 `/tmp`）。
 - 删除媒体前系统会同时检查 `MediaFile` 与 `Asset3D` 引用；被引用时返回 409。
   内容寻址下多条媒体记录可能共享同一 `stored_path`，不要手工按路径删文件。
-- **不要运行 `scripts/archive/apply_ocr_fixes.py`**：它的历史单字 key 曾把全库 36,529 处文本
+- **不要重造 `apply_ocr_fixes.py` 这类单字 key 替换脚本**：它的历史单字 key 曾把全库 36,529 处文本
   打成「（见图）」。清洗规则必须带上下文校验。
 - 测试：`cd server && ../.venv/bin/python -m pytest -q`。
 - 前端类型检查：`cd web && node_modules/.bin/vue-tsc --noEmit --noUnusedLocals --noUnusedParameters`。
@@ -100,6 +102,6 @@ web/                   Vue 3 + Element Plus + Vite
 assets3d/              内置 3D 库（models/ 与 manifests/）
 models/                本地 embedding 模型
 data/courses/          课程知识库
-scripts/               运维、转换、验收脚本（历史脚本在 scripts/archive/）
+scripts/               运维、转换、验收脚本
 docx/                  技术方案与项目管理文档
 ```

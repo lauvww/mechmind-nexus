@@ -46,12 +46,6 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '学习路径' },
       },
       {
-        path: 'courses/:courseUuid/tutor',
-        name: 'tutor',
-        component: () => import('@/views/TutorView.vue'),
-        meta: { title: '智能辅导' },
-      },
-      {
         path: 'courses/:courseUuid/assess',
         name: 'assess',
         component: () => import('@/views/AssessView.vue'),
@@ -65,10 +59,11 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '三维模型' },
       },
       {
-        path: 'profile',
-        name: 'profile',
-        component: () => import('@/views/ProfileView.vue'),
-        meta: { title: '学习情况' },
+        // 学习助手是全局页：检索整个语料库，不绑定课程。
+        path: 'assistant',
+        name: 'assistant',
+        component: () => import('@/views/AssistantView.vue'),
+        meta: { title: '学习助手' },
       },
       {
         path: 'runs',
@@ -81,10 +76,6 @@ const routes: RouteRecordRaw[] = [
         name: 'admin',
         component: () => import('@/views/AdminView.vue'),
         meta: { title: '系统管理', admin: true },
-      },
-      {
-        path: 'profile/me',
-        redirect: '/profile',
       },
     ],
   },

@@ -15,7 +15,7 @@ const activeMenu = computed(() => {
   // 三维模型是全局页（/assets），课程内二级页（knowledge/resources/…）统一高亮「课程」。
   if (route.path === '/assets' || route.path.startsWith('/assets')) return '/assets'
   if (route.path.startsWith('/courses')) return '/courses'
-  if (route.path.startsWith('/profile')) return '/profile'
+  if (route.path.startsWith('/assistant')) return '/assistant'
   if (route.path.startsWith('/runs')) return '/runs'
   if (route.path.startsWith('/admin')) return '/admin'
   return route.path
@@ -47,9 +47,9 @@ function logout(): void {
           <el-icon><Box /></el-icon>
           <span>三维模型</span>
         </el-menu-item>
-        <el-menu-item index="/profile">
-          <el-icon><UserFilled /></el-icon>
-          <span>学习情况</span>
+        <el-menu-item index="/assistant">
+          <el-icon><ChatDotRound /></el-icon>
+          <span>学习助手</span>
         </el-menu-item>
         <el-menu-item v-if="auth.isAdmin" index="/runs">
           <el-icon><DataLine /></el-icon>

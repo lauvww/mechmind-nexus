@@ -11,8 +11,8 @@ import pytest
 from sqlmodel import Session, select
 
 from app.config import settings
-from app.models import ChunkVector, EmbeddingMeta
-from app.services import embedding_local, indexing, vector_index
+from app.models import ChunkVector, EmbeddingMeta, KnowledgeChunk
+from app.services import embedding_local, indexing, scope, vector_index
 from tests.conftest import add_document
 
 
@@ -55,11 +55,11 @@ def test_build_index_creates_one_vector_per_chunk(session: Session, course):
     rows = session.exec(select(ChunkVector)).all()
     assert len(rows) == report.encoded
     for row in rows:
-        assert row.dim == 384
-        assert len(row.vector) == 384 * 4
-        assert row.model == embedding_local.MODEL_NAME
-        assert row.course_uuid == course.course_uuid
-        assert row.text_sha
+        assert row.dimension == 384
+        assert len(row.vector_data) == 384 * 4
+        assert row.model_name == embedding_local.MODEL_NAME
+        assert row.model_version == vector_index.MODEL_VERSION
+        assert row.content_hash
 
 
 def test_build_index_is_idempotent(session: Session, course):
@@ -89,8 +89,11 @@ def test_text_change_makes_vector_stale(session: Session, course):
     _needs_model()
     _seed(session, course)
     vector_index.build_index(session, course.course_uuid)
-    chunk = session.exec(select(indexing.KnowledgeChunk)).first()
-    chunk.text = chunk.text + "（修订版）"
+    chunk = session.exec(select(KnowledgeChunk)).first()
+    chunk.content = chunk.content + "（修订版）"
+    from app.models import content_hash as compute_hash
+
+    chunk.content_hash = compute_hash(chunk.content)
     session.add(chunk)
     session.commit()
 
@@ -105,12 +108,12 @@ def test_search_vectors_returns_semantic_neighbour(session: Session, course):
     _seed(session, course)
     vector_index.build_index(session, course.course_uuid)
     hits = vector_index.search_text(
-        session, "轴承用久了会坏吗", course_uuid=course.course_uuid, top_k=3
+        session, "轴承用久了会坏吗", scope=scope.for_course(course.course_uuid), top_k=3
     )
     assert hits
     top_id, top_score = hits[0]
-    top_chunk = session.get(indexing.KnowledgeChunk, top_id)
-    assert "轴承" in top_chunk.text
+    top_chunk = session.get(KnowledgeChunk, top_id)
+    assert "轴承" in top_chunk.content
     assert 0.0 < top_score <= 1.0
     # 分数降序
     assert all(hits[i][1] >= hits[i + 1][1] for i in range(len(hits) - 1))
@@ -121,12 +124,12 @@ def test_search_vectors_respects_candidate_filter(session: Session, course):
     _needs_model()
     _seed(session, course)
     vector_index.build_index(session, course.course_uuid)
-    all_hits = vector_index.search_text(session, "失效形式", course_uuid=course.course_uuid, top_k=3)
+    all_hits = vector_index.search_text(session, "失效形式", scope=scope.for_course(course.course_uuid), top_k=3)
     allowed = [all_hits[0][0]]
     filtered = vector_index.search_vectors(
         session,
         embedding_local.encode_one("失效形式"),
-        course_uuid=course.course_uuid,
+        scope=scope.for_course(course.course_uuid),
         candidate_ids=allowed,
         top_k=3,
     )
@@ -136,7 +139,7 @@ def test_search_vectors_respects_candidate_filter(session: Session, course):
 def test_search_vectors_empty_index_returns_empty(session: Session, course):
     """没有向量时返回空列表，不是异常。"""
     _seed(session, course)
-    assert vector_index.search_text(session, "轴承", course_uuid=course.course_uuid) == []
+    assert vector_index.search_text(session, "轴承", scope=scope.for_course(course.course_uuid)) == []
 
 
 def test_dimension_mismatch_raises(session: Session, course):
@@ -145,7 +148,7 @@ def test_dimension_mismatch_raises(session: Session, course):
     _seed(session, course)
     vector_index.build_index(session, course.course_uuid)
     with pytest.raises(ValueError):
-        vector_index.search_vectors(session, np.ones(8, dtype=np.float32), course_uuid=course.course_uuid)
+        vector_index.search_vectors(session, np.ones(8, dtype=np.float32), scope=scope.for_course(course.course_uuid))
 
 
 def test_index_state_reports_missing(session: Session, course):
@@ -162,9 +165,9 @@ def test_matrix_cache_is_invalidated(session: Session, course):
     _needs_model()
     _seed(session, course)
     vector_index.build_index(session, course.course_uuid)
-    before = vector_index.matrix_stats(session, course.course_uuid)["rows"]
+    before = vector_index.matrix_stats(session, scope.for_course(course.course_uuid))["rows"]
     vector_index.invalidate_cache()
-    after = vector_index.matrix_stats(session, course.course_uuid)["rows"]
+    after = vector_index.matrix_stats(session, scope.for_course(course.course_uuid))["rows"]
     assert before == after > 0
 
 
@@ -176,11 +179,11 @@ def test_foreign_model_rows_are_ignored(session: Session, course):
     # 必须把**全部**行改成别的模型名：只改一行时，剩下的行仍然属于当前模型，
     # 矩阵里当然还应该有它们（旧版本只改第一行却断言 rows==0，是测试自身的错）。
     for row in session.exec(select(ChunkVector)).all():
-        row.model = "other/model"
+        row.model_name = "other/model"
         session.add(row)
     session.commit()
     vector_index.invalidate_cache()
-    assert vector_index.matrix_stats(session, course.course_uuid)["rows"] == 0
+    assert vector_index.matrix_stats(session, scope.for_course(course.course_uuid))["rows"] == 0
 
 
 def test_meta_signature_detects_corpus_change(session: Session, course):

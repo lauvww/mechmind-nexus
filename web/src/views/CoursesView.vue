@@ -14,14 +14,14 @@ const router = useRouter()
 
 const dialogVisible = ref(false)
 const submitting = ref(false)
-const form = reactive({ title: '', description: '', status: 'draft' })
+const form = reactive({ name: '', description: '', category: '', status: 'draft' })
 
 onMounted(async () => {
   await store.loadCourses()
 })
 
 async function create(): Promise<void> {
-  if (!form.title.trim()) {
+  if (!form.name.trim()) {
     ElMessage.warning('请填写课程名称')
     return
   }
@@ -30,7 +30,7 @@ async function create(): Promise<void> {
     const course = await api.createCourse({ ...form })
     ElMessage.success('课程已创建')
     dialogVisible.value = false
-    form.title = ''
+    form.name = ''
     form.description = ''
     await store.loadCourses()
     router.push({ name: 'course-detail', params: { courseUuid: course.course_uuid } })
@@ -88,7 +88,7 @@ function tone(index: number): string {
         :class="`tone-${tone(index)}`"
         role="button"
         tabindex="0"
-        :aria-label="`打开课程：${course.title}`"
+        :aria-label="`打开课程：${course.name}`"
         @click="open(course)"
         @keydown.enter="open(course)"
         @keydown.space.prevent="open(course)"
@@ -102,8 +102,8 @@ function tone(index: number): string {
             >{{ STATUS_TEXT[course.status] ?? course.status }}</span>
           </div>
 
-          <h3 class="book-title" :class="{ 'is-long': course.title.length >= 8 }">
-            {{ course.title }}
+          <h3 class="book-title" :class="{ 'is-long': course.name.length >= 8 }">
+            {{ course.name }}
           </h3>
           <span class="book-rule" />
           <p class="book-desc">{{ course.description || '课程内容正在整理中。' }}</p>
@@ -119,7 +119,14 @@ function tone(index: number): string {
     <el-dialog v-model="dialogVisible" title="新建课程" width="520px">
       <el-form label-position="top">
         <el-form-item label="课程名称" required>
-          <el-input v-model="form.title" placeholder="例如：机械原理与机器人技术" maxlength="200" />
+          <el-input v-model="form.name" placeholder="例如：机械原理与机器人技术" maxlength="200" />
+        </el-form-item>
+        <el-form-item label="专业方向">
+          <el-select v-model="form.category" clearable placeholder="可选" style="width: 100%">
+            <el-option label="机械基础与设计" value="机械基础与设计" />
+            <el-option label="机械制造与材料成型" value="机械制造与材料成型" />
+            <el-option label="汽车工程" value="汽车工程" />
+          </el-select>
         </el-form-item>
         <el-form-item label="课程简介">
           <el-input v-model="form.description" type="textarea" :rows="3" maxlength="1000" />

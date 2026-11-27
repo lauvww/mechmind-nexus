@@ -1,11 +1,11 @@
-/** 机理智枢业务接口：知识库、画像、资源、路径、辅导、测评、3D、运行轨迹。 */
+/** 机理智枢业务接口：知识库、学习助手、资源、路径、测评、3D、运行轨迹。 */
 import { http, postSse, type SseEvent } from './http'
 import type {
   AgentRun,
   Asset3D,
   AssetCategory,
   IndexStatus,
-  KnowledgeDocument,
+  KnowledgeChunk,
   SearchHit,
   LearningPath,
   MasteryRow,
@@ -42,7 +42,7 @@ export async function uploadMedia(file: File): Promise<MediaUpload> {
 // 知识库
 // ---------------------------------------------------------------------------
 
-export type { IndexStatus, SearchHit } from './types'
+export type { IndexStatus, KnowledgeChunk, SearchHit } from './types'
 
 export async function indexStatus(courseUuid: string): Promise<IndexStatus> {
   const { data } = await http.get<IndexStatus>('/v1/mechmind/knowledge/index/status', {
@@ -58,90 +58,82 @@ export async function rebuildIndex(courseUuid: string): Promise<Record<string, u
   return data
 }
 
-export async function listDocuments(courseUuid: string): Promise<KnowledgeDocument[]> {
-  const { data } = await http.get<{ documents: KnowledgeDocument[] }>(
-    '/v1/mechmind/knowledge/documents',
-    { params: { course_uuid: courseUuid } },
-  )
-  return data.documents
-}
-
-export async function createDocument(payload: {
-  course_uuid: string
-  kp_id?: number | null
-  title: string
-  license: string
-  raw_text: string
-  source_type?: string
-  filename?: string
-  auto_index?: boolean
-}): Promise<KnowledgeDocument> {
-  const { data } = await http.post<KnowledgeDocument>(
-    '/v1/mechmind/knowledge/documents',
-    payload,
-  )
-  return data
-}
-
-export async function uploadDocument(form: FormData): Promise<KnowledgeDocument> {
-  const { data } = await http.post<KnowledgeDocument>(
-    '/v1/mechmind/knowledge/documents/upload',
-    form,
-    { headers: { 'Content-Type': 'multipart/form-data' } },
-  )
-  return data
-}
-
 export async function listChunks(
   courseUuid: string,
-  documentId?: number,
-): Promise<Array<{ id: number; document_id: number; kp_id: number | null; chunk_index: number; tokens: number; text: string }>> {
-  const { data } = await http.get('/v1/mechmind/knowledge/chunks', {
-    params: { course_uuid: courseUuid, document_id: documentId },
-  })
+  kpId?: number,
+): Promise<KnowledgeChunk[]> {
+  const { data } = await http.get<{ chunks: KnowledgeChunk[] }>(
+    '/v1/mechmind/knowledge/chunks',
+    { params: { course_uuid: courseUuid, kp_id: kpId } },
+  )
   return data.chunks
 }
 
-export async function deleteDocument(documentId: number): Promise<void> {
-  await http.delete(`/v1/mechmind/knowledge/documents/${documentId}`)
+export async function createChunks(payload: {
+  course_uuid: string
+  kp_ids: number[]
+  title: string
+  text: string
+  content_type?: string
+}): Promise<{ chunks: number; created: number; reused: number; items: KnowledgeChunk[] }> {
+  const { data } = await http.post('/v1/mechmind/knowledge/chunks', payload)
+  return data
+}
+
+export async function uploadChunks(form: FormData): Promise<{ chunks: number; created: number; reused: number }> {
+  const { data } = await http.post('/v1/mechmind/knowledge/chunks/upload', form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })
+  return data
+}
+
+export async function deleteChunk(chunkId: number): Promise<void> {
+  await http.delete(`/v1/mechmind/knowledge/chunks/${chunkId}`)
 }
 
 export async function searchKnowledge(
   courseUuid: string,
   query: string,
+  kpId?: number | null,
 ): Promise<{ has_evidence: boolean; candidates: SearchHit[]; citations: unknown[] }> {
   const { data } = await http.get('/v1/mechmind/knowledge/search', {
-    params: { course_uuid: courseUuid, q: query },
+    params: { course_uuid: courseUuid, q: query, kp_id: kpId ?? undefined },
   })
   return data
 }
 
 // ---------------------------------------------------------------------------
-// 画像
+// 学习助手：学习情况 + 对话
 // ---------------------------------------------------------------------------
 
-export async function chatProfile(message: string): Promise<{
-  dimensions: Record<string, string | string[]>
-  confidence: Record<string, number>
-  reply: string
-  degraded: boolean
-  run_id: number
-  trace: TraceEvent[]
-}> {
-  const { data } = await http.post('/v1/mechmind/profile/chat', { message })
+export async function getLearningProfile(): Promise<Profile> {
+  const { data } = await http.get<Profile>('/v1/mechmind/assistant/profile')
   return data
 }
 
-export async function getProfile(): Promise<Profile> {
-  const { data } = await http.get<Profile>('/v1/mechmind/profile')
-  return data
+export async function askAssistantStream(
+  question: string,
+  onEvent: (event: SseEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  await postSse('/v1/mechmind/assistant/ask/stream', { question }, onEvent, signal)
 }
 
-export async function profileMessages(): Promise<
-  Array<{ id: number; role: string; content: string; created_at: string | null }>
+export async function assistantHistory(
+  limit = 30,
+): Promise<
+  Array<{
+    id: number
+    status: string
+    question: string
+    answer: string
+    reasoning?: string
+    citations?: unknown
+    created_at: string | null
+  }>
 > {
-  const { data } = await http.get('/v1/mechmind/profile/messages')
-  return data.messages
+  const { data } = await http.get('/v1/mechmind/assistant/history', { params: { limit } })
+  return data.runs
 }
 
 // ---------------------------------------------------------------------------
@@ -267,38 +259,6 @@ export async function listPaths(courseUuid?: string): Promise<LearningPath[]> {
 export async function completeStep(stepId: number): Promise<Record<string, unknown>> {
   const { data } = await http.post(`/v1/mechmind/paths/steps/${stepId}/complete`)
   return data
-}
-
-// ---------------------------------------------------------------------------
-// 辅导
-// ---------------------------------------------------------------------------
-
-export async function askTutorStream(
-  payload: { course_uuid: string; question: string },
-  onEvent: (event: SseEvent) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  await postSse('/v1/mechmind/tutor/ask/stream', payload, onEvent, signal)
-}
-
-export async function tutorHistory(
-  courseUuid?: string,
-  limit = 20,
-): Promise<
-  Array<{
-    id: number
-    status: string
-    question: string
-    answer: string
-    reasoning?: string
-    citations?: unknown
-    created_at: string | null
-  }>
-> {
-  const { data } = await http.get('/v1/mechmind/tutor/history', {
-    params: { ...(courseUuid ? { course_uuid: courseUuid } : {}), limit },
-  })
-  return data.runs
 }
 
 // ---------------------------------------------------------------------------

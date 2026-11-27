@@ -1,12 +1,14 @@
-"""机理智枢：知识库接口（课程知识点 / 资料上传 / 索引）。
+"""机理智枢：知识库接口（规范知识内容 / 知识点关联 / 检索 / 索引状态）。
 
 路由前缀：``/api/v1/mechmind``
 
-设计要点：
-- 全部依赖登录用户；写操作要求课程编辑权（教师本人或管理员）；
-- 资料上传支持三种来源：JSON 直传文本、multipart 传 txt/md、PDF（pypdf 解析）；
-- 索引是显式动作（``POST /knowledge/index``），不会在上传时隐式重建全课程索引，
-  这样教师可以先批量上传再一次性索引。
+设计要点（2026-11-27 重构后）：
+
+- **没有“资料（document）”这一层**：上传的一段文本会切成规范知识内容，
+  直接关联到一个或多个知识点；完全重复的正文按 ``content_hash`` 合并成一份。
+- 知识内容不保存书名/作者/出版社/文件名/原路径/页码——来源只登记在语料
+  台账里，界面与检索都只看到知识点式标题。
+- 写操作要求课程编辑权（教师本人或管理员）。
 """
 
 from __future__ import annotations
@@ -22,15 +24,20 @@ from sqlmodel import Session, select
 from app.core.deps import ensure_can_edit, ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
 from app.db import get_session
-from app.models import KnowledgeChunk, KnowledgeDocument, KnowledgePoint, User
+from app.models import (
+    ChunkKnowledgePoint,
+    KnowledgeChunk,
+    KnowledgePoint,
+    User,
+)
 from app.models.user import utcnow
-from app.services import indexing, retrieval
+from app.services import indexing, retrieval, scope
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 单份资料 20MB 上限
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 单次导入 20MB 上限
 
 
 # ---------------------------------------------------------------------------
@@ -38,34 +45,67 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 单份资料 20MB 上限
 # ---------------------------------------------------------------------------
 
 
-class DocumentCreate(BaseModel):
-    """以 JSON 方式上传知识文本。"""
+class ChunkCreate(BaseModel):
+    """以 JSON 方式导入知识文本。"""
 
     course_uuid: str = Field(min_length=1)
-    kp_id: Optional[int] = None
-    title: str = Field(min_length=1, max_length=500)
-    source_type: str = Field(default="manual", pattern="^(manual|txt|md|pdf)$")
-    license: str = Field(default="", max_length=255)
-    filename: str = ""
-    raw_text: str = Field(min_length=1)
+    kp_ids: list[int] = Field(min_length=1, description="关联的知识点（可跨章节）")
+    title: str = Field(default="", max_length=500)
+    text: str = Field(min_length=1)
+    content_type: str = Field(default="text", pattern="^(text|formula|example|reference)$")
     auto_index: bool = True
 
 
-def document_payload(document: KnowledgeDocument) -> dict:
-    """资料的对外结构（不含正文，避免响应过大）。"""
+class ChunkUpdate(BaseModel):
+    """更新一条知识内容。"""
+
+    title: Optional[str] = None
+    content: Optional[str] = None
+    content_type: Optional[str] = Field(
+        default=None, pattern="^(text|formula|example|reference)$"
+    )
+    quality_status: Optional[str] = Field(default=None, pattern="^(pending|approved|rejected)$")
+    status: Optional[str] = Field(default=None, pattern="^(draft|published|archived)$")
+    kp_ids: Optional[list[int]] = None
+
+
+def chunk_payload(row: KnowledgeChunk, kp_ids: Optional[list[int]] = None) -> dict:
+    """知识内容的对外结构。"""
     return {
-        "id": document.id,
-        "course_uuid": document.course_uuid,
-        "kp_id": document.kp_id,
-        "title": document.title,
-        "source_type": document.source_type,
-        "license": document.license,
-        "filename": document.filename,
-        "chunk_count": document.chunk_count,
-        "indexed_at": document.indexed_at.isoformat() if document.indexed_at else None,
-        "char_count": len(document.raw_text or ""),
-        "created_at": document.created_at.isoformat() if document.created_at else None,
+        "id": row.id,
+        "title": row.title,
+        "content_type": row.content_type,
+        "quality_status": row.quality_status,
+        "status": row.status,
+        "token_count": row.token_count,
+        "char_count": len(row.content or ""),
+        "kp_ids": kp_ids or [],
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
+
+
+def _links_for(session: Session, chunk_ids: list[int]) -> dict[int, list[dict]]:
+    """批量取内容 → 知识点关联（含知识点编码/标题/关系类型）。"""
+    if not chunk_ids:
+        return {}
+    rows = session.exec(
+        select(ChunkKnowledgePoint, KnowledgePoint)
+        .join(KnowledgePoint, KnowledgePoint.id == ChunkKnowledgePoint.kp_id)
+        .where(ChunkKnowledgePoint.chunk_id.in_(chunk_ids))  # type: ignore[attr-defined]
+    ).all()
+    result: dict[int, list[dict]] = {}
+    for link, point in rows:
+        result.setdefault(int(link.chunk_id), []).append(
+            {
+                "kp_id": int(point.id or 0),
+                "code": point.code,
+                "title": point.title,
+                "relation_type": link.relation_type,
+                "review_status": link.review_status,
+            }
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -79,52 +119,109 @@ def index_status(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """返回文档数、分块数与各文档索引时间。"""
+    """返回内容数、token 估算与每章内容数。"""
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
-    return indexing.course_index_state(session, course.course_uuid)
+    state = indexing.course_index_state(session, course.course_uuid)
+    state["bm25_index"] = _index_brief(session, "bm25")
+    state["embedding_index"] = _index_brief(session, "embedding")
+    return state
 
 
-@router.post("/knowledge/index", summary="重建课程索引（分块 + BM25）")
+def _index_brief(session: Session, index_type: str) -> Optional[dict]:
+    row = indexing.current_index(session, index_type)
+    if row is None:
+        return None
+    return {
+        "id": row.id,
+        "model_name": row.model_name,
+        "model_version": row.model_version,
+        "corpus_revision": row.corpus_revision,
+        "total_count": row.total_count,
+        "built_count": row.built_count,
+        "failed_count": row.failed_count,
+        "activated_at": row.activated_at.isoformat() if row.activated_at else None,
+    }
+
+
+@router.post("/knowledge/index", summary="重建课程索引（BM25 缓存 + 状态登记）")
 def rebuild_index(
     course_uuid: str = Query(...),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """对课程下所有资料重新分块并重建 BM25 索引。"""
+    """让课程的知识内容重新参与检索，并登记一次索引状态。
+
+    BM25 是进程内索引，重建 = 失效缓存后按当前范围重新加载；
+    向量索引由 ``scripts/build_vector_index.py`` 增量构建（内容不变则跳过）。
+    """
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
-    result = indexing.index_course(session, course.course_uuid)
-    return {**result, "state": indexing.course_index_state(session, course.course_uuid)}
+
+    state = indexing.course_index_state(session, course.course_uuid)
+    retrieval.invalidate_cache()
+
+    from app.services import embedding_local
+
+    if not embedding_local.available():
+        note = "本地向量模型不可用，当前只走 BM25"
+    else:
+        note = "向量索引未重建；如需补齐请运行 scripts/build_vector_index.py"
+    indexing.record_index(
+        session,
+        index_type="bm25",
+        status="ready",
+        total_count=state["chunk_count"],
+        built_count=state["chunk_count"],
+        corpus_revision=f"course:{course.course_uuid}",
+    )
+    return {"course_uuid": course.course_uuid, "state": state, "note": note}
 
 
-@router.get("/knowledge/chunks", summary="查看分块（审核/调试用）")
+@router.get("/knowledge/chunks", summary="查看知识内容（审核/调试用）")
 def list_chunks(
     course_uuid: str = Query(...),
-    document_id: Optional[int] = Query(default=None),
+    kp_id: Optional[int] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """列出分块正文，方便教师核对索引质量与引用来源。"""
+    """列出课程的知识内容（按可选知识点过滤），供教师核对索引质量。"""
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
-    statement = select(KnowledgeChunk).where(KnowledgeChunk.course_uuid == course.course_uuid)
-    if document_id is not None:
-        statement = statement.where(KnowledgeChunk.document_id == document_id)
+
+    if kp_id is not None:
+        point = session.get(KnowledgePoint, kp_id)
+        if point is None or point.course_id != course.id:
+            raise HTTPException(status_code=422, detail="知识点不存在或不属于该课程")
+        chunk_ids = [
+            int(row)
+            for row in session.exec(
+                select(ChunkKnowledgePoint.chunk_id).where(ChunkKnowledgePoint.kp_id == kp_id)
+            ).all()
+        ]
+    else:
+        chunk_ids = sorted(
+            scope.visible_chunk_ids(session, scope.for_course(course.course_uuid)) or set()
+        )
+    if not chunk_ids:
+        return {"count": 0, "chunks": []}
     rows = list(
-        session.exec(statement.order_by(KnowledgeChunk.id.asc()).limit(limit)).all()  # type: ignore[attr-defined]
+        session.exec(
+            select(KnowledgeChunk)
+            .where(KnowledgeChunk.id.in_(chunk_ids))  # type: ignore[attr-defined]
+            .order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
+            .limit(limit)
+        ).all()
     )
+    links = _links_for(session, [int(row.id or 0) for row in rows])
     return {
         "count": len(rows),
         "chunks": [
             {
-                "id": row.id,
-                "document_id": row.document_id,
-                "kp_id": row.kp_id,
-                "chunk_index": row.chunk_index,
-                "tokens": row.tokens,
-                "text": row.text,
+                **chunk_payload(row, [item["kp_id"] for item in links.get(int(row.id or 0), [])]),
+                "points": links.get(int(row.id or 0), []),
+                "content": row.content,
             }
             for row in rows
         ],
@@ -136,18 +233,26 @@ def list_chunks(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/knowledge/search", summary="检索知识库（BM25）")
+@router.get("/knowledge/search", summary="检索知识库")
 def search_knowledge(
     course_uuid: str = Query(...),
     q: str = Query(..., min_length=1, max_length=500),
+    kp_id: Optional[int] = Query(default=None, description="限定知识点（含其关联知识点）"),
     top_k: int = Query(default=5, ge=1, le=20),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """返回候选分块与"是否有依据"的判定，前端可直接展示引用。"""
+    """返回候选内容与"是否有依据"的判定，前端可直接展示引用。"""
     course = get_course_or_404(session, course_uuid)
     ensure_can_view(user, course)
-    candidates = retrieval.search(session, course.course_uuid, q, top_k=top_k)
+    if kp_id is not None:
+        point = session.get(KnowledgePoint, kp_id)
+        if point is None or point.course_id != course.id:
+            raise HTTPException(status_code=422, detail="知识点不存在或不属于该课程")
+        search_scope = scope.for_points(course.course_uuid, [kp_id])
+    else:
+        search_scope = scope.for_course(course.course_uuid)
+    candidates = retrieval.search(session, search_scope, q, top_k=top_k)
     context, citations = retrieval.build_context(candidates)
     return {
         "query": q,
@@ -157,13 +262,14 @@ def search_knowledge(
         "candidates": [
             {
                 "chunk_id": row.chunk_id,
-                "document_id": row.document_id,
                 "kp_id": row.kp_id,
+                "kp_ids": list(row.kp_ids),
                 "title": row.title,
                 "text": row.text,
                 "score": row.score,
                 "matched_terms": row.matched_terms,
                 "significant_matched": row.significant_matched,
+                "content_type": row.content_type,
             }
             for row in candidates
         ],
@@ -173,125 +279,130 @@ def search_knowledge(
 
 
 # ---------------------------------------------------------------------------
-# 资料
+# 知识内容
 # ---------------------------------------------------------------------------
 
 
-@router.get("/knowledge/documents", summary="列出知识库资料")
-def list_documents(
-    course_uuid: str = Query(...),
+@router.get("/knowledge/chunks/{chunk_id}", summary="单条知识内容详情")
+def get_chunk(
+    chunk_id: int,
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """返回课程下的资料列表（不含正文，避免响应过大）。
+    """读取一条知识内容（含正文与全部知识点关联）。"""
+    row = session.get(KnowledgeChunk, chunk_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="知识内容不存在")
+    links = _links_for(session, [chunk_id]).get(chunk_id, [])
+    course_uuid = ""
+    if links:
+        point = session.get(KnowledgePoint, links[0]["kp_id"])
+        if point is not None:
+            from app.models import Course
 
-    每条资料附带所属知识点的 ``code`` 与 ``title``，前端可直接展示
-    「10-2 齿轮传动的失效形式及设计准则」，而不是内部 id ``#65``。
-    """
-    course = get_course_or_404(session, course_uuid)
-    ensure_can_view(user, course)
-    rows = list(
-        session.exec(
-            select(KnowledgeDocument)
-            .where(KnowledgeDocument.course_uuid == course.course_uuid)
-            .order_by(KnowledgeDocument.id.asc())
-        ).all()
-    )
-    point_ids = {row.kp_id for row in rows if row.kp_id is not None}
-    points: dict[int, KnowledgePoint] = {}
-    if point_ids:
-        for point in session.exec(
-            select(KnowledgePoint).where(
-                KnowledgePoint.id.in_(point_ids)  # type: ignore[attr-defined]
-            )
-        ).all():
-            if point.id is not None:
-                points[int(point.id)] = point
-
-    documents = []
-    for row in rows:
-        payload = document_payload(row)
-        point = points.get(row.kp_id) if row.kp_id is not None else None
-        payload["kp_code"] = point.code if point else ""
-        payload["kp_title"] = point.title if point else ""
-        documents.append(payload)
-    return {"count": len(rows), "documents": documents}
+            course = session.get(Course, point.course_id)
+            course_uuid = course.course_uuid if course else ""
+    if course_uuid:
+        ensure_can_view(user, get_course_or_404(session, course_uuid))
+    return {**chunk_payload(row, [item["kp_id"] for item in links]), "points": links, "content": row.content}
 
 
-def _store_document(
+def _validate_kp_ids(session: Session, course_id: int, kp_ids: list[int]) -> list[int]:
+    """校验知识点存在且属于该课程，返回去重后的 id。"""
+    ids = list(dict.fromkeys(int(kp) for kp in kp_ids))
+    rows = session.exec(
+        select(KnowledgePoint).where(KnowledgePoint.id.in_(ids))  # type: ignore[attr-defined]
+    ).all()
+    found = {int(row.id): row for row in rows if row.id is not None}
+    missing = [kp for kp in ids if kp not in found]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"知识点不存在：{missing}")
+    foreign = [kp for kp in ids if found[kp].course_id != course_id]
+    if foreign:
+        raise HTTPException(status_code=422, detail=f"知识点不属于该课程：{foreign}")
+    return ids
+
+
+def _store_chunks(
     session: Session,
     *,
     course_uuid: str,
-    kp_id: Optional[int],
+    kp_ids: list[int],
     title: str,
-    source_type: str,
-    license: str,
-    filename: str,
-    raw_text: str,
+    text: str,
+    content_type: str,
     auto_index: bool,
 ) -> dict:
-    """校验并写入资料，可选立即建立索引。"""
-    if kp_id is not None:
-        point = session.get(KnowledgePoint, kp_id)
-        if point is None:
-            raise HTTPException(status_code=404, detail="知识点不存在")
-        if point.course_uuid != course_uuid:
-            raise HTTPException(status_code=422, detail="知识点不属于该课程")
-    if not raw_text.strip():
-        raise HTTPException(status_code=422, detail="资料正文不能为空")
-    # 允许 license 为空：用户明确要求知识库「只做纯粹的知识点」，不出现来源痕迹。
-    # 前端 CitationList.vue 对 license 是 v-if 渲染，空串即不显示任何来源标签。
-    # 授权状态仍完整记录在 data/raw/<域>/<资料>.meta.yaml（license: 用户自备，
-    # license_verified: false，provenance: 用户自备），可离线追溯，不进数据库。
+    """校验并写入知识内容（按 content_hash 去重），可选立即建立索引。"""
+    if not text.strip():
+        raise HTTPException(status_code=422, detail="知识正文不能为空")
+    course = get_course_or_404(session, course_uuid)
+    valid_ids = _validate_kp_ids(session, int(course.id), kp_ids)
 
-    document = KnowledgeDocument(
-        course_uuid=course_uuid,
-        kp_id=kp_id,
-        title=title.strip(),
-        source_type=source_type,
-        license=license.strip(),
-        filename=filename,
-        raw_text=raw_text,
-        chunk_count=0,
-        created_at=utcnow(),
+    result = indexing.import_text(
+        session,
+        course_uuid=course.course_uuid,
+        text=text,
+        kp_ids=valid_ids,
+        title=title,
+        content_type=content_type,
+        commit=True,
     )
-    session.add(document)
-    # 先 flush 拿 id；索引成功时 index_document 内部提交，索引失败则整笔（文档+分块）
-    # 随会话关闭回滚，不会留下“文档已入库但没有分块”的半成品。
-    session.flush()
-    chunk_count = 0
+    # auto_index 只影响是否登记索引状态：BM25 是进程内索引，内容落库即生效，
+    # 这里清缓存后下一次检索自然重建；向量由独立脚本增量构建。
     if auto_index:
-        chunk_count = indexing.index_document(session, document)
-    else:
-        session.commit()
-    session.refresh(document)
-    return {**document_payload(document), "indexed_chunks": chunk_count}
+        indexing.record_index(
+            session,
+            index_type="bm25",
+            status="ready",
+            total_count=result["chunks"],
+            built_count=result["chunks"],
+            corpus_revision=f"course:{course.course_uuid}",
+        )
+    retrieval.invalidate_cache()
+
+    rows = session.exec(
+        select(KnowledgeChunk).where(KnowledgeChunk.id.in_(result["chunk_ids"]))  # type: ignore[attr-defined]
+    ).all()
+    links = _links_for(session, result["chunk_ids"])
+    return {
+        "course_uuid": course.course_uuid,
+        "kp_ids": valid_ids,
+        "chunks": result["chunks"],
+        "created": result["created"],
+        "reused": result["reused"],
+        "items": [
+            {
+                **chunk_payload(row, [item["kp_id"] for item in links.get(int(row.id or 0), [])]),
+                "points": links.get(int(row.id or 0), []),
+            }
+            for row in rows
+        ],
+    }
 
 
-@router.post("/knowledge/documents", summary="上传知识文本（JSON）")
-def create_document(
-    payload: DocumentCreate,
+@router.post("/knowledge/chunks", summary="导入知识文本（JSON）")
+def create_chunks(
+    payload: ChunkCreate,
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """以 JSON 直接提交文本资料。"""
+    """以 JSON 提交一段正文，切成知识内容并关联到指定知识点。"""
     course = get_course_or_404(session, payload.course_uuid)
     ensure_can_edit(user, course)
-    return _store_document(
+    return _store_chunks(
         session,
         course_uuid=course.course_uuid,
-        kp_id=payload.kp_id,
+        kp_ids=payload.kp_ids,
         title=payload.title,
-        source_type=payload.source_type,
-        license=payload.license,
-        filename=payload.filename,
-        raw_text=payload.raw_text,
+        text=payload.text,
+        content_type=payload.content_type,
         auto_index=payload.auto_index,
     )
 
 
 def _decode_upload(raw: bytes, filename: str) -> tuple[str, str]:
-    """把上传内容解码成纯文本，返回 ``(文本, source_type)``。"""
+    """把上传内容解码成纯文本，返回 ``(文本, content_type)``。"""
     lower = (filename or "").lower()
     if lower.endswith(".pdf"):
         try:
@@ -303,26 +414,24 @@ def _decode_upload(raw: bytes, filename: str) -> tuple[str, str]:
             text = "\n".join((page.extract_text() or "") for page in reader.pages)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"PDF 解析失败：{exc}") from exc
-        return text.strip(), "pdf"
+        return text.strip(), "text"
     if lower.endswith(".md"):
-        return raw.decode("utf-8", errors="replace").strip(), "md"
+        return raw.decode("utf-8", errors="replace").strip(), "text"
     if lower.endswith(".txt"):
-        return raw.decode("utf-8", errors="replace").strip(), "txt"
+        return raw.decode("utf-8", errors="replace").strip(), "text"
     raise HTTPException(status_code=422, detail="只支持 .txt / .md / .pdf 文件")
 
 
-@router.post("/knowledge/documents/upload", summary="上传资料文件（txt/md/pdf）")
-def upload_document(
+@router.post("/knowledge/chunks/upload", summary="导入知识文件（txt/md/pdf）")
+def upload_chunks(
     course_uuid: str = Form(...),
-    title: str = Form(...),
-    license: str = Form(default=""),
-    kp_id: Optional[int] = Form(default=None),
-    auto_index: bool = Form(default=True),
+    kp_ids: str = Form(..., description="逗号分隔的知识点 id"),
+    title: str = Form(default=""),
     file: UploadFile = File(...),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """multipart 上传：txt / md 直读，PDF 用 pypdf 抽取文本。"""
+    """multipart 导入：txt / md 直读，PDF 用 pypdf 抽取文本。"""
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
 
@@ -332,39 +441,141 @@ def upload_document(
     if not raw:
         raise HTTPException(status_code=422, detail="上传文件为空")
 
-    text, source_type = _decode_upload(raw, file.filename or "")
+    try:
+        ids = [int(part) for part in kp_ids.split(",") if part.strip()]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="kp_ids 必须是逗号分隔的整数") from exc
+    if not ids:
+        raise HTTPException(status_code=422, detail="请至少选择一个知识点")
+
+    text, content_type = _decode_upload(raw, file.filename or "")
     if not text:
         raise HTTPException(status_code=422, detail="未能从文件中提取到文本")
 
-    return _store_document(
+    return _store_chunks(
         session,
         course_uuid=course.course_uuid,
-        kp_id=kp_id,
-        title=title,
-        source_type=source_type,
-        license=license,
-        filename=file.filename or "",
-        raw_text=text,
-        auto_index=auto_index,
+        kp_ids=ids,
+        title=title or (file.filename or ""),
+        text=text,
+        content_type=content_type,
+        auto_index=True,
     )
 
 
-@router.delete("/knowledge/documents/{document_id}", summary="删除资料")
-def delete_document(
-    document_id: int,
+@router.patch("/knowledge/chunks/{chunk_id}", summary="更新知识内容")
+def update_chunk(
+    chunk_id: int,
+    payload: ChunkUpdate,
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """删除资料及其全部分块。"""
-    document = session.get(KnowledgeDocument, document_id)
-    if document is None:
-        raise HTTPException(status_code=404, detail="资料不存在")
-    course = get_course_or_404(session, document.course_uuid)
+    """更新正文/类型/状态，或改挂知识点。改正文会让向量按 content_hash 失效。"""
+    row = session.get(KnowledgeChunk, chunk_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="知识内容不存在")
+
+    links = _links_for(session, [chunk_id]).get(chunk_id, [])
+    if not links:
+        raise HTTPException(status_code=409, detail="该内容没有关联知识点，无法判定权限")
+    first_point = session.get(KnowledgePoint, links[0]["kp_id"])
+    if first_point is None:
+        raise HTTPException(status_code=409, detail="关联的知识点已不存在")
+    from app.models import Course
+
+    course = session.get(Course, first_point.course_id)
+    if course is None:
+        raise HTTPException(status_code=404, detail="课程不存在")
     ensure_can_edit(user, course)
-    removed = indexing.delete_document_chunks(session, document_id)
-    session.delete(document)
+
+    data = payload.model_dump(exclude_unset=True)
+    for field in ("title", "content", "content_type", "quality_status", "status"):
+        if field in data and data[field] is None:
+            raise HTTPException(status_code=422, detail=f"{field} 不能为空")
+
+    if "content" in data and data["content"] != row.content:
+        from app.models import content_hash as compute_hash
+
+        if not str(data["content"]).strip():
+            raise HTTPException(status_code=422, detail="知识正文不能为空")
+        duplicate = session.exec(
+            select(KnowledgeChunk).where(
+                KnowledgeChunk.content_hash == compute_hash(str(data["content"])),
+                KnowledgeChunk.id != chunk_id,
+            )
+        ).first()
+        if duplicate is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"相同正文已存在（内容 #{duplicate.id}），请直接关联知识点而不是复制内容",
+            )
+        row.content_hash = compute_hash(str(data["content"]))
+        row.token_count = retrieval.count_tokens_estimate(str(data["content"]))
+    for field in ("title", "content", "content_type", "quality_status", "status"):
+        if field in data:
+            setattr(row, field, data[field])
+    row.updated_at = utcnow()
+
+    if "kp_ids" in data and data["kp_ids"] is not None:
+        wanted = _validate_kp_ids(session, int(course.id), list(data["kp_ids"]))
+        for link in session.exec(
+            select(ChunkKnowledgePoint).where(ChunkKnowledgePoint.chunk_id == chunk_id)
+        ).all():
+            if int(link.kp_id) not in wanted:
+                session.delete(link)
+        existing = {
+            int(link.kp_id)
+            for link in session.exec(
+                select(ChunkKnowledgePoint).where(ChunkKnowledgePoint.chunk_id == chunk_id)
+            ).all()
+        }
+        for kp_id in wanted:
+            if kp_id not in existing:
+                session.add(
+                    ChunkKnowledgePoint(
+                        chunk_id=chunk_id,
+                        kp_id=kp_id,
+                        relation_type="supplementary",
+                        review_status="approved",
+                    )
+                )
+    session.add(row)
     session.commit()
-    return {"deleted": document_id, "removed_chunks": removed}
+    session.refresh(row)
+    retrieval.invalidate_cache()
+    return chunk_payload(row, [item["kp_id"] for item in links])
 
 
-__all__ = ["document_payload", "router"]
+@router.delete("/knowledge/chunks/{chunk_id}", summary="删除知识内容")
+def delete_chunk(
+    chunk_id: int,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """删除一条知识内容（关联与向量随外键级联）。"""
+    row = session.get(KnowledgeChunk, chunk_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="知识内容不存在")
+    links = _links_for(session, [chunk_id]).get(chunk_id, [])
+    if not links:
+        raise HTTPException(status_code=409, detail="该内容没有关联知识点，无法判定权限")
+    point = session.get(KnowledgePoint, links[0]["kp_id"])
+    if point is None:
+        raise HTTPException(status_code=409, detail="关联的知识点已不存在")
+    from app.models import Course
+
+    course = session.get(Course, point.course_id)
+    if course is None:
+        raise HTTPException(status_code=404, detail="课程不存在")
+    ensure_can_edit(user, course)
+
+    from app.services import vector_index
+
+    vector_index.delete_vectors(session, [chunk_id])
+    session.delete(row)
+    session.commit()
+    retrieval.invalidate_cache()
+    return {"deleted": chunk_id}
+
+
+__all__ = ["chunk_payload", "router"]

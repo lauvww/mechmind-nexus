@@ -1,21 +1,35 @@
-"""机理智枢：知识库索引服务（分块 → 写 KnowledgeChunk → 失效 BM25 缓存）。
+"""机理智枢：知识内容入库与索引状态服务。
 
-分块策略：
-- 以句末标点/换行为主要边界，目标长度 400 字符、重叠 80 字符；
-- 保留原始字符（不做任何改写），保证引用摘录与原文一致；
-- 同时预切 BM25 词项并估算 token 数，避免检索时重复计算。
+职责（2026-11-27 重构后）：
+
+1. **分块**：把一段原始正文按 Markdown 标题切成语义单元（:func:`split_text`）；
+2. **入库去重**：按 ``content_hash`` 合并完全重复的正文——同一段内容只存一份，
+   换课程/知识点复用同一条记录，并补上新的知识点关联（:func:`import_text`）；
+3. **索引状态**：BM25 是进程内索引，只有版本与计数；向量在 ``mm_chunk_vector``。
+   两者都在 :class:`app.models.KnowledgeIndex` 里登记构建结果，便于判断
+   "当前有效索引是哪一版、是否构建失败"。
+
+不再有"资料（KnowledgeDocument）"这一层：上传文本直接变成规范知识内容。
 """
 
 from __future__ import annotations
 
 import logging
 import re
+from typing import Iterable, Optional
 
 from sqlmodel import Session, delete, select
 
-from app.models import KnowledgeChunk, KnowledgeDocument
+from app.models import (
+    ChunkKnowledgePoint,
+    KnowledgeChunk,
+    KnowledgeIndex,
+    KnowledgePoint,
+    content_hash as compute_content_hash,
+)
 from app.models.user import utcnow
 from app.services import retrieval
+from app.services import scope as scope_mod
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +39,7 @@ OVERLAP_CHARS = 80
 # 不会单独成块，而是并入相邻块。实测 18,126 块里有 335 个纯标题块，
 # 被 BM25 命中后作为引用返回，读者只看到一行标题、没有正文。
 MIN_CHUNK_CHARS = 80
-# 单份资料的分块上限。早期设为 500 是为了"防止恶意超长文档打爆索引"，
+# 单份文本的分块上限。早期设为 500 是为了"防止恶意超长文档打爆索引"，
 # 但实测后果是**静默截断**：385,914 字的动力学教材只留下 180,822 字（丢 53%），
 # 1.1MB 的机加工全本、668K 字的断裂力学同样被砍掉一半以上。
 # 现在改为按真实容量估算的软上限：只有超过 20,000 块（约 800 万字）才截断，
@@ -108,13 +122,13 @@ def _merge_short_chunks(
 
 
 def _apply_limit(chunks: list[str], source: str) -> list[str]:
-    """超过单文档上限时截断，并明确记录被丢弃的内容量。"""
+    """超过单次导入上限时截断，并明确记录被丢弃的内容量。"""
     if len(chunks) <= MAX_CHUNKS_PER_DOC:
         return chunks
     kept = chunks[:MAX_CHUNKS_PER_DOC]
     dropped_chars = len(source) - sum(len(chunk) for chunk in kept)
     logger.warning(
-        "资料超过分块上限 %s，已截断：保留 %s 块，丢弃约 %s 字（原文 %s 字）",
+        "导入文本超过分块上限 %s，已截断：保留 %s 块，丢弃约 %s 字（原文 %s 字）",
         MAX_CHUNKS_PER_DOC,
         len(kept),
         dropped_chars,
@@ -172,108 +186,310 @@ def _split_by_sentence(text: str, target: int, overlap: int) -> list[str]:
     return [chunk for chunk in chunks if chunk]
 
 
-def delete_document_chunks(session: Session, document_id: int, *, commit: bool = True) -> int:
-    """删除某文档的全部分块，返回删除条数。"""
-    existing = list(
-        session.exec(
-            select(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id)
+# ---------------------------------------------------------------------------
+# 入库
+# ---------------------------------------------------------------------------
+
+
+def _pick_title(chunk_text: str, fallback: str, index: int) -> str:
+    """内容标题：取 Markdown 标题行或首句，避免把整段塞进标题。"""
+    for line in (chunk_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        heading = re.sub(r"^#{1,6}\s*", "", stripped)
+        heading = heading.strip()
+        if heading:
+            return heading[:120]
+    text = (fallback or "").strip()
+    return (text[:120] or f"知识内容 {index}") if text else f"知识内容 {index}"
+
+
+def _link_chunk(
+    session: Session,
+    *,
+    chunk_id: int,
+    kp_ids: Iterable[int],
+    relation_type: str,
+    review_status: str = "approved",
+) -> int:
+    """给内容补知识点关联（已存在则跳过），返回新增条数。"""
+    existing = {
+        int(row.kp_id)
+        for row in session.exec(
+            select(ChunkKnowledgePoint).where(ChunkKnowledgePoint.chunk_id == chunk_id)
         ).all()
+    }
+    created = 0
+    for kp_id in dict.fromkeys(int(kp) for kp in kp_ids):
+        if kp_id in existing:
+            continue
+        session.add(
+            ChunkKnowledgePoint(
+                chunk_id=chunk_id,
+                kp_id=kp_id,
+                relation_type=relation_type,
+                review_status=review_status,
+                created_at=utcnow(),
+            )
+        )
+        created += 1
+    return created
+
+
+def create_chunk(
+    session: Session,
+    *,
+    title: str,
+    content: str,
+    kp_ids: Iterable[int],
+    content_type: str = "text",
+    quality_status: str = "approved",
+    status: str = "published",
+    relation_type: str = "core",
+    commit: bool = True,
+) -> tuple[KnowledgeChunk, bool]:
+    """写入一段规范知识内容（按 ``content_hash`` 去重）。
+
+    返回 ``(chunk, created)``：``created=False`` 表示命中了已存在的同正文内容，
+    本次只补了知识点关联。去重是**全库**范围：同一段内容被两门课引用时只存一份。
+    """
+    if not (content or "").strip():
+        raise ValueError("知识内容正文不能为空")
+    digest = compute_content_hash(content)
+    existing = session.exec(
+        select(KnowledgeChunk).where(KnowledgeChunk.content_hash == digest).order_by(KnowledgeChunk.id.asc())
+    ).first()
+    if existing is not None:
+        _link_chunk(
+            session,
+            chunk_id=int(existing.id or 0),
+            kp_ids=kp_ids,
+            relation_type=relation_type,
+        )
+        if commit:
+            session.commit()
+            session.refresh(existing)
+        return existing, False
+
+    row = KnowledgeChunk(
+        title=(title or "").strip()[:500] or "知识内容",
+        content=content,
+        content_hash=digest,
+        content_type=content_type if content_type in ("text", "formula", "example", "reference") else "text",
+        quality_status=quality_status,
+        status=status,
+        token_count=retrieval.count_tokens_estimate(content),
+        created_at=utcnow(),
+        updated_at=utcnow(),
     )
-    count = len(existing)
-    session.exec(delete(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id))
+    session.add(row)
+    session.flush()
+    _link_chunk(
+        session,
+        chunk_id=int(row.id or 0),
+        kp_ids=kp_ids,
+        relation_type=relation_type,
+    )
     if commit:
         session.commit()
-        retrieval.invalidate_cache()
+        session.refresh(row)
+    # 新增内容必须让检索缓存失效，否则同一进程里的下一次检索看不到它
+    retrieval.invalidate_cache()
+    return row, True
+
+
+def import_text(
+    session: Session,
+    *,
+    course_uuid: str,
+    text: str,
+    kp_ids: Iterable[int],
+    title: str = "",
+    content_type: str = "text",
+    commit: bool = True,
+) -> dict:
+    """把一段原始文本切块并入库，全部关联到给定知识点。
+
+    幂等：重复导入同一文本时，``content_hash`` 命中的内容只补关联、不重复写入。
+    课程只用于校验知识点归属（内容本身没有课程字段）。
+    """
+    point_ids = [int(kp) for kp in dict.fromkeys(kp_ids)]
+    if not point_ids:
+        raise ValueError("必须指定至少一个知识点")
+    course_ids = {
+        int(row)
+        for row in session.exec(
+            select(KnowledgePoint.course_id).where(
+                KnowledgePoint.id.in_(point_ids)  # type: ignore[attr-defined]
+            )
+        ).all()
+    }
+    if len(course_ids) != 1:
+        raise ValueError("知识点必须同属一门课程，且全部存在")
+
+    pieces = split_text(text)
+    created_count = 0
+    reused_count = 0
+    chunk_ids: list[int] = []
+    for index, piece in enumerate(pieces, start=1):
+        chunk, created = create_chunk(
+            session,
+            title=_pick_title(piece, title, index),
+            content=piece,
+            kp_ids=point_ids,
+            content_type=content_type,
+            relation_type="core",
+            commit=False,
+        )
+        chunk_ids.append(int(chunk.id or 0))
+        if created:
+            created_count += 1
+        else:
+            reused_count += 1
+    if commit:
+        session.commit()
+    retrieval.invalidate_cache()
+    return {
+        "course_uuid": course_uuid,
+        "chunks": len(pieces),
+        "created": created_count,
+        "reused": reused_count,
+        "chunk_ids": chunk_ids,
+    }
+
+
+def delete_chunk(session: Session, chunk_id: int) -> bool:
+    """删除一条知识内容（关联与向量由外键级联清理）。"""
+    row = session.get(KnowledgeChunk, chunk_id)
+    if row is None:
+        return False
+    session.delete(row)
+    session.commit()
+    retrieval.invalidate_cache()
+    return True
+
+
+def delete_kp_links(session: Session, kp_id: int) -> int:
+    """解除某个知识点的全部内容关联（删除知识点前调用）。"""
+    rows = session.exec(
+        select(ChunkKnowledgePoint).where(ChunkKnowledgePoint.kp_id == kp_id)
+    ).all()
+    count = len(rows)
+    session.exec(delete(ChunkKnowledgePoint).where(ChunkKnowledgePoint.kp_id == kp_id))  # type: ignore[attr-defined]
     return count
 
 
-def index_document(session: Session, document: KnowledgeDocument) -> int:
-    """为一份资料建立分块索引，返回分块数。
-
-    该操作是幂等的：重复调用会先删除旧分块再重建，因此可以安全地在
-    "资料编辑后重新索引"时调用。
-    """
-    delete_document_chunks(session, int(document.id), commit=False)
-
-    chunks = split_text(document.raw_text)
-    created: list[KnowledgeChunk] = []
-    for index, text in enumerate(chunks):
-        row = KnowledgeChunk(
-            course_uuid=document.course_uuid,
-            kp_id=document.kp_id,
-            document_id=int(document.id),
-            chunk_index=index,
-            text=text,
-            tokens=retrieval.count_tokens_estimate(text),
-            bm25_terms=retrieval.tokenize(text),
-            created_at=utcnow(),
-        )
-        session.add(row)
-        created.append(row)
-
-    document.chunk_count = len(created)
-    document.indexed_at = utcnow()
-    session.add(document)
-    session.commit()
-
-    retrieval.invalidate_cache()
-    logger.info("资料 %s 索引完成：%s 个分块", document.id, len(created))
-    return len(created)
-
-
-def index_course(session: Session, course_uuid: str) -> dict:
-    """重建整门课程的全部资料索引（按文档逐份处理）。"""
-    documents = list(
+def course_chunks(session: Session, course_uuid: str) -> list[KnowledgeChunk]:
+    """按课程列出知识内容（去重，按 id 升序）。"""
+    chunk_ids = scope_mod.visible_chunk_ids(session, scope_mod.for_course(course_uuid)) or set()
+    if not chunk_ids:
+        return []
+    return list(
         session.exec(
-            select(KnowledgeDocument).where(KnowledgeDocument.course_uuid == course_uuid)
+            select(KnowledgeChunk)
+            .where(KnowledgeChunk.id.in_(chunk_ids))  # type: ignore[attr-defined]
+            .order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
         ).all()
     )
-
-    total_chunks = 0
-    for document in documents:
-        total_chunks += index_document(session, document)
-
-    return {"documents": len(documents), "chunks": total_chunks, "course_uuid": course_uuid}
 
 
 def course_index_state(session: Session, course_uuid: str) -> dict:
-    """索引状态：文档数、分块数、token 估算、各文档明细。"""
-    documents = list(
-        session.exec(
-            select(KnowledgeDocument)
-            .where(KnowledgeDocument.course_uuid == course_uuid)
-            .order_by(KnowledgeDocument.id.asc())  # type: ignore[attr-defined]
+    """课程索引状态：内容数、token 估算、类型分布、按知识点计数。"""
+    chunks = course_chunks(session, course_uuid)
+    links = scope_mod.scope_links(session, scope_mod.for_course(course_uuid))
+    by_point: dict[int, int] = {}
+    for _, kp_id, _relation, _cid, _uuid, _name in links:
+        by_point[int(kp_id)] = by_point.get(int(kp_id), 0) + 1
+    course_id = _course_id(session, course_uuid)
+    points = {
+        int(row.id): row
+        for row in session.exec(
+            select(KnowledgePoint).where(KnowledgePoint.course_id == course_id)
         ).all()
-    )
-    chunks = list(
-        session.exec(
-            select(KnowledgeChunk).where(KnowledgeChunk.course_uuid == course_uuid)
-        ).all()
-    )
-
+        if row.id is not None
+    }
     return {
         "course_uuid": course_uuid,
         **retrieval.index_status(chunks),
-        "documents": [
+        "points": [
             {
-                "id": document.id,
-                "title": document.title,
-                "source_type": document.source_type,
-                "license": document.license,
-                "chunk_count": document.chunk_count,
-                "indexed_at": document.indexed_at.isoformat() if document.indexed_at else None,
+                "kp_id": point.id,
+                "code": point.code,
+                "title": point.title,
+                "chapter_no": point.chapter_no,
+                "chunk_count": by_point.get(int(point.id or 0), 0),
             }
-            for document in documents
+            for point in sorted(points.values(), key=lambda row: (row.sort_order, row.id or 0))
         ],
     }
 
 
+def _course_id(session: Session, course_uuid: str) -> int:
+    from app.models import Course
+
+    row = session.exec(select(Course).where(Course.course_uuid == course_uuid)).first()
+    if row is None:
+        raise ValueError(f"课程不存在：{course_uuid}")
+    return int(row.id)
+
+
+# ---------------------------------------------------------------------------
+# 索引状态登记
+# ---------------------------------------------------------------------------
+
+
+def record_index(
+    session: Session,
+    *,
+    index_type: str,
+    status: str,
+    total_count: int = 0,
+    built_count: int = 0,
+    failed_count: int = 0,
+    model_name: str = "",
+    model_version: str = "",
+    corpus_revision: str = "",
+) -> KnowledgeIndex:
+    """登记一次索引构建结果，并把同类旧记录标记为非当前（不删除历史）。"""
+    row = KnowledgeIndex(
+        index_type=index_type,
+        model_name=model_name,
+        model_version=model_version,
+        corpus_revision=corpus_revision,
+        status=status,
+        total_count=total_count,
+        built_count=built_count,
+        failed_count=failed_count,
+        created_at=utcnow(),
+        activated_at=utcnow() if status == "ready" else None,
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    return row
+
+
+def current_index(session: Session, index_type: str) -> Optional[KnowledgeIndex]:
+    """某类索引最近一次 ready 的记录（运维展示用）。"""
+    return session.exec(
+        select(KnowledgeIndex)
+        .where(KnowledgeIndex.index_type == index_type, KnowledgeIndex.status == "ready")
+        .order_by(KnowledgeIndex.id.desc())  # type: ignore[attr-defined]
+    ).first()
+
+
 __all__ = [
+    "MAX_CHUNKS_PER_DOC",
     "OVERLAP_CHARS",
     "TARGET_CHARS",
+    "course_chunks",
     "course_index_state",
-    "delete_document_chunks",
-    "index_course",
-    "index_document",
+    "create_chunk",
+    "current_index",
+    "delete_chunk",
+    "delete_kp_links",
+    "import_text",
+    "record_index",
     "split_text",
 ]

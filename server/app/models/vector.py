@@ -1,16 +1,21 @@
 """机理智枢：分块向量索引表。
 
-一条分块对应一行，``vector`` 存 float32 的原始字节（小端，384 维 = 1,536 B）。
+一条分块对应一行，``vector_data`` 存 float32 的原始字节（小端，384 维 = 1,536 B）。
 选 BLOB 而不是 JSON：全库 29k 块约 43 MB，JSON 会膨胀到 3~4 倍且解析更慢。
 
-``model`` / ``dim`` 两个字段是**校验用**的：换模型或换维度后，旧向量会被
-:func:`app.services.vector_index._load_matrix` 识别为不可用，必须重建，
-避免把两个模型的向量放在同一个空间里算余弦相似度（那等于随机数）。
+唯一键是 ``(chunk_id, model_name, model_version)``：换模型或换版本后，新向量
+与旧向量各自成行，检索按当前模型加载，不会把两个模型的向量混在同一个余弦
+空间里算相似度（那等于随机数）。``content_hash`` 记录建向量时的正文指纹，
+正文被原地改写（chunk_id 不变）时能识别出来并重建。
+
+**不再存 course_uuid**：分块本身没有课程归属，按课程过滤一律通过
+``mm_chunk_knowledge_point`` → ``mm_knowledge_point.course_id`` 关联得到。
 """
 
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Optional
 
 from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, LargeBinary, String
 from sqlmodel import Field, SQLModel
@@ -19,28 +24,28 @@ from app.models.user import utcnow
 
 
 class ChunkVector(SQLModel, table=True):
-    """分块向量（每个分块一行）。"""
+    """分块向量（每个分块 × 模型版本一行）。"""
 
     __tablename__ = "mm_chunk_vector"
     __table_args__ = (
-        Index("ix_mm_chunk_vector_model", "model"),
-        Index("ix_mm_chunk_vector_course", "course_uuid"),
+        Index("ix_mm_chunk_vector_model", "model_name", "model_version"),
+        Index("ix_mm_chunk_vector_chunk", "chunk_id"),
     )
 
+    id: Optional[int] = Field(default=None, primary_key=True)
     chunk_id: int = Field(
         sa_column=Column(
             Integer,
             ForeignKey("mm_knowledge_chunk.id", ondelete="CASCADE"),
-            primary_key=True,
+            nullable=False,
         )
     )
-    # 冗余存课程 uuid：建索引/统计/按课程加载矩阵时不必回表 join
-    course_uuid: str = Field(default="", max_length=64)
-    model: str = Field(default="", max_length=128)
-    dim: int = Field(default=384)
-    # 分块正文的 sha1：正文被原地改写（未换 chunk_id）时能识别出来并重建
-    text_sha: str = Field(default="", max_length=64)
-    vector: bytes = Field(sa_column=Column(LargeBinary, nullable=False))
+    model_name: str = Field(default="", max_length=128)
+    model_version: str = Field(default="", max_length=64)
+    dimension: int = Field(default=384)
+    vector_data: bytes = Field(sa_column=Column(LargeBinary, nullable=False))
+    # 建向量时的 content_hash：正文被改写（chunk_id 不变）时识别过期
+    content_hash: str = Field(default="", max_length=64)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime, nullable=False)
     )
@@ -50,9 +55,9 @@ class EmbeddingMeta(SQLModel, table=True):
     """向量索引的全局元数据（单行 key-value）。
 
     用途：
-    - ``signature``：分块文本的指纹。资料重建分块后指纹变化，
+    - ``signature``：规范知识内容的指纹。内容重建后指纹变化，
       由 :func:`app.services.vector_index.is_fresh` 判断向量是否过期；
-    - ``built_at`` / ``model`` / ``dim``：运维排查用。
+    - ``built_at`` / ``model`` / ``dim`` / ``model_version``：运维排查用。
     """
 
     __tablename__ = "mm_embedding_meta"

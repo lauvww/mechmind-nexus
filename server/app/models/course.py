@@ -1,7 +1,12 @@
-"""课程域模型：课程 → 章节 → 知识点（三级结构）。
+"""课程域模型：课程 → 章级知识点（两级结构）。
 
 ``uuid`` 对外暴露（前端路由与检索都以 uuid 为准），
 ``id`` 仅内部关联使用，避免暴露连续主键。
+
+**没有独立的 Chapter 表**：一门课直接包含章级知识点，``chapter_no`` 记录
+它在教材里的章序号，``sort_order`` 决定展示顺序。小节级拆分不再入库——
+知识内容由 :mod:`app.models.knowledge` 的规范知识内容承载，通过多对多关联
+挂到知识点上。
 """
 
 from __future__ import annotations
@@ -10,7 +15,7 @@ import uuid as uuid_lib
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import JSON, Column, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlmodel import Field, SQLModel
 
 from app.models.user import utcnow
@@ -29,21 +34,36 @@ class CourseStatus:
     ARCHIVED = "archived"
 
 
+class PointStatus:
+    """知识点状态常量（与课程状态同义，便于教师按章隐藏未定稿内容）。"""
+
+    DRAFT = "draft"
+    PUBLISHED = "published"
+    ARCHIVED = "archived"
+
 
 class Course(SQLModel, table=True):
-    """一门课程。"""
+    """一门正式课程。
+
+    ``category`` 是专业方向（机械基础与设计 / 机械制造与材料成型 / 汽车工程），
+    是展示与管理字段，不单独建专业层级表。
+    """
 
     __tablename__ = "mm_course"
-    __table_args__ = (Index("ix_mm_course_status", "status"),)
+    __table_args__ = (
+        Index("ix_mm_course_status", "status"),
+        Index("ix_mm_course_category", "category"),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     course_uuid: str = Field(
         default_factory=lambda: new_uuid("course"),
         sa_column=Column(String(64), unique=True, nullable=False, index=True),
     )
-    title: str = Field(max_length=255)
+    name: str = Field(max_length=255)
+    category: str = Field(default="", max_length=64)
     description: str = Field(default="", sa_column=Column(Text, nullable=False))
-    cover: str = Field(default="", max_length=500)
+    sort_order: int = Field(default=0)
     status: str = Field(default=CourseStatus.DRAFT, max_length=16)
     # 授课教师；教师只能编辑自己的课程，管理员可以编辑全部
     owner_id: Optional[int] = Field(
@@ -58,23 +78,30 @@ class Course(SQLModel, table=True):
     )
 
 
-class Chapter(SQLModel, table=True):
-    """课程下的一章。"""
+class KnowledgePoint(SQLModel, table=True):
+    """章级知识点：一门课程的一章，也是资源生成与检索的最小教学单元。
 
-    __tablename__ = "mm_chapter"
-    __table_args__ = (Index("ix_mm_chapter_course_order", "course_id", "order_index"),)
+    - ``code`` 在同一课程内唯一（沿用迁移前的教材编码，如 ``y10``）；
+    - ``chapter_no`` 是教材章序号，``sort_order`` 是展示顺序；
+    - 不设置父子层级：小节内容由规范知识内容承载，不再单独建知识点。
+    """
+
+    __tablename__ = "mm_knowledge_point"
+    __table_args__ = (
+        Index("ix_mm_kp_course_code", "course_id", "code", unique=True),
+        Index("ix_mm_kp_course_sort", "course_id", "sort_order"),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     course_id: int = Field(
         sa_column=Column(Integer, ForeignKey("mm_course.id", ondelete="CASCADE"), nullable=False)
     )
-    chapter_uuid: str = Field(
-        default_factory=lambda: new_uuid("chapter"),
-        sa_column=Column(String(64), unique=True, nullable=False, index=True),
-    )
+    code: str = Field(min_length=1, max_length=64)
     title: str = Field(max_length=255)
     description: str = Field(default="", sa_column=Column(Text, nullable=False))
-    order_index: int = Field(default=1)
+    chapter_no: int = Field(default=0)
+    sort_order: int = Field(default=0)
+    status: str = Field(default=PointStatus.PUBLISHED, max_length=16)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime, nullable=False)
     )
@@ -83,43 +110,10 @@ class Chapter(SQLModel, table=True):
     )
 
 
-class KnowledgePoint(SQLModel, table=True):
-    """知识点（可挂在章节下，也可直接挂在课程下）。
-
-    仍然保留 ``course_uuid``：检索索引、路径、资源都以课程 uuid 为分区键，
-    这样一次查询就能取到整门课程的全部知识点，不必先联表章节。
-    """
-
-    __tablename__ = "mm_knowledge_point"
-    __table_args__ = (
-        Index("ix_mm_kp_course_code", "course_uuid", "code", unique=True),
-        Index("ix_mm_kp_chapter", "chapter_id"),
-        Index("ix_mm_kp_parent", "course_uuid", "parent_code"),
-    )
-
-    id: Optional[int] = Field(default=None, primary_key=True)
-    course_uuid: str = Field(default="", max_length=64, index=True)
-    chapter_id: Optional[int] = Field(
-        default=None,
-        sa_column=Column(Integer, ForeignKey("mm_chapter.id", ondelete="SET NULL"), nullable=True),
-    )
-    chapter: str = Field(default="", max_length=255)
-    # 知识点编码，同一课程内唯一，例如 "1"、"1.2"
-    code: str = Field(default="", max_length=64)
-    parent_code: Optional[str] = Field(default=None, max_length=64)
-    title: str = Field(max_length=255)
-    objectives: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
-    # easy | medium | hard
-    difficulty: str = Field(default="medium", max_length=16)
-    keywords: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
-    content: str = Field(default="", sa_column=Column(Text, nullable=False))
-    order_index: int = Field(default=0)
-    created_at: datetime = Field(
-        default_factory=utcnow, sa_column=Column(DateTime, nullable=False)
-    )
-    updated_at: datetime = Field(
-        default_factory=utcnow, sa_column=Column(DateTime, nullable=False)
-    )
-
-
-__all__ = ["Chapter", "Course", "CourseStatus", "KnowledgePoint", "new_uuid"]
+__all__ = [
+    "Course",
+    "CourseStatus",
+    "KnowledgePoint",
+    "PointStatus",
+    "new_uuid",
+]

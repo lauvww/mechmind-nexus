@@ -25,7 +25,7 @@ const AGENT_LABEL: Record<string, string> = {
   profile: '学习情况',
   resource: '学习资源',
   path: '学习路径',
-  tutor: '智能辅导',
+  tutor: '学习助手',
   assess: '练习测评',
 }
 

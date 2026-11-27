@@ -1,28 +1,34 @@
-"""机理智枢：智能辅导 Agent（检索增强 + 无依据拒答）。
+"""机理智枢：辅导 Agent（全库可见课程检索 + 模型知识补充）。
 
-防幻觉的核心在这里：
-1. 先检索，:func:`retrieval.has_evidence` 为 False 时**直接拒答**，
-   返回 ``refused=True`` 与原因，不调用 LLM（避免模型靠参数记忆胡编）；
-2. 有依据时把带编号的原文片段注入提示词，并要求答案用 ``[1]``/``[2]`` 标注来源；
-3. 返回的 ``citations`` 全部来自真实分块，前端可逐条回链。
+职责边界（与 :mod:`app.services.agents.profile` 严格分离）：
 
-流式接口复用同一套检索与拒答判断，只是把答案 token 逐段推给前端；
-LLM 不可用时返回原文摘录（明确说明未改写），不做任何生成式补全。
+- **本模块只回答专业问题**，不维护画像；
+- 画像抽取由调用方在回答**完成后**交给 Profile Agent 后台执行；
+- 两者共享 ``user_id`` 与同一份画像（读取），互不写对方的数据。
+
+回答路径只有一条，没有"知识提问 / 自述"的分流：
+
+    检索（范围由 ``RetrievalScope`` 给出，学习助手用全库可见课程）
+      → 候选够格就作为【参考资料】注入，并允许 [n] 引用
+      → 候选不够格就明确告知模型"本轮无课程资料"，由模型用通用知识回答
+      → 两种情况下都由 LLM 作答，不存在"资料不足所以拒答"这个岔口
+
+为什么去掉拒答：检索不到只说明"课程资料里没有"，不说明"回答不了"。
+把它当拒答会让"我卡在减速器选型上"这类学生自述得到"没有找到课程内容"，
+而防幻觉靠的是证据分层（引用必须来自真实分块），不是拒答。
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Optional
 
 from sqlmodel import Session, select
 
 from app.models import KnowledgePoint
 from app.services import gateway, retrieval
-from app.services.agents.orchestrator import RunContext, begin, finish_run
-from app.services.async_bridge import run_async
-from app.services.trace import StepTimer
+from app.services.scope import GLOBAL_VISIBLE, RetrievalScope
 
 logger = logging.getLogger(__name__)
 
@@ -41,13 +47,14 @@ TUTOR_SYSTEM_PROMPT = (
     "7. 表达控制：使用中文，紧扣问题，避免重复和无关扩展，单次回答不超过500字，最后用一句话总结核心结论。"
 )
 
-REFUSAL_REASON = (
-    "现有课程资料和模型知识均不足以可靠回答该问题，为避免提供错误信息，暂不作答。"
+# LLM 完全不可用时的兜底文案（有资料则改为原文摘录）
+LLM_UNAVAILABLE_ANSWER = (
+    "讲解服务暂时不可用，请稍后再试。如果急着查，可以在课程资料页用关键词搜一下原文。"
 )
 
 
 def _kp_titles(session: Session, kp_ids: list[int]) -> dict[int, str]:
-    """取知识点标题，用于引用里显示"来自哪个知识点"。"""
+    """取知识点标题，用于引用里标注来源。"""
     if not kp_ids:
         return {}
     rows = session.exec(
@@ -57,62 +64,84 @@ def _kp_titles(session: Session, kp_ids: list[int]) -> dict[int, str]:
 
 
 def _attach_kp_titles(citations: list[dict], titles: dict[int, str]) -> list[dict]:
-    """把知识点标题补进引用条目。"""
+    """把知识点标题补进引用条目。
+
+    一段内容可关联多个知识点：``kp_title`` 保留主归属，``kp_titles`` 列出全部，
+    前端展示与审计都能看到完整归属。
+    """
     for citation in citations:
         kp_id = citation.get("kp_id")
         if kp_id in titles:
             citation["kp_title"] = titles[kp_id]
+        extra = [
+            titles[int(value)]
+            for value in (citation.get("kp_ids") or [])
+            if int(value) in titles
+        ]
+        if extra:
+            citation["kp_titles"] = extra
     return citations
 
 
-def prepare_answer(
+def prepare_context(
     session: Session,
     *,
-    course_uuid: str,
     question: str,
+    scope: RetrievalScope = GLOBAL_VISIBLE,
     top_k: int = 5,
 ) -> dict:
-    """执行检索并判定是否可答（不调用 LLM）。
+    """检索课程资料并判断"够不够格当依据"（不做能不能答的判断）。
 
-    返回 ``{"refused": bool, "reason": str, "citations": [...], "context": str, "candidates": [...]}``
+    返回 ``{"candidates", "citations", "context", "grounded"}``：
+
+    - ``grounded=True``：候选通过 :func:`retrieval.has_evidence`，作为参考资料注入；
+    - ``grounded=False``：候选不够格（或没有），参考资料留空，提示词告知模型
+      本轮没有课程资料，由模型用通用知识回答。
+
+    ``candidates`` 在两种情况下都原样返回，供调用方在 LLM 不可用时做原文摘录。
     """
-    candidates = retrieval.search(session, course_uuid, question, top_k=top_k)
-    context, citations = retrieval.build_context(candidates)
+    candidates = retrieval.search(session, scope, question, top_k=top_k)
     if not retrieval.has_evidence(candidates):
         return {
-            "refused": True,
-            "reason": REFUSAL_REASON,
+            "candidates": candidates,
             "citations": [],
             "context": "",
-            "candidates": [],
+            "grounded": False,
         }
+    context, citations = retrieval.build_context(candidates)
     return {
-        "refused": False,
-        "reason": "",
+        "candidates": candidates,
         "citations": citations,
         "context": context,
-        "candidates": candidates,
+        "grounded": True,
     }
 
 
-def build_tutor_messages(question: str, context: str) -> list[dict[str, str]]:
-    """构造答疑提示词：资料在前，问题在后。"""
+def build_prompt(
+    question: str, context: str, learning_profile: str = ""
+) -> list[dict[str, str]]:
+    """构造提示词：学生情况 → 课程资料（可能为空）→ 问题。"""
+    sections: list[str] = []
+    if learning_profile:
+        sections.append(f"【学生情况】\n{learning_profile}")
+    if context:
+        sections.append(f"【参考资料】\n{context}")
+        tail = "请结合学生情况组织讲解深度与例子；依据课程资料的结论用 [编号] 标注来源。"
+    else:
+        sections.append("【参考资料】（本轮没有检索到相关课程资料）")
+        tail = (
+            "本轮没有检索到相关课程资料。请依据通用专业知识回答，并明确说明这部分属于"
+            "通用讲解、非本课程资料；不要编造引用编号。"
+        )
+    sections.append(f"【学生问题】{question}")
+    sections.append(tail)
     return [
         {"role": "system", "content": TUTOR_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": (
-                f"【参考资料】\n{context}\n\n"
-                f"【学生问题】{question}\n\n"
-                "请优先依据参考资料回答；引用课程资料时在句末用 [编号] 标注来源。"
-            ),
-        },
+        {"role": "user", "content": "\n\n".join(sections)},
     ]
 
 
-def extractive_answer(
-    candidates: list[retrieval.Candidate], limit: int = 1200
-) -> str:
+def extractive_answer(candidates: list[retrieval.Candidate], limit: int = 1200) -> str:
     """无 LLM 时的抽取式回答：拼接最相关原文，不添加任何新表述。"""
     parts = ["（以下为课程原文摘录，未做改写）"]
     used = 0
@@ -123,315 +152,82 @@ def extractive_answer(
         if used + len(excerpt) > limit:
             excerpt = excerpt[: max(0, limit - used)]
         used += len(excerpt)
-        parts.append(f"[{index}] 《{candidate.title}》\n{excerpt}")
+        source = candidate.course_title or candidate.title
+        parts.append(f"[{index}] 《{source}》\n{excerpt}")
         if used >= limit:
             break
     return "\n\n".join(parts)
 
 
-def _refuse(session: Session, ctx: RunContext, reason: str, question: str) -> dict:
-    """统一拒答：写 refused 状态并返回结构化说明。"""
-    ctx.trace.emit_sync("refusal", reason)
-    finish_run(
-        session,
-        ctx.run,
-        status="refused",
-        output={"refused": True, "reason": reason, "question": question},
-        citations=[],
-        trace=ctx.trace.events,
-        error=reason,
-    )
-    return {
-        "refused": True,
-        "reason": reason,
-        "answer": "",
-        "degraded": False,
-        "citations": [],
-        "run_id": ctx.run_id,
-        "trace": ctx.trace.events,
-    }
-
-
-def run_tutor_ask(
-    session: Session,
-    *,
-    user_id: int,
-    course_uuid: str,
-    question: str,
-    queue=None,
-) -> dict:
-    """非流式答疑。"""
-    ctx: RunContext = begin(
-        session,
-        user_id=user_id,
-        agent_type="tutor",
-        course_uuid=course_uuid,
-        input_payload={"question": question},
-        queue=queue,
-    )
-    try:
-        timer = StepTimer()
-        prepared = prepare_answer(session, course_uuid=course_uuid, question=question)
-        ctx.trace.emit_sync(
-            "retrieval",
-            f"检索到 {len(prepared['candidates'])} 条候选，引用 {len(prepared['citations'])} 条",
-            step_ms=timer.ms(),
-        )
-        if prepared["refused"]:
-            return _refuse(session, ctx, prepared["reason"], question)
-
-        kp_ids = [c["kp_id"] for c in prepared["citations"] if c.get("kp_id")]
-        titles = _kp_titles(session, list({int(i) for i in kp_ids}))
-        citations = _attach_kp_titles(prepared["citations"], titles)
-
-        timer = StepTimer()
-        ctx.trace.emit_sync("llm_call", "生成答疑回答", run_id=ctx.run_id)
-        llm_result = run_async(
-            gateway.generate(
-                session,
-                user_id=user_id,
-                messages=build_tutor_messages(question, prepared["context"]),
-                model_tier="standard",
-                agent_run=ctx.run,
-                temperature=0.2,
-            )
-        )
-        if llm_result.degraded:
-            # 降级：直接给原文摘录，明确说明不是 AI 生成
-            answer = extractive_answer(prepared["candidates"])
-            ctx.trace.emit_sync(
-                "degraded",
-                f"LLM 不可用，返回原文摘录：{llm_result.reason}",
-                step_ms=timer.ms(),
-            )
-            finish_run(
-                session,
-                ctx.run,
-                status="degraded",
-                output={"answer": answer, "degraded": True},
-                citations=citations,
-                trace=ctx.trace.events,
-                error=llm_result.reason,
-            )
-            return {
-                "refused": False,
-                "answer": answer,
-                "degraded": True,
-                "citations": citations,
-                "run_id": ctx.run_id,
-                "trace": ctx.trace.events,
-            }
-
-        # 引用校验：答案必须至少包含一个合法的 [n] 引用。
-        # 否则降级为原文摘录（摘录本身带编号引用），不把"无引用的模型自由发挥"
-        # 当作成功结果返回。
-        used_indexes = extract_citation_indexes(llm_result.text)
-        if citations and not any(1 <= i <= len(citations) for i in used_indexes):
-            ctx.trace.emit_sync("validation", "回答未包含有效引用，降级为原文摘录")
-            answer = extractive_answer(prepared["candidates"])
-            finish_run(
-                session,
-                ctx.run,
-                status="degraded",
-                output={"answer": answer, "degraded": True},
-                citations=citations,
-                trace=ctx.trace.events,
-                error="回答未包含有效引用",
-            )
-            return {
-                "refused": False,
-                "answer": answer,
-                "degraded": True,
-                "citations": citations,
-                "run_id": ctx.run_id,
-                "trace": ctx.trace.events,
-            }
-
-        ctx.trace.emit_sync("validation", "答案生成完成", step_ms=timer.ms())
-        ctx.trace.emit_sync("agent_end", "答疑完成")
-        finish_run(
-            session,
-            ctx.run,
-            status="succeeded",
-            output={"answer": llm_result.text, "degraded": False},
-            citations=citations,
-            trace=ctx.trace.events,
-        )
-        return {
-            "refused": False,
-            "answer": llm_result.text,
-            "degraded": False,
-            "citations": citations,
-            "run_id": ctx.run_id,
-            "trace": ctx.trace.events,
-        }
-    except Exception as exc:  # pragma: no cover
-        logger.exception("答疑 Agent 执行失败")
-        ctx.trace.emit_sync("error", f"答疑失败：{exc}")
-        finish_run(
-            session, ctx.run, status="failed", trace=ctx.trace.events, error=str(exc)[:900]
-        )
-        raise
-
-
-async def stream_tutor_answer(
-    session: Session,
-    *,
-    user_id: int,
-    course_uuid: str,
-    question: str,
-    queue=None,
-) -> AsyncIterator[dict[str, Any]]:
-    """流式答疑（异步）：边检索/生成边产出事件。
-
-    与同步版共享全部判定逻辑（``prepare_answer``），区别只是 LLM 走
-    ``gateway.generate_stream``，答案逐段下发。
-    """
-    ctx: RunContext = begin(
-        session,
-        user_id=user_id,
-        agent_type="tutor",
-        course_uuid=course_uuid,
-        input_payload={"question": question, "stream": True},
-        queue=queue,
-    )
-    # trace 游标：每完成一步就把"新增的事件"作为 SSE trace 事件下发，
-    # 这样前端能看到 retrieval → llm_call → delta… 的实时轨迹。
-    cursor = 0
-
-    def drain() -> list[dict[str, Any]]:
-        nonlocal cursor
-        events = ctx.trace.events[cursor:]
-        cursor = len(ctx.trace.events)
-        return events
-
-    try:
-        timer = StepTimer()
-        prepared = prepare_answer(session, course_uuid=course_uuid, question=question)
-        ctx.trace.emit_sync(
-            "retrieval",
-            f"检索到 {len(prepared['candidates'])} 条候选，引用 {len(prepared['citations'])} 条",
-            step_ms=timer.ms(),
-        )
-        for event in drain():
-            yield {"type": "trace", "event": event}
-
-        if prepared["refused"]:
-            ctx.trace.emit_sync("refusal", prepared["reason"])
-            finish_run(
-                session,
-                ctx.run,
-                status="refused",
-                output={"refused": True, "reason": prepared["reason"]},
-                trace=ctx.trace.events,
-                error=prepared["reason"],
-            )
-            for event in drain():
-                yield {"type": "trace", "event": event}
-            yield {"type": "refused", "reason": prepared["reason"], "run_id": ctx.run_id}
-            yield {"type": "done", "run_id": ctx.run_id, "refused": True}
-            return
-
-        kp_ids = [c["kp_id"] for c in prepared["citations"] if c.get("kp_id")]
-        titles = _kp_titles(session, list({int(i) for i in kp_ids}))
-        citations = _attach_kp_titles(prepared["citations"], titles)
-
-        timer = StepTimer()
-        ctx.trace.emit_sync("llm_call", "流式生成答疑回答", run_id=ctx.run_id)
-        for event in drain():
-            yield {"type": "trace", "event": event}
-
-        answer_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        degraded = False
-        async for chunk in gateway.generate_stream(
-            session,
-            user_id=user_id,
-            messages=build_tutor_messages(question, prepared["context"]),
-            model_tier="standard",
-            agent_run=ctx.run,
-            temperature=0.2,
-        ):
-            if chunk["type"] == "reasoning":
-                reasoning_parts.append(chunk["text"])
-                yield {"type": "reasoning", "text": chunk["text"]}
-            elif chunk["type"] == "delta":
-                answer_parts.append(chunk["text"])
-                yield {"type": "delta", "text": chunk["text"]}
-            elif chunk["type"] == "degraded":
-                degraded = True
-                ctx.trace.emit_sync("degraded", f"LLM 流式失败：{chunk['result'].reason}")
-                for event in drain():
-                    yield {"type": "trace", "event": event}
-                fallback = extractive_answer(prepared["candidates"])
-                # 已经下发过模型文本时不能 append，否则前端看到“模型原文 + 摘录”。
-                # 用 replace 让前端把气泡内容整体替换为最终摘录。
-                answer_parts = [fallback]
-                yield {"type": "replace", "text": fallback}
-
-        answer = "".join(answer_parts)
-        # 引用校验：答案必须至少含一个 [n]，且编号在 citations 范围内。
-        # 早期版本直接返回模型文本，即使一个引用都没有也标记 succeeded，
-        # "所有生成内容必须带引用"只在 citations 字段层面成立。
-        used_indexes = extract_citation_indexes(answer)
-        valid = [i for i in used_indexes if 1 <= i <= len(citations)]
-        if not degraded and citations and not valid:
-            ctx.trace.emit_sync("validation", "回答未包含有效引用，降级为原文摘录")
-            degraded = True
-            answer = extractive_answer(prepared["candidates"])
-            answer_parts = [answer]
-            yield {"type": "replace", "text": answer}
-        ctx.trace.emit_sync("agent_end", "答疑完成", step_ms=timer.ms())
-        for event in drain():
-            yield {"type": "trace", "event": event}
-        finish_run(
-            session,
-            ctx.run,
-            status="degraded" if degraded else "succeeded",
-            output={
-                "answer": answer,
-                "degraded": degraded,
-                # 思考过程与回答一起落库，刷新后仍可展开查看
-                "reasoning": "".join(reasoning_parts),
-            },
-            citations=citations,
-            trace=ctx.trace.events,
-        )
-        yield {"type": "citations", "citations": citations}
-        yield {"type": "done", "run_id": ctx.run_id, "degraded": degraded}
-    except GeneratorExit:
-        # 客户端断开时 Python 向生成器抛 GeneratorExit（BaseException，
-        # 之前的 `except Exception` 捕获不到），run 会永远停在 running。
-        # 这里显式收尾后重新抛出，让生成器正常关闭。
-        finish_run(
-            session,
-            ctx.run,
-            status="cancelled",
-            trace=ctx.trace.events,
-            error="客户端断开连接",
-        )
-        raise
-    except Exception as exc:  # pragma: no cover
-        logger.exception("流式答疑失败")
-        ctx.trace.emit_sync("error", f"答疑失败：{exc}")
-        finish_run(
-            session, ctx.run, status="failed", trace=ctx.trace.events, error=str(exc)[:900]
-        )
-        yield {"type": "error", "message": str(exc)[:500]}
+def degraded_answer(candidates: list[retrieval.Candidate]) -> str:
+    """LLM 不可用时的底线：有原文给原文，没有就说明服务不可用。"""
+    return extractive_answer(candidates) if candidates else LLM_UNAVAILABLE_ANSWER
 
 
 def extract_citation_indexes(answer: str) -> list[int]:
-    """从答案里解析出 ``[1]`` 形式的引用编号（供前端高亮/校验）。"""
+    """从答案里解析出 ``[1]`` 形式的引用编号（供审计用）。"""
     return sorted({int(match) for match in re.findall(r"\[(\d+)\]", answer or "")})
 
 
+# ---------------------------------------------------------------------------
+# 生成（同步 + 流式）
+# ---------------------------------------------------------------------------
+
+
+async def answer_stream(
+    *,
+    question: str,
+    context: str,
+    learning_profile: str,
+    session: Session,
+    user_id: int,
+    agent_run,
+) -> AsyncIterator[dict[str, Any]]:
+    """流式生成答案（只负责 LLM 交互）。
+
+    调用方负责检索、引用、落库与 SSE 封装；这里只产出
+    ``reasoning`` / ``delta`` / ``degraded`` 三类上游事件，
+    便于同步与流式两条路径共用同一份提示词与降级逻辑。
+    """
+    async for chunk in gateway.generate_stream(
+        session,
+        user_id=user_id,
+        messages=build_prompt(question, context, learning_profile),
+        model_tier="standard",
+        agent_run=agent_run,
+        temperature=0.2,
+    ):
+        yield chunk
+
+
+async def answer_once(
+    *,
+    question: str,
+    context: str,
+    learning_profile: str,
+    session: Session,
+    user_id: int,
+    agent_run,
+):
+    """非流式生成答案（返回 gateway 的 LLMResult / DegradedResult）。"""
+    return await gateway.generate(
+        session,
+        user_id=user_id,
+        messages=build_prompt(question, context, learning_profile),
+        model_tier="standard",
+        agent_run=agent_run,
+        temperature=0.2,
+    )
+
+
 __all__ = [
-    "REFUSAL_REASON",
+    "LLM_UNAVAILABLE_ANSWER",
     "TUTOR_SYSTEM_PROMPT",
-    "build_tutor_messages",
+    "answer_once",
+    "answer_stream",
+    "build_prompt",
+    "degraded_answer",
     "extract_citation_indexes",
     "extractive_answer",
-    "prepare_answer",
-    "run_tutor_ask",
-    "stream_tutor_answer",
+    "prepare_context",
 ]

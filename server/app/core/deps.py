@@ -71,8 +71,10 @@ def get_kp_or_404(
     point = session.get(KnowledgePoint, kp_id)
     if point is None:
         raise HTTPException(status_code=404, detail="知识点不存在")
-    if course_uuid is not None and point.course_uuid != course_uuid:
-        raise HTTPException(status_code=422, detail="知识点不属于该课程")
+    if course_uuid is not None:
+        course = session.get(Course, point.course_id)
+        if course is None or course.course_uuid != course_uuid:
+            raise HTTPException(status_code=422, detail="知识点不属于该课程")
     return point
 
 

@@ -424,10 +424,13 @@ def test_end_to_end_resource_generation_with_real_llm_protocol(
     assert any(row.prompt_tokens == 300 for row in usage)
 
 
-def test_end_to_end_tutor_answer_with_real_llm_protocol(
+def test_end_to_end_assistant_answer_with_real_llm_protocol(
     client, student_headers, corpus, session: Session, mock_server
 ):
-    """端到端答疑：真实 HTTP 请求 + 引用绑定 + 非降级答案。"""
+    """端到端答疑：真实 HTTP 请求 + 引用绑定 + 非降级答案。
+
+    走流式接口：学习助手只有这一条答疑路径（同步接口已随旧 tutor 模块删除）。
+    """
     base_url, _ = mock_server
     provider = LLMProvider(
         name="协议对端2",
@@ -441,16 +444,14 @@ def test_end_to_end_tutor_answer_with_real_llm_protocol(
     session.commit()
 
     response = client.post(
-        "/api/v1/mechmind/tutor/ask",
-        json={
-            "course_uuid": corpus["course"].course_uuid,
-            "question": "机械臂由哪些部分组成？",
-        },
+        "/api/v1/mechmind/assistant/ask/stream",
+        json={"question": "机械臂由哪些部分组成？"},
         headers=student_headers,
     )
     assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["refused"] is False
-    assert body["degraded"] is False
-    assert body["answer"] == "机械臂由四部分组成，包括基座与连杆[1]。"
-    assert body["citations"]
+    assert response.headers["content-type"].startswith("text/event-stream")
+    text = response.text
+    assert "event: delta" in text
+    # 流式接口把三段增量拼成完整句子（mock 对端按 "机械臂"/"由基座"/"与连杆组成[1]" 推送）
+    assert "与连杆组成[1]" in text
+    assert "event: citations" in text

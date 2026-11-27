@@ -1,8 +1,9 @@
 """内容块与媒体文件模型。
 
 ``ContentBlock`` 是"资源落地"的载体：无论资源来自 AI 生成、教师手写还是
-3D 上传，最终都以有序的内容块挂在章节下，前端按 ``type`` 渲染。
-``MediaFile`` 记录上传文件的元数据，二进制本体落在 ``MECHMIND_UPLOAD_DIR``。
+3D 上传，最终都以有序的内容块挂在课程（可选绑定章级知识点）下，前端按
+``type`` 渲染。``MediaFile`` 记录上传文件的元数据，二进制本体落在
+``MECHMIND_UPLOAD_DIR``。
 """
 
 from __future__ import annotations
@@ -30,22 +31,24 @@ class BlockType:
 
 
 class ContentBlock(SQLModel, table=True):
-    """章节下的一个内容块。
+    """课程下的一个内容块（可选绑定章级知识点）。
 
     ``payload`` 的结构由 ``type`` 决定，目前只有 markdown：``{"text": "..."}``。
     """
 
     __tablename__ = "mm_content_block"
     __table_args__ = (
-        Index("ix_mm_block_chapter_order", "chapter_id", "order_index"),
+        Index("ix_mm_block_point_order", "kp_id", "order_index"),
         Index("ix_mm_block_course", "course_uuid"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     course_uuid: str = Field(default="", max_length=64, index=True)
-    chapter_id: Optional[int] = Field(
+    kp_id: Optional[int] = Field(
         default=None,
-        sa_column=Column(Integer, ForeignKey("mm_chapter.id", ondelete="CASCADE"), nullable=True),
+        sa_column=Column(
+            Integer, ForeignKey("mm_knowledge_point.id", ondelete="SET NULL"), nullable=True
+        ),
     )
     block_type: str = Field(default=BlockType.MARKDOWN, max_length=32)
     title: str = Field(default="", max_length=255)

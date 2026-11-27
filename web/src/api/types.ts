@@ -15,44 +15,36 @@ export interface User {
 
 export interface Course {
   course_uuid: string
-  title: string
+  name: string
+  category: string
   description: string
-  cover: string
+  sort_order: number
   status: 'draft' | 'published' | 'archived'
   owner_id: number | null
   created_at: string | null
   updated_at: string | null
 }
 
-export interface Chapter {
-  id: number
-  chapter_uuid: string
-  title: string
-  description: string
-  order_index: number
-  created_at: string | null
-}
-
+/** 章级知识点：课程直接包含它，没有独立的章节层与父子层级。 */
 export interface KnowledgePoint {
   id: number
-  course_uuid: string
-  chapter_id: number | null
-  chapter: string
+  course_id: number
   code: string
-  parent_code: string | null
   title: string
-  objectives: string[]
-  difficulty: 'easy' | 'medium' | 'hard'
-  keywords: string[]
-  content: string
-  order_index: number
-  children?: KnowledgePoint[]
+  description: string
+  chapter_no: number
+  sort_order: number
+  status: 'draft' | 'published' | 'archived'
+  /** 该知识点关联的知识内容条数（列表接口返回，详情接口可能缺省）。 */
+  chunk_count?: number
+  created_at?: string | null
+  updated_at?: string | null
 }
 
 export interface ContentBlock {
   id: number
   course_uuid: string
-  chapter_id: number | null
+  kp_id: number | null
   block_type: 'markdown'
   title: string
   payload: Record<string, unknown>
@@ -63,7 +55,6 @@ export interface ContentBlock {
 
 export interface CourseDetail {
   course: Course
-  chapters: Chapter[]
   knowledge_points: KnowledgePoint[]
   content_blocks: ContentBlock[]
 }
@@ -71,12 +62,14 @@ export interface CourseDetail {
 export interface Citation {
   index: number
   chunk_id: number
-  document_id: number
   kp_id: number | null
+  /** 一段知识内容可关联多个知识点（含跨课程的辅助资料）。 */
+  kp_ids?: number[]
   title: string
   excerpt: string
-  source_type?: string
-  license?: string
+  content_type?: 'text' | 'formula' | 'example' | 'reference'
+  course_uuid?: string
+  course_title?: string
   score?: number
   kp_title?: string
 }
@@ -199,50 +192,55 @@ export interface Asset3D {
   updated_at: string | null
 }
 
-export interface KnowledgeDocument {
+/** 规范知识内容（知识库唯一正文单位；不保存书名/来源/文件名）。 */
+export interface KnowledgeChunk {
   id: number
-  course_uuid: string
-  kp_id: number | null
-  /** 所属知识点编码，如 "10-2"；未绑定时为空串 */
-  kp_code?: string
-  /** 所属知识点标题；未绑定时为空串 */
-  kp_title?: string
   title: string
-  source_type: string
-  license: string
-  filename: string
-  chunk_count: number
-  indexed_at: string | null
+  content: string
+  content_type: 'text' | 'formula' | 'example' | 'reference'
+  quality_status: 'pending' | 'approved' | 'rejected'
+  status: 'draft' | 'published' | 'archived'
+  token_count: number
   char_count: number
+  kp_ids: number[]
+  points?: Array<{
+    kp_id: number
+    code: string
+    title: string
+    relation_type: 'core' | 'supplementary' | 'reference'
+    review_status: string
+  }>
+  created_at?: string | null
+  updated_at?: string | null
 }
 
-/** 索引状态里每份资料只回摘要字段，不是完整 KnowledgeDocument。 */
-export interface IndexedDocumentSummary {
-  id: number
-  title: string
-  source_type: string
-  license: string
-  chunk_count: number
-  indexed_at: string | null
-}
-
+/** 索引状态（课程维度）。 */
 export interface IndexStatus {
   course_uuid: string
-  document_count: number
   chunk_count: number
   token_estimate: number
-  documents: IndexedDocumentSummary[]
+  by_type?: Record<string, number>
+  points: Array<{
+    kp_id: number
+    code: string
+    title: string
+    chapter_no: number
+    chunk_count: number
+  }>
+  bm25_index?: Record<string, unknown> | null
+  embedding_index?: Record<string, unknown> | null
 }
 
 export interface SearchHit {
   chunk_id: number
-  document_id: number
   kp_id: number | null
+  kp_ids: number[]
   title: string
   text: string
   score: number
   matched_terms: number
   significant_matched: number
+  content_type: string
 }
 
 export interface AgentRun {

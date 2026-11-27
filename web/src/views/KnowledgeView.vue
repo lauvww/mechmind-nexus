@@ -1,9 +1,10 @@
 <script setup lang="ts">
 /**
- * 知识库管理：资料上传（文本 / txt / md / PDF）、索引重建、检索预览。
+ * 知识库管理：导入知识文本 / 文件、按知识点查看内容、检索预览。
  *
- * 两个产品化细节：
- * - license 为选填：后端允许为空（知识库按「纯知识点」口径上线），这里只做来源提示；
+ * 结构（2026-11-27 重构后）：
+ * - 知识库只存**规范知识内容**，不存书名/作者/出版社/文件名/授权；
+ * - 一段内容可关联多个知识点（多选），完全重复的正文按内容哈希自动合并；
  * - 检索预览显示 `has_evidence`，让教师直观看到"哪些问题会被拒答"。
  */
 import { computed, onMounted, reactive, ref } from 'vue'
@@ -13,7 +14,7 @@ import * as mech from '@/api/mechmind'
 import { useAuthStore } from '@/stores/auth'
 import { useCourseStore } from '@/stores/course'
 import MarkdownView from '@/components/MarkdownView.vue'
-import type { IndexStatus, KnowledgeDocument, KnowledgePoint, SearchHit } from '@/api/types'
+import type { IndexStatus, KnowledgeChunk, KnowledgePoint, SearchHit } from '@/api/types'
 
 const route = useRoute()
 const auth = useAuthStore()
@@ -23,7 +24,7 @@ const courseUuid = computed(() => String(route.params.courseUuid))
 const canEdit = computed(() => auth.canEditCourse(store.current?.course ?? null))
 
 const status = ref<IndexStatus | null>(null)
-const documents = ref<KnowledgeDocument[]>([])
+const chunks = ref<KnowledgeChunk[]>([])
 const loading = ref(false)
 /** 加载失败与"确实没有数据"必须区分：失败时不能显示"还没有资料，先上传一段试试"。 */
 const loadError = ref('')
@@ -32,20 +33,19 @@ const reindexing = ref(false)
 const dialog = ref(false)
 const form = reactive({
   title: '',
-  license: '',
-  kp_id: null as number | null,
-  raw_text: '',
+  kp_ids: [] as number[],
+  text: '',
+  content_type: 'text' as 'text' | 'formula' | 'example' | 'reference',
 })
 const uploadMode = ref<'text' | 'file'>('text')
 const fileList = ref<File[]>([])
 const submitting = ref(false)
 
 const chunkDialog = ref(false)
-const chunkDoc = ref<KnowledgeDocument | null>(null)
-const chunkRows = ref<Array<{ id: number; chunk_index: number; tokens: number; text: string }>>([])
-const chunkLoading = ref(false)
+const chunkDoc = ref<KnowledgeChunk | null>(null)
 
 const query = ref('')
+const filterKpId = ref<number | null>(null)
 const searching = ref(false)
 const hits = ref<SearchHit[]>([])
 const hasEvidence = ref<boolean | null>(null)
@@ -53,6 +53,13 @@ const hasEvidence = ref<boolean | null>(null)
 let searchSeq = 0
 
 const points = computed<KnowledgePoint[]>(() => store.current?.knowledge_points ?? [])
+
+const CONTENT_TYPE: Record<string, string> = {
+  text: '正文',
+  formula: '公式',
+  example: '例题',
+  reference: '参考资料',
+}
 
 onMounted(async () => {
   await store.loadCourse(courseUuid.value)
@@ -67,16 +74,16 @@ async function refresh(): Promise<void> {
   loading.value = true
   loadError.value = ''
   try {
-    const [state, docs] = await Promise.all([
+    const [state, rows] = await Promise.all([
       mech.indexStatus(courseUuid.value),
-      mech.listDocuments(courseUuid.value),
+      mech.listChunks(courseUuid.value, filterKpId.value ?? undefined),
     ])
     status.value = state
-    documents.value = docs
+    chunks.value = rows
   } catch (error) {
     loadError.value = error instanceof Error ? error.message : '加载失败'
     status.value = null
-    documents.value = []
+    chunks.value = []
   } finally {
     loading.value = false
   }
@@ -85,8 +92,8 @@ async function refresh(): Promise<void> {
 async function reindex(): Promise<void> {
   reindexing.value = true
   try {
-    const result = await mech.rebuildIndex(courseUuid.value)
-    ElMessage.success(`资料整理完成：${result.chunks ?? 0} 个段落`)
+    await mech.rebuildIndex(courseUuid.value)
+    ElMessage.success('索引已更新')
     await refresh()
   } finally {
     reindexing.value = false
@@ -95,33 +102,36 @@ async function reindex(): Promise<void> {
 
 function openDialog(): void {
   form.title = ''
-  form.license = ''
-  form.kp_id = null
-  form.raw_text = ''
+  form.kp_ids = filterKpId.value ? [filterKpId.value] : []
+  form.text = ''
+  form.content_type = 'text'
   fileList.value = []
   uploadMode.value = 'text'
   dialog.value = true
 }
 
 async function submit(): Promise<void> {
-  if (!form.title.trim()) {
-    ElMessage.warning('请填写资料标题')
+  if (!form.kp_ids.length) {
+    ElMessage.warning('请选择至少一个知识点')
     return
   }
   submitting.value = true
   try {
     if (uploadMode.value === 'text') {
-      if (!form.raw_text.trim()) {
-        ElMessage.warning('请粘贴资料正文')
+      if (!form.text.trim()) {
+        ElMessage.warning('请粘贴知识正文')
         return
       }
-      await mech.createDocument({
+      const result = await mech.createChunks({
         course_uuid: courseUuid.value,
-        kp_id: form.kp_id,
+        kp_ids: form.kp_ids,
         title: form.title,
-        license: form.license,
-        raw_text: form.raw_text,
+        text: form.text,
+        content_type: form.content_type,
       })
+      ElMessage.success(
+        `已导入 ${result.chunks} 段内容（新增 ${result.created}，合并重复 ${result.reused}）`,
+      )
     } else {
       const file = fileList.value[0]
       if (!file) {
@@ -130,14 +140,14 @@ async function submit(): Promise<void> {
       }
       const data = new FormData()
       data.append('course_uuid', courseUuid.value)
+      data.append('kp_ids', form.kp_ids.join(','))
       data.append('title', form.title)
-      data.append('license', form.license)
-      if (form.kp_id) data.append('kp_id', String(form.kp_id))
-      data.append('auto_index', 'true')
       data.append('file', file)
-      await mech.uploadDocument(data)
+      const result = await mech.uploadChunks(data)
+      ElMessage.success(
+        `已导入 ${result.chunks} 段内容（新增 ${result.created}，合并重复 ${result.reused}）`,
+      )
     }
-    ElMessage.success('资料已上传')
     dialog.value = false
     await refresh()
   } finally {
@@ -165,28 +175,27 @@ function onFileChange(uploadFile: { raw?: File }): void {
   fileList.value = [file]
 }
 
-async function openChunks(doc: KnowledgeDocument): Promise<void> {
-  chunkDoc.value = doc
+function openChunk(chunk: KnowledgeChunk): void {
+  chunkDoc.value = chunk
   chunkDialog.value = true
-  chunkLoading.value = true
-  try {
-    chunkRows.value = await mech.listChunks(courseUuid.value, doc.id)
-  } finally {
-    chunkLoading.value = false
-  }
 }
 
-async function removeDoc(doc: KnowledgeDocument): Promise<void> {
+async function removeChunk(chunk: KnowledgeChunk): Promise<void> {
   try {
-    await ElMessageBox.confirm(`删除资料「${doc.title}」及已整理内容？`, '确认删除', {
+    await ElMessageBox.confirm(`删除知识内容「${chunk.title}」？`, '确认删除', {
       type: 'warning',
     })
   } catch {
     return
   }
-  await mech.deleteDocument(doc.id)
+  await mech.deleteChunk(chunk.id)
   ElMessage.success('已删除')
   await refresh()
+}
+
+function pointLabel(kpId: number): string {
+  const point = points.value.find((item) => item.id === kpId)
+  return point ? `${point.code} ${point.title}` : `#${kpId}`
 }
 
 async function search(): Promise<void> {
@@ -194,7 +203,7 @@ async function search(): Promise<void> {
   const request = ++searchSeq
   searching.value = true
   try {
-    const result = await mech.searchKnowledge(courseUuid.value, query.value)
+    const result = await mech.searchKnowledge(courseUuid.value, query.value, filterKpId.value)
     if (request !== searchSeq) return
     hits.value = result.candidates
     hasEvidence.value = result.has_evidence
@@ -208,59 +217,79 @@ async function search(): Promise<void> {
   <div class="mm-page">
     <div class="mm-page-title">
       <div>
-        <h2>课程资料</h2>
-        <div class="mm-muted sub">上传与管理课程讲义、资料，供学习与练习使用</div>
+        <h2>知识内容</h2>
+        <div class="mm-muted sub">维护规范知识内容；一段内容可关联多个知识点</div>
       </div>
       <div class="actions">
-        <el-button :loading="reindexing" :disabled="!canEdit" @click="reindex">重新整理</el-button>
-        <el-button type="primary" :disabled="!canEdit" @click="openDialog">上传资料</el-button>
+        <el-button :loading="reindexing" :disabled="!canEdit" @click="reindex">更新索引</el-button>
+        <el-button type="primary" :disabled="!canEdit" @click="openDialog">导入内容</el-button>
       </div>
     </div>
 
     <div class="stat-row">
       <div class="stat">
-        <div class="stat-value">{{ status?.document_count ?? 0 }}</div>
-        <div class="mm-muted">资料数</div>
+        <div class="stat-value">{{ status?.chunk_count ?? 0 }}</div>
+        <div class="mm-muted">知识内容</div>
       </div>
       <div class="stat">
-        <div class="stat-value">{{ status?.chunk_count ?? 0 }}</div>
-        <div class="mm-muted">段落数</div>
+        <div class="stat-value">{{ status?.token_estimate ?? 0 }}</div>
+        <div class="mm-muted">估算 Token</div>
       </div>
     </div>
 
     <el-card shadow="never" class="block">
       <template #header>
         <div class="card-head">
-          <span>资料列表</span>
-          <el-button text size="small" @click="refresh">刷新</el-button>
+          <span>按知识点查看</span>
+          <div class="head-actions">
+            <el-select
+              v-model="filterKpId"
+              clearable
+              placeholder="全部知识点"
+              style="width: 240px"
+              @change="refresh"
+            >
+              <el-option
+                v-for="point in points"
+                :key="point.id"
+                :label="`${point.code} ${point.title}`"
+                :value="point.id"
+              />
+            </el-select>
+            <el-button text size="small" @click="refresh">刷新</el-button>
+          </div>
         </div>
       </template>
-      <el-table v-loading="loading" :data="documents" size="small">
-        <el-table-column prop="id" label="#" width="60" />
-        <el-table-column prop="title" label="标题" min-width="180" />
-        <el-table-column label="知识点" min-width="170" show-overflow-tooltip>
+      <el-table v-loading="loading" :data="chunks" size="small">
+        <el-table-column prop="id" label="#" width="70" />
+        <el-table-column prop="title" label="内容标题" min-width="200" show-overflow-tooltip />
+        <el-table-column label="知识点" min-width="200">
           <template #default="{ row }">
-            <template v-if="row.kp_code">
-              <span class="mm-mono">{{ row.kp_code }}</span>
-              <span v-if="row.kp_title" class="mm-muted">· {{ row.kp_title }}</span>
-            </template>
-            <span v-else class="mm-muted">—</span>
+            <el-tag
+              v-for="kpId in row.kp_ids"
+              :key="kpId"
+              size="small"
+              effect="plain"
+              class="kp-tag"
+            >
+              {{ pointLabel(kpId) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="类型" width="80">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.content_type === 'text' ? 'info' : 'success'" effect="plain">
+              {{ CONTENT_TYPE[row.content_type] ?? row.content_type }}
+            </el-tag>
           </template>
         </el-table-column>
         <el-table-column label="字数" width="80">
           <template #default="{ row }">{{ row.char_count }}</template>
         </el-table-column>
-        <el-table-column label="段落" width="70">
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.chunk_count ? 'success' : 'info'" effect="plain">
-              {{ row.chunk_count }}
-            </el-tag>
-          </template>
-        </el-table-column>
         <el-table-column v-if="canEdit" label="操作" width="130">
           <template #default="{ row }">
-            <el-button text size="small" @click="openChunks(row)">段落</el-button>
-            <el-button text size="small" type="danger" @click="removeDoc(row)">删除</el-button>
+            <el-button text size="small" @click="openChunk(row)">查看</el-button>
+            <el-button text size="small" type="danger" @click="removeChunk(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -269,7 +298,7 @@ async function search(): Promise<void> {
         type="error"
         show-icon
         :closable="false"
-        title="资料状态加载失败"
+        title="知识内容加载失败"
         :description="loadError"
         class="mb8"
       >
@@ -278,8 +307,8 @@ async function search(): Promise<void> {
         </template>
       </el-alert>
       <el-empty
-        v-else-if="!loading && !documents.length"
-        description="还没有资料，先上传一段试试"
+        v-else-if="!loading && !chunks.length"
+        description="还没有知识内容，先导入一段试试"
       />
     </el-card>
 
@@ -287,13 +316,13 @@ async function search(): Promise<void> {
       <template #header>
         <div class="card-head">
           <span>内容查找</span>
-          <span class="mm-muted">查找课程内容，确认资料是否覆盖相关知识点</span>
+          <span class="mm-muted">查找课程内容，确认知识点是否覆盖到位</span>
         </div>
       </template>
       <div class="search-row">
         <el-input
           v-model="query"
-          placeholder="例如：机械臂由哪些部分组成"
+          placeholder="例如：齿轮的失效形式有哪些"
           clearable
           @keyup.enter="search"
         />
@@ -309,14 +338,23 @@ async function search(): Promise<void> {
         :title="
           hasEvidence
             ? '已找到相关内容，可用于学习与练习'
-            : '暂未找到相关内容，建议补充课程资料'
+            : '暂未找到相关内容，建议补充课程内容'
         "
       />
 
       <div v-for="hit in hits" :key="hit.chunk_id" class="hit">
         <div class="hit-head">
           <span class="hit-title">{{ hit.title }}</span>
-          <span class="mm-muted">内容片段</span>
+          <span class="mm-muted">{{ hit.content_type === 'text' ? '内容片段' : CONTENT_TYPE[hit.content_type] }}</span>
+          <el-tag
+            v-for="kpId in hit.kp_ids"
+            :key="kpId"
+            size="small"
+            effect="plain"
+            class="kp-tag"
+          >
+            {{ pointLabel(kpId) }}
+          </el-tag>
         </div>
         <div class="hit-body">
           <MarkdownView :content="hit.text" compact />
@@ -326,40 +364,58 @@ async function search(): Promise<void> {
 
     <el-dialog
       v-model="chunkDialog"
-      :title="`段落预览 · ${chunkDoc?.title ?? ''}（前 ${chunkRows.length} 段，共 ${chunkDoc?.chunk_count ?? chunkRows.length} 段）`"
+      :title="`内容详情 · ${chunkDoc?.title ?? ''}`"
       width="760px"
     >
-      <el-skeleton v-if="chunkLoading" :rows="4" animated />
-      <div v-for="chunk in chunkRows" :key="chunk.id" class="chunk">
+      <div v-if="chunkDoc" class="chunk">
         <div class="chunk-head">
-          <span class="mm-muted">第 {{ chunk.chunk_index + 1 }} 段</span>
+          <el-tag
+            v-for="kpId in chunkDoc.kp_ids"
+            :key="kpId"
+            size="small"
+            effect="plain"
+            class="kp-tag"
+          >
+            {{ pointLabel(kpId) }}
+          </el-tag>
+          <span class="mm-muted">{{ chunkDoc.token_count }} tokens</span>
         </div>
         <div class="chunk-body">
-          <MarkdownView :content="chunk.text" compact />
+          <MarkdownView :content="chunkDoc.content" compact />
         </div>
       </div>
-      <el-empty v-if="!chunkLoading && !chunkRows.length" description="该资料还没有整理内容" />
     </el-dialog>
 
-    <el-dialog v-model="dialog" title="上传资料" width="680px">
+    <el-dialog v-model="dialog" title="导入知识内容" width="680px">
       <el-form label-position="top">
         <div class="row2">
-          <el-form-item label="标题" required>
-            <el-input v-model="form.title" maxlength="500" />
+          <el-form-item label="标题（可选）">
+            <el-input v-model="form.title" maxlength="500" placeholder="留空则取正文首行" />
           </el-form-item>
-          <el-form-item label="关联知识点">
-            <el-select v-model="form.kp_id" clearable placeholder="可选" style="width: 100%">
-              <el-option
-                v-for="point in points"
-                :key="point.id"
-                :label="`${point.code} ${point.title}`"
-                :value="point.id"
-              />
+          <el-form-item label="内容类型">
+            <el-select v-model="form.content_type" style="width: 100%">
+              <el-option label="正文" value="text" />
+              <el-option label="公式" value="formula" />
+              <el-option label="例题" value="example" />
+              <el-option label="参考资料" value="reference" />
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="授权协议 / 来源">
-          <el-input v-model="form.license" placeholder="例如：CC BY 4.0 / 课程组自编" maxlength="255" />
+        <el-form-item label="关联知识点（可多选）" required>
+          <el-select
+            v-model="form.kp_ids"
+            multiple
+            filterable
+            placeholder="选择知识点"
+            style="width: 100%"
+          >
+            <el-option
+              v-for="point in points"
+              :key="point.id"
+              :label="`${point.code} ${point.title}`"
+              :value="point.id"
+            />
+          </el-select>
         </el-form-item>
 
         <el-radio-group v-model="uploadMode" class="mode">
@@ -368,7 +424,7 @@ async function search(): Promise<void> {
         </el-radio-group>
 
         <el-form-item v-if="uploadMode === 'text'" label="正文" required>
-          <el-input v-model="form.raw_text" type="textarea" :rows="8" placeholder="粘贴讲义/教材片段" />
+          <el-input v-model="form.text" type="textarea" :rows="10" placeholder="粘贴知识点正文" />
         </el-form-item>
         <el-form-item v-else label="文件" required>
           <el-upload :auto-upload="false" :limit="1" accept=".txt,.md,.pdf" :on-change="onFileChange">
@@ -381,7 +437,7 @@ async function search(): Promise<void> {
       </el-form>
       <template #footer>
         <el-button @click="dialog = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="submit">上传</el-button>
+        <el-button type="primary" :loading="submitting" @click="submit">导入</el-button>
       </template>
     </el-dialog>
   </div>
@@ -400,7 +456,7 @@ async function search(): Promise<void> {
 
 .stat-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 12px;
   margin-bottom: 16px;
 }
@@ -423,6 +479,16 @@ async function search(): Promise<void> {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kp-tag {
+  margin-right: 4px;
 }
 
 .block {

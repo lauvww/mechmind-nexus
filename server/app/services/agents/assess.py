@@ -23,6 +23,7 @@ from typing import Optional
 from sqlmodel import Session, select
 
 from app.models import (
+    Course,
     KnowledgePoint,
     LearningResource,
     MasteryRecord,
@@ -529,7 +530,12 @@ def list_mastery(
     kp_ids = [record.kp_id for record in records]
     statement = select(KnowledgePoint).where(KnowledgePoint.id.in_(kp_ids))  # type: ignore[attr-defined]
     if course_uuid:
-        statement = statement.where(KnowledgePoint.course_uuid == course_uuid)
+        course = session.exec(
+            select(Course).where(Course.course_uuid == course_uuid)
+        ).first()
+        statement = statement.where(
+            KnowledgePoint.course_id == int(course.id if course and course.id else 0)
+        )
     points = session.exec(statement).all()
     point_map = {int(point.id): point for point in points if point.id is not None}
     if course_uuid:

@@ -21,7 +21,7 @@ from app.core.deps import (
 )
 from app.core.security import get_current_user, get_optional_user
 from app.db import get_session
-from app.models import Asset3D, AssetCategory, CourseStatus, KnowledgePoint, MediaFile, User
+from app.models import Asset3D, AssetCategory, Course, CourseStatus, KnowledgePoint, MediaFile, User
 from app.models.user import UserRole, utcnow
 
 router = APIRouter()
@@ -133,7 +133,7 @@ def _validate_kp(session: Session, kp_id: Optional[int], course_uuid: Optional[s
     point = session.get(KnowledgePoint, kp_id)
     if point is None:
         raise HTTPException(status_code=404, detail="知识点不存在")
-    if course_uuid and point.course_uuid != course_uuid:
+    if course_uuid and session.get(Course, point.course_id).course_uuid != course_uuid:
         raise HTTPException(status_code=422, detail="知识点不属于该课程")
 
 

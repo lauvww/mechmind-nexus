@@ -1,9 +1,10 @@
-/** 课程 / 章节 / 知识点 / 内容块接口。 */
+/** 课程 / 章级知识点 / 内容块接口。 */
 import { http } from './http'
-import type { Chapter, ContentBlock, Course, CourseDetail, KnowledgePoint } from './types'
+import type { ContentBlock, Course, CourseDetail, KnowledgePoint } from './types'
 
 export async function listCourses(params?: {
   status?: string
+  category?: string
   mine?: boolean
 }): Promise<Course[]> {
   const { data } = await http.get<{ courses: Course[] }>('/courses', { params })
@@ -11,9 +12,10 @@ export async function listCourses(params?: {
 }
 
 export async function createCourse(payload: {
-  title: string
+  name: string
+  category?: string
   description?: string
-  cover?: string
+  sort_order?: number
   status?: string
 }): Promise<Course> {
   const { data } = await http.post<Course>('/courses', payload)
@@ -27,7 +29,7 @@ export async function getCourse(courseUuid: string): Promise<CourseDetail> {
 
 export async function updateCourse(
   courseUuid: string,
-  payload: Partial<Pick<Course, 'title' | 'description' | 'cover' | 'status'>>,
+  payload: Partial<Pick<Course, 'name' | 'category' | 'description' | 'sort_order' | 'status'>>,
 ): Promise<Course> {
   const { data } = await http.patch<Course>(`/courses/${courseUuid}`, payload)
   return data
@@ -37,38 +39,15 @@ export async function deleteCourse(courseUuid: string): Promise<void> {
   await http.delete(`/courses/${courseUuid}`)
 }
 
-export async function createChapter(
-  courseUuid: string,
-  payload: { title: string; description?: string; order_index?: number },
-): Promise<Chapter> {
-  const { data } = await http.post<Chapter>(`/courses/${courseUuid}/chapters`, payload)
-  return data
-}
-
-export async function updateChapter(
-  chapterId: number,
-  payload: Partial<Pick<Chapter, 'title' | 'description' | 'order_index'>>,
-): Promise<Chapter> {
-  const { data } = await http.patch<Chapter>(`/chapters/${chapterId}`, payload)
-  return data
-}
-
-export async function deleteChapter(chapterId: number): Promise<void> {
-  await http.delete(`/chapters/${chapterId}`)
-}
-
 export async function createKnowledgePoint(
   courseUuid: string,
   payload: {
-    chapter_id?: number | null
     code: string
-    parent_code?: string | null
     title: string
-    objectives?: string[]
-    difficulty?: string
-    keywords?: string[]
-    content?: string
-    order_index?: number
+    description?: string
+    chapter_no?: number
+    sort_order?: number
+    status?: string
   },
 ): Promise<KnowledgePoint> {
   const { data } = await http.post<KnowledgePoint>(
@@ -80,7 +59,7 @@ export async function createKnowledgePoint(
 
 export async function updateKnowledgePoint(
   pointId: number,
-  payload: Partial<KnowledgePoint>,
+  payload: Partial<Pick<KnowledgePoint, 'code' | 'title' | 'description' | 'chapter_no' | 'sort_order' | 'status'>>,
 ): Promise<KnowledgePoint> {
   const { data } = await http.patch<KnowledgePoint>(`/knowledge-points/${pointId}`, payload)
   return data
@@ -90,9 +69,9 @@ export async function deleteKnowledgePoint(pointId: number): Promise<void> {
   await http.delete(`/knowledge-points/${pointId}`)
 }
 
-export async function listBlocks(courseUuid: string, chapterId?: number): Promise<ContentBlock[]> {
+export async function listBlocks(courseUuid: string, kpId?: number): Promise<ContentBlock[]> {
   const { data } = await http.get<{ blocks: ContentBlock[] }>(`/courses/${courseUuid}/blocks`, {
-    params: chapterId ? { chapter_id: chapterId } : undefined,
+    params: kpId ? { kp_id: kpId } : undefined,
   })
   return data.blocks
 }
@@ -100,7 +79,7 @@ export async function listBlocks(courseUuid: string, chapterId?: number): Promis
 export async function createBlock(
   courseUuid: string,
   payload: {
-    chapter_id?: number | null
+    kp_id?: number | null
     block_type: string
     title?: string
     payload?: Record<string, unknown>

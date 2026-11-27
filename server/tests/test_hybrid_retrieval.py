@@ -14,7 +14,7 @@ from sqlmodel import Session, select
 
 from app.config import settings
 from app.models import KnowledgeChunk
-from app.services import embedding_local, evidence, hybrid, retrieval, vector_index
+from app.services import embedding_local, evidence, hybrid, retrieval, scope, vector_index
 from tests.conftest import add_document
 
 
@@ -32,7 +32,7 @@ def _skip_without_model() -> None:
 def _candidate(**kwargs) -> retrieval.Candidate:
     base = dict(
         chunk_id=1,
-        document_id=1,
+        kp_ids=(),
         kp_id=None,
         title="t",
         text="text",
@@ -64,12 +64,12 @@ def test_recall_k_is_fifty():
 
 def test_search_hybrid_returns_none_without_vectors(session: Session, corpus: dict):
     """没有向量索引时返回 None，让调用方明确降级到 BM25（不是返回空列表）。"""
-    assert hybrid.search_hybrid(session, corpus["course"].course_uuid, "关节") is None
+    assert hybrid.search_hybrid(session, scope.for_course(corpus["course"].course_uuid), "关节") is None
 
 
 def test_search_falls_back_to_bm25_when_no_vectors(session: Session, corpus: dict):
     """检索入口在无向量时必须仍能返回 BM25 结果（服务不能因此不可用）。"""
-    results = retrieval.search(session, corpus["course"].course_uuid, "机械臂的组成", top_k=3)
+    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "机械臂的组成", top_k=3)
     assert results
     assert retrieval.has_evidence(results) is True
     # 纯 BM25 路径下候选不带余弦信息
@@ -78,8 +78,7 @@ def test_search_falls_back_to_bm25_when_no_vectors(session: Session, corpus: dic
 
 def test_has_evidence_legacy_rule_still_rejects_of_topic(session: Session, corpus: dict):
     """降级路径仍能拒答库外问题（防幻觉红线不能因为降级而失守）。"""
-    results = retrieval.search(
-        session, corpus["course"].course_uuid, "量子纠缠的退相干时间是多少", top_k=5
+    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "量子纠缠的退相干时间是多少", top_k=5
     )
     assert retrieval.has_evidence(results) is False
 
@@ -204,7 +203,7 @@ def test_thresholds_are_ordered():
 def _cand(chunk_id: int, text: str, cosine: float, score: float):
     return retrieval.Candidate(
         chunk_id=chunk_id,
-        document_id=chunk_id,
+        kp_ids=(),
         kp_id=None,
         title=f"资料{chunk_id}",
         text=text,
@@ -216,8 +215,7 @@ def _cand(chunk_id: int, text: str, cosine: float, score: float):
         rare_matched=0,
         required_coverage=0.0,
         unseen_share=0.0,
-        source_type="",
-        license="",
+        content_type="text",
         cosine=cosine,
     )
 
@@ -264,11 +262,15 @@ def test_reserve_slot_disabled_when_zero():
 @pytest.fixture
 def robot_corpus(session: Session, course):
     """一段足以区分语义的语料：BM25 因词面重合把试题列表排前，语义能纠正。"""
+    from tests.conftest import make_point
+
+    point = make_point(session, course, code="r1", title="齿轮传动")
     documents = [
         add_document(
             session,
             course,
             title="齿轮传动讲义",
+            kp_id=point.id,
             text=(
                 "齿轮传动的失效形式主要有轮齿折断、齿面点蚀、齿面磨损、"
                 "齿面胶合和塑性变形五种。闭式软齿面齿轮以齿面点蚀为主要失效形式，"
@@ -279,6 +281,7 @@ def robot_corpus(session: Session, course):
             session,
             course,
             title="齿轮传动试题",
+            kp_id=point.id,
             text=(
                 "三、简答题 1. 齿轮的失效形式有哪几种? 闭式软齿面齿轮传动的主要失效形式是什么? "
                 "2. 带传动的失效形式有哪几种? 3. 链传动的失效形式有哪几种? "
@@ -289,6 +292,7 @@ def robot_corpus(session: Session, course):
             session,
             course,
             title="滚动轴承讲义",
+            kp_id=point.id,
             text=(
                 "滚动轴承的失效形式主要有：疲劳点蚀、塑性变形、磨损和断裂。"
                 "疲劳点蚀是最常见的失效形式，因此需要进行寿命计算。"
@@ -296,7 +300,7 @@ def robot_corpus(session: Session, course):
         ),
     ]
     vector_index.build_index(session, course.course_uuid)
-    return {"course": course, "documents": documents}
+    return {"course": course, "point": point, "documents": documents}
 
 
 def test_hybrid_beats_bm25_on_paraphrase(session: Session, robot_corpus: dict):
@@ -315,8 +319,8 @@ def test_hybrid_beats_bm25_on_paraphrase(session: Session, robot_corpus: dict):
     course_uuid = robot_corpus["course"].course_uuid
     query = "齿轮的失效形式有哪些"
 
-    bm25 = hybrid.bm25_only(session, course_uuid, query, top_k=3)
-    fused = hybrid.search_hybrid(session, course_uuid, query, top_k=3)
+    bm25 = hybrid.bm25_only(session, scope.for_course(course_uuid), query, top_k=3)
+    fused = hybrid.search_hybrid(session, scope.for_course(course_uuid), query, top_k=3)
     assert fused is not None
     assert fused[0].cosine > 0.8
 
@@ -354,8 +358,8 @@ def test_hybrid_rescues_answer_bm25_misses(session: Session, course):
 
     # 用与原文几乎没有共同词的说法提问
     query = "轴承能用多久怎么算"
-    bm25 = hybrid.bm25_only(session, course.course_uuid, query, top_k=5)
-    fused = hybrid.search_hybrid(session, course.course_uuid, query, top_k=5)
+    bm25 = hybrid.bm25_only(session, scope.for_course(course.course_uuid), query, top_k=5)
+    fused = hybrid.search_hybrid(session, scope.for_course(course.course_uuid), query, top_k=5)
     assert fused is not None
     fused_ids = {row.chunk_id for row in fused}
     bm25_ids = {row.chunk_id for row in bm25}
@@ -368,8 +372,7 @@ def test_hybrid_rescues_answer_bm25_misses(session: Session, course):
 def test_fused_candidates_carry_both_scores(session: Session, robot_corpus: dict):
     """融合候选必须同时带 BM25 原始分与余弦，否则无法排查排序原因。"""
     _skip_without_model()
-    fused = hybrid.search_hybrid(
-        session, robot_corpus["course"].course_uuid, "齿轮失效", top_k=5
+    fused = hybrid.search_hybrid(session, scope.for_course(robot_corpus["course"].course_uuid), "齿轮失效", top_k=5
     )
     assert fused
     assert all(row.bm25_norm >= 0 for row in fused)
@@ -378,8 +381,7 @@ def test_fused_candidates_carry_both_scores(session: Session, robot_corpus: dict
 
 
 def test_fused_scores_are_sorted(session: Session, robot_corpus: dict):
-    fused = hybrid.search_hybrid(
-        session, robot_corpus["course"].course_uuid, "失效形式", top_k=5
+    fused = hybrid.search_hybrid(session, scope.for_course(robot_corpus["course"].course_uuid), "失效形式", top_k=5
     )
     scores = [row.score for row in fused]
     assert scores == sorted(scores, reverse=True)
@@ -398,8 +400,7 @@ def test_has_evidence_accepts_high_frequency_query(session: Session, robot_corpu
     数字见 ``_CALIBRATION.json``。
     """
     _skip_without_model()
-    results = retrieval.search(
-        session, robot_corpus["course"].course_uuid, "滚动轴承的失效形式", top_k=5
+    results = retrieval.search(session, scope.for_course(robot_corpus["course"].course_uuid), "滚动轴承的失效形式", top_k=5
     )
     assert results
     assert retrieval.has_evidence(results) is True
@@ -431,8 +432,7 @@ def test_has_evidence_rejects_offtopic_with_vector(session: Session, robot_corpu
     """有向量时也必须拒答库外问题（防幻觉红线）。"""
     _skip_without_model()
     for question in ("音乐理论中的和声学原理", "股票市场的技术分析指标", "红酒的酿造工艺"):
-        results = retrieval.search(
-            session, robot_corpus["course"].course_uuid, question, top_k=5
+        results = retrieval.search(session, scope.for_course(robot_corpus["course"].course_uuid), question, top_k=5
         )
         assert retrieval.has_evidence(results) is False, question
 
@@ -441,15 +441,11 @@ def test_scope_kp_ids_still_respected(session: Session, robot_corpus: dict):
     """限定知识点范围时不会把别的章节拉进来（资源生成依赖这一点）。"""
     _skip_without_model()
     course = robot_corpus["course"]
-    gear_doc = robot_corpus["documents"][0]
-    gear_chunks = session.exec(
-        select(KnowledgeChunk).where(KnowledgeChunk.document_id == gear_doc.id)
-    ).all()
-    allowed = {chunk.kp_id for chunk in gear_chunks if chunk.kp_id is not None}
+    allowed = {int(robot_corpus["point"].id)}
     if not allowed:
         pytest.skip("测试语料未绑定知识点")
     results = hybrid.search_hybrid(
-        session, course.course_uuid, "失效形式", scope_kp_ids=allowed, top_k=5
+        session, scope.for_points(course.course_uuid, allowed), "失效形式", top_k=5
     )
     assert results is not None
     assert all(row.kp_id in allowed for row in results)
@@ -459,7 +455,7 @@ def test_vector_stats_shape(session: Session, robot_corpus: dict):
     """统计字段齐全且自洽（top1 ≥ top5 均值 ≥ 均值）。"""
     _skip_without_model()
     out = hybrid.vector_scores(
-        session, "齿轮失效", robot_corpus["course"].course_uuid
+        session, "齿轮失效", scope.for_course(robot_corpus["course"].course_uuid)
     )
     assert out is not None
     hits, stats = out

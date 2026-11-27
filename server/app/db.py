@@ -67,6 +67,20 @@ def _apply_light_migrations() -> None:
         ("mm_learning_path_step", "reason", "VARCHAR(500) NOT NULL DEFAULT ''"),
         ("mm_asset3d", "category_id", "INTEGER"),
         ("mm_asset3d", "owner_id", "INTEGER"),
+        ("mm_learning_profile", "revision", "INTEGER NOT NULL DEFAULT 0"),
+        ("mm_learning_profile", "last_evidence_hash", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("mm_course", "category", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("mm_course", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
+        ("mm_knowledge_point", "chapter_no", "INTEGER NOT NULL DEFAULT 0"),
+        ("mm_knowledge_point", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
+        ("mm_knowledge_point", "status", "VARCHAR(16) NOT NULL DEFAULT 'published'"),
+        ("mm_knowledge_chunk", "content_hash", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("mm_knowledge_chunk", "content_type", "VARCHAR(16) NOT NULL DEFAULT 'text'"),
+        ("mm_knowledge_chunk", "quality_status", "VARCHAR(16) NOT NULL DEFAULT 'approved'"),
+        ("mm_knowledge_chunk", "status", "VARCHAR(16) NOT NULL DEFAULT 'published'"),
+        ("mm_knowledge_chunk", "token_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("mm_knowledge_chunk", "updated_at", "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'"),
+        ("mm_content_block", "kp_id", "INTEGER"),
     ]
     with engine.begin() as conn:
         for table, column, ddl in migrations:

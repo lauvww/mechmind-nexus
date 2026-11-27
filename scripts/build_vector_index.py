@@ -71,8 +71,8 @@ def _print_status() -> int:
 
     from app.config import settings
     from app.db import engine
-    from app.models import ChunkVector, Course, KnowledgeChunk
-    from app.services import vector_index
+    from app.models import ChunkVector, Course
+    from app.services import scope, vector_index
 
     with Session(engine) as session:
         state = vector_index.index_state(session)
@@ -94,18 +94,21 @@ def _print_status() -> int:
                 f"≈ {stats['bytes'] / 1048576:.1f} MB"
             )
         print("\n按课程：")
-        for uuid, title in session.exec(select(Course.course_uuid, Course.title)).all():
-            total = session.exec(
-                select(func.count(KnowledgeChunk.id)).where(
-                    KnowledgeChunk.course_uuid == str(uuid)
-                )
-            ).one()
-            have = session.exec(
-                select(func.count(ChunkVector.chunk_id)).where(
-                    ChunkVector.course_uuid == str(uuid)
-                )
-            ).one()
-            print(f"  {title}（{uuid}）：{have}/{total}")
+        for uuid, name in session.exec(select(Course.course_uuid, Course.name)).all():
+            chunk_ids = scope.visible_chunk_ids(session, scope.for_course(str(uuid))) or set()
+            total = len(chunk_ids)
+            have = (
+                session.exec(
+                    select(func.count(ChunkVector.chunk_id)).where(
+                        ChunkVector.chunk_id.in_(chunk_ids),  # type: ignore[attr-defined]
+                        ChunkVector.model_name == state["model_name"],
+                        ChunkVector.model_version == state["model_version"],
+                    )
+                ).one()
+                if chunk_ids
+                else 0
+            )
+            print(f"  {name}（{uuid}）：{have}/{total}")
     return 0
 
 

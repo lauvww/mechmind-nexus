@@ -128,14 +128,17 @@ def _stats_from_scores(scores: np.ndarray) -> VectorStats:
 
 
 def vector_scores(
-    session: Session, query: str, course_uuid: str
+    session: Session, query: str, scope: retrieval.RetrievalScope
 ) -> tuple[list[tuple[int, float]], VectorStats] | None:
     """向量召回 + 全库余弦分布统计。
 
     返回 ``(顶 K 命中, 统计)``；模型/索引不可用时返回 None（调用方降级）。
+
+    全库范围用整库矩阵（学习助手跨课程答疑需要它），
+    单课范围只用那门课的矩阵。
     """
     try:
-        snap = vector_index._load_matrix(session, course_uuid)  # noqa: SLF001
+        snap = vector_index._load_matrix(session, scope)  # noqa: SLF001
     except Exception as exc:  # noqa: BLE001 - 读索引失败也不能让检索挂掉
         logger.warning("读取向量矩阵失败，退回 BM25：%s", exc)
         return None
@@ -206,11 +209,10 @@ def is_cross_lingual(query: str, top_text: str) -> bool:
 
 def search_hybrid(
     session: Session,
-    course_uuid: str,
+    scope: retrieval.RetrievalScope,
     query: str,
     *,
     top_k: int = retrieval.DEFAULT_TOP_K,
-    scope_kp_ids: Optional[set[int]] = None,
     fusion: str = "score",
     alpha: Optional[float] = None,
     rrf_k: Optional[int] = None,
@@ -228,6 +230,9 @@ def search_hybrid(
        给它留一个位置（见 :func:`reserve_cross_lingual_slot`）；
     4. 每个候选都带上词法诊断字段（覆盖率/稀有词命中）与余弦，
        供 :func:`retrieval.has_evidence` 做多信号判定。
+
+    范围由 ``scope`` 显式给出（见 :mod:`app.services.scope`）：全库时
+    BM25 与向量都取整个可见语料库，候选带 ``course_title``。
     """
     query_terms = retrieval.tokenize(query)
     if not query_terms:
@@ -235,40 +240,22 @@ def search_hybrid(
     if retrieval._is_numeric_query(retrieval.content_units(query)):  # noqa: SLF001
         return []
 
-    index = retrieval._load_index(session, course_uuid)  # noqa: SLF001
+    index = retrieval._load_index(session, scope)  # noqa: SLF001
     if not index.chunks:
         return []
 
     bm25_scores = [float(score) for score in index.bm25.get_scores(query_terms)]
     order = sorted(range(len(index.chunks)), key=lambda i: bm25_scores[i], reverse=True)
 
-    scoped_positions: Optional[set[int]] = None
-    if scope_kp_ids:
-        scoped_positions = {
-            position
-            for position, chunk in enumerate(index.chunks)
-            if chunk.kp_id in scope_kp_ids
-        }
-        if not scoped_positions:
-            scoped_positions = None
-
     # --- 路 1：BM25 top-50 -------------------------------------------------
-    def _bm25_pool() -> list[int]:
-        rows = [
-            position
-            for position in order
-            if bm25_scores[position] > 0
-            and (scoped_positions is None or position in scoped_positions)
-        ]
-        if not rows and scoped_positions is not None:
-            # 范围内一条都没命中才退回全课程（与 retrieval.search 一致）
-            rows = [position for position in order if bm25_scores[position] > 0]
-        return rows[:RECALL_K]
-
-    bm25_pool = _bm25_pool()
+    # 范围已经由 ``scope`` 在索引加载时限制（知识点范围 = 种子 + 关联知识点），
+    # 这里不再二次过滤，也不退回整门课程：跨章串味比"少召回"更糟。
+    bm25_pool = [
+        position for position in order if bm25_scores[position] > 0
+    ][:RECALL_K]
 
     # --- 路 2：向量 top-50 ------------------------------------------------
-    vector = vector_scores(session, query, course_uuid)
+    vector = vector_scores(session, query, scope)
     if vector is None:
         return None
     vector_hits, stats = vector
@@ -278,9 +265,7 @@ def search_hybrid(
     for chunk_id, cosine in vector_hits:
         position = by_chunk_id.get(chunk_id)
         if position is None:
-            continue  # 向量行对应的分块已不在本课程（脏数据），跳过
-        if scoped_positions is not None and position not in scoped_positions:
-            continue
+            continue  # 向量行对应的内容不在本范围（其他课程/已删），跳过
         position_cosine[position] = cosine
 
     union = list(dict.fromkeys(bm25_pool + list(position_cosine)))
@@ -327,7 +312,6 @@ def search_hybrid(
     candidates: list[retrieval.Candidate] = []
     for position in union:
         chunk = index.chunks[position]
-        document = index.documents.get(chunk.document_id) or {}
         chunk_set = set(chunk.bm25_terms)
         cosine = position_cosine.get(position, 0.0)
         bm25_raw = bm25_scores[position]
@@ -362,9 +346,9 @@ def search_hybrid(
         candidates.append(
             retrieval.Candidate(
                 chunk_id=chunk.id,
-                document_id=chunk.document_id,
-                kp_id=chunk.kp_id,
-                title=document.get("title") or f"资料 #{chunk.document_id}",
+                kp_ids=chunk.kp_ids,
+                kp_id=chunk.core_kp_id,
+                title=chunk.title or f"知识内容 #{chunk.id}",
                 text=chunk.text,
                 score=round(display, 6),
                 matched_terms=len(query_set.intersection(chunk_set)),
@@ -375,8 +359,9 @@ def search_hybrid(
                 required_coverage=required_coverage,
                 # 判定用整库未登录率；候选级那个仍保留在诊断字段里
                 unseen_share=unseen_for_decision,
-                source_type=document.get("source_type", ""),
-                license=document.get("license", ""),
+                content_type=chunk.content_type,
+                course_uuids=chunk.course_uuids,
+                course_titles=chunk.course_titles,
                 cosine=round(cosine, 4),
                 bm25_raw=round(bm25_raw, 4),
                 bm25_norm=round(bm25_norm, 4),
@@ -447,21 +432,13 @@ def reserve_cross_lingual_slot(
 
 def bm25_only(
     session: Session,
-    course_uuid: str,
+    scope: retrieval.RetrievalScope,
     query: str,
     *,
     top_k: int = retrieval.DEFAULT_TOP_K,
-    scope_kp_ids: Optional[set[int]] = None,
 ) -> list[retrieval.Candidate]:
-    """纯 BM25 路径（本地向量不可用时的降级），复用 retrieval 的旧实现。"""
-    return retrieval.search(
-        session,
-        course_uuid,
-        query,
-        top_k=top_k,
-        use_vector=False,
-        scope_kp_ids=scope_kp_ids,
-    )
+    """纯 BM25 路径（本地向量不可用时的降级），复用 retrieval 的实现。"""
+    return retrieval.search(session, scope, query, top_k=top_k, use_vector=False)
 
 
 

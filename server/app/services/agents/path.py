@@ -22,6 +22,7 @@ from typing import Optional
 from sqlmodel import Session, select
 
 from app.models import (
+    Course,
     KnowledgePoint,
     LearningPath,
     LearningPathStep,
@@ -44,8 +45,9 @@ logger = logging.getLogger(__name__)
 
 # 掌握度低于该值视为薄弱，优先安排
 WEAK_MASTERY = 0.6
-# 按难度给出默认时长（分钟）
-_DIFFICULTY_MINUTES = {"easy": 20, "medium": 35, "hard": 50}
+# 每步默认时长（分钟）。知识点是章级单元，不再有难度字段：
+# 章内容多、前置少时由 LLM 自行估计，规则路径用统一值。
+DEFAULT_STEP_MINUTES = 35
 
 PATH_SYSTEM_PROMPT = (
     "你是一名学习路径规划师。请根据学习者画像、课程知识点与掌握度，输出一条有序学习路径。\n"
@@ -62,12 +64,21 @@ PATH_SYSTEM_PROMPT = (
 
 
 def load_points(session: Session, course_uuid: str) -> list[KnowledgePoint]:
-    """取本课程全部知识点（按 order_index、code 排序）。"""
+    """取本课程全部章级知识点（按 sort_order、chapter_no、code 排序）。"""
+    course = session.exec(
+        select(Course).where(Course.course_uuid == course_uuid)
+    ).first()
+    if course is None or course.id is None:
+        return []
     return list(
         session.exec(
             select(KnowledgePoint)
-            .where(KnowledgePoint.course_uuid == course_uuid)
-            .order_by(KnowledgePoint.order_index.asc(), KnowledgePoint.code.asc())
+            .where(KnowledgePoint.course_id == int(course.id))
+            .order_by(
+                KnowledgePoint.sort_order.asc(),  # type: ignore[attr-defined]
+                KnowledgePoint.chapter_no.asc(),  # type: ignore[attr-defined]
+                KnowledgePoint.code.asc(),  # type: ignore[attr-defined]
+            )
         ).all()
     )
 
@@ -132,19 +143,12 @@ def build_rule_plan(
         # 画像里明确提到薄弱 → 最高优先级
         hinted = 0 if (weakness_text and point.title and point.title in weakness_text) else 1
         matched_goal = 0 if goal_matches(point.title or "") else 1
-        return (hinted, matched_goal, score, point.order_index)
+        return (hinted, matched_goal, score, point.sort_order)
 
     ordered = sorted(points, key=priority)
 
-    # 章级知识点与其子节不要同时成为"学习"步骤：
-    # 旧路径会给出 c1 第一章 + 1-1 + 1-2 三条，内容重复。
-    # 规则：某章有子节时，只保留子节，章级节点作为"整章回顾"可选步骤省略。
-    child_parents = {point.parent_code for point in points if point.parent_code}
-    # 注意：必须从**已排序**的 ordered 里过滤。早期写成从 points 过滤，
-    # 排序结果被整个丢弃，路径永远是课程原始顺序。
-    candidates = [
-        point for point in ordered if not (point.parent_code is None and point.code in child_parents)
-    ]
+    # 知识点已经是章级单元，没有父子重复问题；直接用排序结果。
+    candidates = ordered
 
     steps = []
     for point in candidates:
@@ -155,7 +159,7 @@ def build_rule_plan(
         if score >= 0.8:
             continue
         action = "review" if score >= WEAK_MASTERY else ("practice" if score > 0 else "learn")
-        minutes = _DIFFICULTY_MINUTES.get(point.difficulty, 35)
+        minutes = DEFAULT_STEP_MINUTES
         steps.append(
             {
                 "kp_code": point.code,
@@ -308,6 +312,20 @@ def run_path_generation(
             "retrieval",
             f"加载 {len(points)} 个知识点、{len(mastery)} 条掌握度记录",
             step_ms=timer.ms(),
+        )
+        # 学习路径的检索范围 = 当前课程 + 规划出的各知识点（含其关联知识点），
+        # 供后续资源/答疑沿用同一条范围口径；这里只记录范围规模。
+        from app.services import scope as scope_mod
+
+        plan_scope = scope_mod.for_points(
+            course_uuid, [int(point.id) for point in points if point.id is not None]
+        )
+        related_count = len(
+            scope_mod.scope_point_ids(session, plan_scope) or set()
+        )
+        ctx.trace.emit_sync(
+            "retrieval",
+            f"检索范围：本课程 {len(points)} 个知识点（含关联共 {related_count} 个）",
         )
 
         mastery_lines = "\n".join(

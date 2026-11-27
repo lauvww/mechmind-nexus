@@ -5,6 +5,10 @@
 - 每个测试函数用独立的临时目录（function 级 fixture），建表后跑真实 SQL；
 - 认证用真实 JWT：通过 ``/api/auth/login`` 拿 token，
   而不是伪造依赖，这样权限相关的断言才有意义。
+
+知识库结构（2026-11-27 重构后）：课程 → 章级知识点 → 规范知识内容
+（多对多关联）。夹具里的 ``add_document`` 保留原名以减小测试改动面，
+但它现在写入的是一条/多条规范知识内容，而不是"资料"。
 """
 
 from __future__ import annotations
@@ -30,6 +34,9 @@ os.environ["MECHMIND_ADMIN_PASSWORD"] = "admin12345"
 os.environ["MECHMIND_LLM_ALLOW_PRIVATE_HOSTS"] = "true"
 os.environ["MECHMIND_LLM_BASE_URL"] = ""
 os.environ["MECHMIND_LLM_API_KEY"] = ""
+# 测试里向量检索开关交给用例自己决定：依赖本地模型的用例会 _needs_model() 跳过，
+# 不依赖模型的用例显式传 use_vector=False。不能全局关掉——hybrid 用例需要真矩阵。
+os.environ.setdefault("MECHMIND_EMBEDDING_ENABLED", "true")
 
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlmodel import Session, SQLModel, select  # noqa: E402
@@ -40,7 +47,7 @@ from app.main import app  # noqa: E402
 from app.models import (  # noqa: E402
     Course,
     CourseStatus,
-    KnowledgeDocument,
+    KnowledgeChunk,
     KnowledgePoint,
     User,
     UserRole,
@@ -60,7 +67,7 @@ def _fresh_db() -> Iterator[None]:
     """每个测试前重建所有表并写入种子管理员。
 
     数据库是同一个临时文件，但表结构/数据逐测试重置——否则上一个用例写入的
-    资料会被下一个用例检索到，造成假失败（已实测踩到）。
+    内容会被下一个用例检索到，造成假失败（已实测踩到）。
     """
     SQLModel.metadata.drop_all(engine)
     init_db()
@@ -167,12 +174,14 @@ def student_headers(client: TestClient, student: User) -> dict[str, str]:
 @pytest.fixture
 def course(session: Session, teacher: User) -> Course:
     """一门已发布、属于教师账号的课程。"""
-    existing = session.exec(select(Course).where(Course.title == "测试课程")).first()
+    existing = session.exec(select(Course).where(Course.name == "测试课程")).first()
     if existing is not None:
         return existing
     course = Course(
-        title="测试课程",
+        name="测试课程",
+        category="机械基础与设计",
         description="用于自动化测试的课程",
+        sort_order=10,
         status=CourseStatus.PUBLISHED,
         owner_id=teacher.id,
     )
@@ -185,10 +194,17 @@ def course(session: Session, teacher: User) -> Course:
 @pytest.fixture
 def other_course(session: Session, admin_headers: dict[str, str]) -> Course:
     """另一门课（属于管理员），用于跨课程/越权测试。"""
-    existing = session.exec(select(Course).where(Course.title == "他人课程")).first()
+    existing = session.exec(select(Course).where(Course.name == "他人课程")).first()
     if existing is not None:
         return existing
-    course = Course(title="他人课程", description="不属于教师", status=CourseStatus.PUBLISHED, owner_id=1)
+    course = Course(
+        name="他人课程",
+        category="机械基础与设计",
+        description="不属于教师",
+        sort_order=20,
+        status=CourseStatus.PUBLISHED,
+        owner_id=1,
+    )
     session.add(course)
     session.commit()
     session.refresh(course)
@@ -201,27 +217,25 @@ def make_point(
     *,
     code: str = "1.1",
     title: str = "机械臂的组成",
-    difficulty: str = "medium",
-    order_index: int = 1,
+    description: str = "基座、连杆、关节与末端执行器",
+    chapter_no: int = 1,
+    sort_order: int = 10,
 ) -> KnowledgePoint:
-    """创建知识点（重复 code 时复用）。"""
+    """创建章级知识点（重复 code 时复用）。"""
     existing = session.exec(
         select(KnowledgePoint).where(
-            KnowledgePoint.course_uuid == course.course_uuid, KnowledgePoint.code == code
+            KnowledgePoint.course_id == course.id, KnowledgePoint.code == code
         )
     ).first()
     if existing is not None:
         return existing
     point = KnowledgePoint(
-        course_uuid=course.course_uuid,
+        course_id=int(course.id),
         code=code,
         title=title,
-        chapter="第一章",
-        objectives=["说出机械臂的组成", "解释关节作用"],
-        difficulty=difficulty,
-        keywords=["机械臂", "关节", "连杆"],
-        content="",
-        order_index=order_index,
+        description=description,
+        chapter_no=chapter_no,
+        sort_order=sort_order,
     )
     session.add(point)
     session.commit()
@@ -237,7 +251,13 @@ def point(session: Session, course: Course) -> KnowledgePoint:
 @pytest.fixture
 def second_point(session: Session, course: Course) -> KnowledgePoint:
     return make_point(
-        session, course, code="2.1", title="伺服电机驱动", difficulty="hard", order_index=2
+        session,
+        course,
+        code="2.1",
+        title="伺服电机驱动",
+        description="关节由伺服电机与减速器驱动",
+        chapter_no=2,
+        sort_order=20,
     )
 
 
@@ -260,28 +280,90 @@ def add_document(
     title: str,
     text: str,
     kp_id: int | None = None,
-    license: str = "CC BY 4.0 / 测试自编",
-) -> KnowledgeDocument:
-    """写入资料并真实建立索引。"""
-    document = KnowledgeDocument(
-        course_uuid=course.course_uuid,
-        kp_id=kp_id,
-        title=title,
-        source_type="manual",
-        license=license,
-        raw_text=text,
-    )
-    session.add(document)
+    license: str = "",
+    content_type: str = "text",
+) -> KnowledgeChunk:
+    """写入一段规范知识内容并关联到知识点（保留旧函数名以减小测试改动面）。
+
+    ``kp_id`` 缺省时挂到该课程的第一个知识点；课程还没有知识点时自动建一个，
+    保证"写完就能检索到"。
+    """
+    from app.models import ChunkKnowledgePoint
+
+    point_id = kp_id
+    if point_id is None:
+        point = session.exec(
+            select(KnowledgePoint)
+            .where(KnowledgePoint.course_id == course.id)
+            .order_by(KnowledgePoint.sort_order.asc())  # type: ignore[attr-defined]
+        ).first()
+        if point is None:
+            point = make_point(session, course, code="01", title="测试知识点")
+        point_id = int(point.id)
+
+    pieces = indexing.split_text(text) or [text]
+    chunk: KnowledgeChunk | None = None
+    for index, piece in enumerate(pieces, start=1):
+        chunk, _created = indexing.create_chunk(
+            session,
+            title=title if len(pieces) == 1 else f"{title} {index}",
+            content=piece,
+            kp_ids=[point_id],
+            content_type=content_type,
+            commit=False,
+        )
+        if len(pieces) > 1:
+            session.commit()
+            session.refresh(chunk)
+    assert chunk is not None
     session.commit()
-    session.refresh(document)
-    indexing.index_document(session, document)
-    session.refresh(document)
-    return document
+    session.refresh(chunk)
+    return chunk
+
+
+def link_points(session: Session, source: KnowledgePoint, target: KnowledgePoint, relation_type: str = "related") -> None:
+    """建立知识点关联（测试辅助）。"""
+    from app.models import KnowledgePointRelation
+
+    a, b = int(source.id), int(target.id)
+    if relation_type in ("related", "extension"):
+        a, b = min(a, b), max(a, b)
+    existing = session.exec(
+        select(KnowledgePointRelation).where(
+            KnowledgePointRelation.source_kp_id == a,
+            KnowledgePointRelation.target_kp_id == b,
+            KnowledgePointRelation.relation_type == relation_type,
+        )
+    ).first()
+    if existing is None:
+        session.add(
+            KnowledgePointRelation(
+                source_kp_id=a, target_kp_id=b, relation_type=relation_type
+            )
+        )
+        session.commit()
 
 
 @pytest.fixture
 def corpus(session: Session, course: Course, point: KnowledgePoint) -> dict:
-    """两段真实知识文本（已索引）。"""
-    doc1 = add_document(session, course, title="机械臂结构讲义", text=CORPUS_TEXT, kp_id=point.id)
-    doc2 = add_document(session, course, title="关节驱动说明", text=DRIVE_TEXT, kp_id=point.id)
-    return {"course": course, "point": point, "documents": [doc1, doc2]}
+    """两段真实知识文本（已入库）。"""
+    chunk1 = add_document(session, course, title="机械臂结构讲义", text=CORPUS_TEXT, kp_id=point.id)
+    chunk2 = add_document(session, course, title="关节驱动说明", text=DRIVE_TEXT, kp_id=point.id)
+    return {"course": course, "point": point, "documents": [chunk1, chunk2]}
+
+
+def chunk_of(session: Session, chunk_id: int) -> KnowledgeChunk | None:
+    """按 id 取知识内容（测试辅助）。"""
+    return session.get(KnowledgeChunk, chunk_id)
+
+
+def point_links(session: Session, chunk_id: int) -> set[int]:
+    """一条内容关联的全部知识点 id。"""
+    from app.models import ChunkKnowledgePoint
+
+    return {
+        int(row.kp_id)
+        for row in session.exec(
+            select(ChunkKnowledgePoint).where(ChunkKnowledgePoint.chunk_id == chunk_id)
+        ).all()
+    }

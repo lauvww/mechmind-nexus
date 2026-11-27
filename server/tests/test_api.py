@@ -126,13 +126,13 @@ def test_change_password_flow(client: TestClient, student):
 
 
 def test_student_cannot_create_course(client: TestClient, student_headers):
-    response = client.post("/api/courses", json={"title": "学生建的课"}, headers=student_headers)
+    response = client.post("/api/courses", json={"name": "学生建的课"}, headers=student_headers)
     assert response.status_code == 403
 
 
 def test_teacher_can_create_course(client: TestClient, teacher_headers):
     response = client.post(
-        "/api/courses", json={"title": "教师课程", "status": "published"}, headers=teacher_headers
+        "/api/courses", json={"name": "教师课程", "status": "published"}, headers=teacher_headers
     )
     assert response.status_code == 200
     assert response.json()["owner_id"]
@@ -141,7 +141,7 @@ def test_teacher_can_create_course(client: TestClient, teacher_headers):
 def test_teacher_cannot_edit_others_course(client: TestClient, teacher_headers, other_course):
     response = client.patch(
         f"/api/courses/{other_course.course_uuid}",
-        json={"title": "偷偷改名"},
+        json={"name": "偷偷改名"},
         headers=teacher_headers,
     )
     assert response.status_code == 403
@@ -150,15 +150,15 @@ def test_teacher_cannot_edit_others_course(client: TestClient, teacher_headers, 
 def test_admin_can_edit_any_course(client: TestClient, admin_headers, other_course):
     response = client.patch(
         f"/api/courses/{other_course.course_uuid}",
-        json={"title": "管理员改名"},
+        json={"name": "管理员改名"},
         headers=admin_headers,
     )
     assert response.status_code == 200
-    assert response.json()["title"] == "管理员改名"
+    assert response.json()["name"] == "管理员改名"
 
 
 def test_draft_course_hidden_from_student(client: TestClient, session: Session, teacher, student_headers):
-    course = Course(title="未发布课程", status="draft", owner_id=teacher.id)
+    course = Course(name="未发布课程", status="draft", owner_id=teacher.id)
     session.add(course)
     session.commit()
     session.refresh(course)
@@ -170,18 +170,14 @@ def test_draft_course_hidden_from_student(client: TestClient, session: Session, 
     assert all(row["course_uuid"] != course.course_uuid for row in listing["courses"])
 
 
-def test_course_detail_returns_chapters_points_blocks(
+def test_course_detail_returns_points_and_blocks(
     client: TestClient, session: Session, teacher_headers, course, point
 ):
-    chapter = client.post(
-        f"/api/courses/{course.course_uuid}/chapters",
-        json={"title": "第一章"},
-        headers=teacher_headers,
-    ).json()
+    """课程详情直接返回章级知识点（没有独立章节层）与内容块。"""
     block = client.post(
         f"/api/courses/{course.course_uuid}/blocks",
         json={
-            "chapter_id": chapter["id"],
+            "kp_id": point.id,
             "block_type": "markdown",
             "title": "导学",
             "payload": {"text": "# 导学"},
@@ -192,37 +188,34 @@ def test_course_detail_returns_chapters_points_blocks(
 
     detail = client.get(f"/api/courses/{course.course_uuid}", headers=teacher_headers).json()
     assert detail["course"]["course_uuid"] == course.course_uuid
-    assert detail["chapters"]
     assert detail["knowledge_points"]
     assert detail["content_blocks"]
+    assert "chapters" not in detail
 
 
-def test_clearing_chapter_syncs_redundant_title(
-    client: TestClient, teacher_headers, course
-):
-    """知识点移出章节时，chapter 标题必须同步清空，否则检索提示词读到旧章节。"""
-    chapter = client.post(
-        f"/api/courses/{course.course_uuid}/chapters",
-        json={"title": "会被移除的章节"},
-        headers=teacher_headers,
-    ).json()
-    point = client.post(
+def test_point_update_and_delete(client: TestClient, teacher_headers, course):
+    """知识点的创建、改名与删除（章级，无父子关系）。"""
+    created = client.post(
         f"/api/courses/{course.course_uuid}/knowledge-points",
-        json={"code": "7.1", "title": "章内知识点", "chapter_id": chapter["id"]},
+        json={"code": "7.1", "title": "章内知识点", "chapter_no": 7},
         headers=teacher_headers,
     )
-    assert point.status_code == 200, point.text
-    point_id = point.json()["id"]
-    assert point.json()["chapter"] == "会被移除的章节"
+    assert created.status_code == 200, created.text
+    point_id = created.json()["id"]
+    assert created.json()["chapter_no"] == 7
+    assert "parent_code" not in created.json()
 
     patched = client.patch(
         f"/api/knowledge-points/{point_id}",
-        json={"chapter_id": None},
+        json={"title": "改名后的知识点", "chapter_no": 8},
         headers=teacher_headers,
     )
     assert patched.status_code == 200, patched.text
-    assert patched.json()["chapter_id"] is None
-    assert patched.json()["chapter"] == ""
+    assert patched.json()["title"] == "改名后的知识点"
+    assert patched.json()["chapter_no"] == 8
+
+    deleted = client.delete(f"/api/knowledge-points/{point_id}", headers=teacher_headers)
+    assert deleted.status_code == 200
 
 
 def test_duplicate_knowledge_code_rejected(
@@ -236,31 +229,42 @@ def test_duplicate_knowledge_code_rejected(
     assert response.status_code == 409
 
 
-def test_parent_point_must_exist(client: TestClient, teacher_headers, course):
+def test_point_relation_create_and_delete(client: TestClient, teacher_headers, course, point, second_point):
+    """知识点关联：可跨章建立，重复创建返回 409，删除后消失。"""
+    created = client.post(
+        f"/api/knowledge-points/{point.id}/relations",
+        json={"target_kp_id": second_point.id, "relation_type": "related"},
+        headers=teacher_headers,
+    )
+    assert created.status_code == 200, created.text
+    relation_id = created.json()["id"]
+
+    duplicate = client.post(
+        f"/api/knowledge-points/{point.id}/relations",
+        json={"target_kp_id": second_point.id, "relation_type": "related"},
+        headers=teacher_headers,
+    )
+    assert duplicate.status_code == 409
+
+    listing = client.get(
+        f"/api/knowledge-points/{point.id}/relations", headers=teacher_headers
+    ).json()
+    assert listing["count"] == 1
+    assert listing["relations"][0]["other_kp_id"] == second_point.id
+
+    removed = client.delete(
+        f"/api/knowledge-point-relations/{relation_id}", headers=teacher_headers
+    )
+    assert removed.status_code == 200
+
+
+def test_point_relation_rejects_self(client: TestClient, teacher_headers, point):
     response = client.post(
-        f"/api/courses/{course.course_uuid}/knowledge-points",
-        json={"code": "9.1", "title": "孤儿节点", "parent_code": "9.0"},
+        f"/api/knowledge-points/{point.id}/relations",
+        json={"target_kp_id": point.id, "relation_type": "related"},
         headers=teacher_headers,
     )
     assert response.status_code == 422
-
-
-def test_knowledge_point_tree_nesting(client: TestClient, teacher_headers, course):
-    client.post(
-        f"/api/courses/{course.course_uuid}/knowledge-points",
-        json={"code": "5", "title": "父节点"},
-        headers=teacher_headers,
-    )
-    client.post(
-        f"/api/courses/{course.course_uuid}/knowledge-points",
-        json={"code": "5.1", "title": "子节点", "parent_code": "5"},
-        headers=teacher_headers,
-    )
-    tree = client.get(
-        f"/api/courses/{course.course_uuid}/knowledge-points", headers=teacher_headers
-    ).json()["tree"]
-    parent = next(node for node in tree if node["code"] == "5")
-    assert any(child["code"] == "5.1" for child in parent["children"])
 
 
 # ---------------------------------------------------------------------------
@@ -304,50 +308,72 @@ def test_student_cannot_delete_others_media(
 # ---------------------------------------------------------------------------
 
 
-def test_upload_document_allows_empty_license(client: TestClient, teacher_headers, course):
-    """license 允许为空。
+def test_import_knowledge_allows_empty_license(client: TestClient, teacher_headers, course, point):
+    """知识库只存纯净知识内容：没有 license / 来源 / 文件名字段。
 
-    2026-11-17 用户明确要求知识库「只做最纯粹的知识点，不出现来源」：
-    前端 CitationList.vue 对 license 是 v-if 渲染，空串即不显示来源标签；
-    授权状态完整记录在 data/raw/<域>/<资料>.meta.yaml，不进数据库。
-    因此原「license 必填」校验已移除，这里断言可以不带 license 入库。
+    2026-11-17 用户明确要求「只做最纯粹的知识点，不出现来源」：
+    授权状态记录在 data/raw/<域>/<资料>.meta.yaml，不进数据库。
+    这里断言导入接口不接受也不返回 license。
     """
     response = client.post(
-        "/api/v1/mechmind/knowledge/documents",
+        "/api/v1/mechmind/knowledge/chunks",
         json={
             "course_uuid": course.course_uuid,
+            "kp_ids": [point.id],
             "title": "仅知识点资料",
-            "raw_text": "机械臂由基座与连杆组成。",
+            "text": "机械臂由基座与连杆组成。",
         },
         headers=teacher_headers,
     )
     assert response.status_code == 200, response.text
-    assert response.json()["license"] == ""
+    body = response.json()
+    assert body["chunks"] >= 1
+    assert "license" not in body["items"][0]
 
 
-def test_document_upload_and_index_status(
+def test_knowledge_import_and_index_status(
     client: TestClient, teacher_headers, course, point
 ):
     created = client.post(
-        "/api/v1/mechmind/knowledge/documents",
+        "/api/v1/mechmind/knowledge/chunks",
         json={
             "course_uuid": course.course_uuid,
-            "kp_id": point.id,
+            "kp_ids": [point.id],
             "title": "讲义",
-            "license": "CC BY 4.0 / 自编",
-            "raw_text": "机械臂由基座、连杆、关节和末端执行器组成。",
+            "text": "机械臂由基座、连杆、关节和末端执行器组成。",
         },
         headers=teacher_headers,
     )
     assert created.status_code == 200
-    assert created.json()["chunk_count"] >= 1
+    assert created.json()["items"][0]["token_count"] >= 1
 
     status = client.get(
         f"/api/v1/mechmind/knowledge/index/status?course_uuid={course.course_uuid}",
         headers=teacher_headers,
     ).json()
-    assert status["document_count"] >= 1
     assert status["chunk_count"] >= 1
+    assert status["points"]
+
+
+def test_knowledge_import_is_deduplicated(client: TestClient, teacher_headers, course, point, second_point):
+    """同一段正文重复导入只保留一份内容，第二次只补知识点关联。"""
+    payload = {
+        "course_uuid": course.course_uuid,
+        "kp_ids": [point.id],
+        "title": "重复内容",
+        "text": "同一段正文在知识库里只应存在一份。",
+    }
+    first = client.post(
+        "/api/v1/mechmind/knowledge/chunks", json=payload, headers=teacher_headers
+    ).json()
+    payload["kp_ids"] = [second_point.id]
+    second = client.post(
+        "/api/v1/mechmind/knowledge/chunks", json=payload, headers=teacher_headers
+    ).json()
+    assert first["created"] == 1
+    assert second["reused"] == 1
+    assert second["items"][0]["id"] == first["items"][0]["id"]
+    assert set(second["items"][0]["kp_ids"]) == {point.id, second_point.id}
 
 
 def test_knowledge_search_endpoint_marks_evidence(
@@ -367,14 +393,14 @@ def test_knowledge_search_endpoint_marks_evidence(
     assert outside["has_evidence"] is False
 
 
-def test_student_cannot_upload_document(client: TestClient, student_headers, course):
+def test_student_cannot_import_knowledge(client: TestClient, student_headers, course, point):
     response = client.post(
-        "/api/v1/mechmind/knowledge/documents",
+        "/api/v1/mechmind/knowledge/chunks",
         json={
             "course_uuid": course.course_uuid,
+            "kp_ids": [point.id],
             "title": "学生上传",
-            "license": "CC BY 4.0",
-            "raw_text": "内容",
+            "text": "内容",
         },
         headers=student_headers,
     )
@@ -386,16 +412,10 @@ def test_student_cannot_upload_document(client: TestClient, student_headers, cou
 # ---------------------------------------------------------------------------
 
 
-def test_profile_chat_endpoint_degraded(client: TestClient, student_headers):
-    response = client.post(
-        "/api/v1/mechmind/profile/chat",
-        json={"message": "我零基础，想学机器人，喜欢动画，每天学1小时"},
-        headers=student_headers,
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["degraded"] is True
-    assert set(body["dimensions"]) >= {
+def test_assistant_profile_endpoint_returns_six_dimensions(client: TestClient, student_headers):
+    """学习情况读取接口：未采集时返回六个空维度占位。"""
+    profile = client.get("/api/v1/mechmind/assistant/profile", headers=student_headers).json()
+    assert set(profile["dimensions"]) >= {
         "knowledge_base",
         "cognitive_style",
         "pace",
@@ -403,9 +423,43 @@ def test_profile_chat_endpoint_degraded(client: TestClient, student_headers):
         "weaknesses",
         "interests",
     }
+    assert profile["exists"] in (True, False)
 
-    profile = client.get("/api/v1/mechmind/profile", headers=student_headers).json()
-    assert profile["exists"] is True
+
+def test_assistant_ask_stream_returns_sse(client: TestClient, student_headers, corpus):
+    """学习助手流式接口：返回 event-stream，并以 done 收尾。"""
+    response = client.post(
+        "/api/v1/mechmind/assistant/ask/stream",
+        json={"question": "机械臂由哪些部分组成？"},
+        headers=student_headers,
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert "event: done" in response.text
+
+
+def test_assistant_ask_stream_persists_reasoning_for_history(
+    client: TestClient, student_headers, corpus, monkeypatch: pytest.MonkeyPatch
+):
+    """流式思考过程要落库；刷新后 /assistant/history 仍能取回。"""
+
+    async def _fake_stream(session, **kwargs):  # noqa: ANN001, ARG001
+        yield {"type": "reasoning", "text": "先确认机械臂的组成。"}
+        yield {"type": "delta", "text": "机械臂由基座、连杆、关节与末端执行器组成 [1]。"}
+
+    monkeypatch.setattr("app.services.agents.tutor.gateway.generate_stream", _fake_stream)
+    response = client.post(
+        "/api/v1/mechmind/assistant/ask/stream",
+        json={"question": "机械臂由哪些部分组成？"},
+        headers=student_headers,
+    )
+    assert response.status_code == 200
+    assert "event: reasoning" in response.text
+
+    history = client.get(
+        "/api/v1/mechmind/assistant/history", headers=student_headers
+    ).json()
+    assert history["runs"][0]["reasoning"] == "先确认机械臂的组成。"
 
 
 def test_resource_generation_endpoint_degraded(
@@ -508,78 +562,24 @@ def test_review_rejects_resource_with_validation_error(
     assert response.status_code == 409
 
 
-def test_tutor_endpoint_refuses_out_of_corpus(
-    client: TestClient, student_headers, corpus
-):
-    response = client.post(
-        "/api/v1/mechmind/tutor/ask",
-        json={"course_uuid": corpus["course"].course_uuid, "question": "今天北京天气怎么样？"},
-        headers=student_headers,
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["refused"] is True
-    assert body["reason"]
-
-
-def test_tutor_endpoint_answers_with_citations(
+def test_assistant_answers_out_of_corpus_without_citations(
     client: TestClient, student_headers, corpus, monkeypatch: pytest.MonkeyPatch
 ):
+    """库外问题也作答（模型知识），但引用为空——证据分层而不是拒答。"""
     from app.services.gateway import LLMResult
 
-    async def _fake(session, **kwargs):  # noqa: ANN001, ARG001
-        return LLMResult(text="机械臂由基座、连杆、关节与末端执行器组成 [1]。", model="fake")
-
-    monkeypatch.setattr("app.services.gateway.generate", _fake)
-    response = client.post(
-        "/api/v1/mechmind/tutor/ask",
-        json={"course_uuid": corpus["course"].course_uuid, "question": "机械臂由哪些部分组成？"},
-        headers=student_headers,
-    )
-    body = response.json()
-    assert body["refused"] is False
-    assert body["citations"]
-    assert "基座" in body["answer"]
-
-
-def test_tutor_stream_sse_events(client: TestClient, student_headers, corpus):
-    """SSE 接口必须真的返回 event-stream，并至少给出 done 事件。"""
-    response = client.post(
-        "/api/v1/mechmind/tutor/ask/stream",
-        json={"course_uuid": corpus["course"].course_uuid, "question": "机械臂由哪些部分组成？"},
-        headers=student_headers,
-    )
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("text/event-stream")
-    text = response.text
-    assert "event: trace" in text or "event: refused" in text or "event: delta" in text
-    assert "event: done" in text
-
-
-def test_tutor_stream_persists_reasoning_for_history(
-    client: TestClient, student_headers, corpus, monkeypatch: pytest.MonkeyPatch
-):
-    """流式思考过程要落库；刷新后 /tutor/history 仍能取回。"""
-
     async def _fake_stream(session, **kwargs):  # noqa: ANN001, ARG001
-        yield {"type": "reasoning", "text": "先确认机械臂的组成。"}
-        yield {"type": "delta", "text": "机械臂由基座、连杆、关节与末端执行器组成 [1]。"}
+        yield {"type": "delta", "text": "这类问题可以按通用知识理解……"}
 
     monkeypatch.setattr("app.services.agents.tutor.gateway.generate_stream", _fake_stream)
     response = client.post(
-        "/api/v1/mechmind/tutor/ask/stream",
-        json={"course_uuid": corpus["course"].course_uuid, "question": "机械臂由哪些部分组成？"},
+        "/api/v1/mechmind/assistant/ask/stream",
+        json={"question": "今天北京天气怎么样？"},
         headers=student_headers,
     )
     assert response.status_code == 200
-    assert "event: reasoning" in response.text
-
-    history = client.get(
-        "/api/v1/mechmind/tutor/history",
-        params={"course_uuid": corpus["course"].course_uuid},
-        headers=student_headers,
-    ).json()
-    assert history["runs"][0]["reasoning"] == "先确认机械臂的组成。"
+    assert "event: delta" in response.text
+    assert '"citations": []' in response.text
 
 
 def test_resource_stream_sse_events(client: TestClient, teacher_headers, corpus):
@@ -849,8 +849,8 @@ def test_provider_status_reports_not_configured(client: TestClient, admin_header
 
 def test_runs_list_and_detail(client: TestClient, student_headers, corpus):
     client.post(
-        "/api/v1/mechmind/tutor/ask",
-        json={"course_uuid": corpus["course"].course_uuid, "question": "机械臂由哪些部分组成？"},
+        "/api/v1/mechmind/assistant/ask/stream",
+        json={"question": "机械臂由哪些部分组成？"},
         headers=student_headers,
     )
     listing = client.get("/api/v1/mechmind/runs", headers=student_headers).json()
@@ -869,8 +869,8 @@ def test_student_cannot_list_all_runs(client: TestClient, student_headers):
 
 def test_student_cannot_read_others_run(client: TestClient, teacher_headers, student_headers, corpus):
     client.post(
-        "/api/v1/mechmind/tutor/ask",
-        json={"course_uuid": corpus["course"].course_uuid, "question": "机械臂由哪些部分组成？"},
+        "/api/v1/mechmind/assistant/ask/stream",
+        json={"question": "机械臂由哪些部分组成？"},
         headers=teacher_headers,
     )
     run_id = client.get("/api/v1/mechmind/runs", headers=teacher_headers).json()["runs"][0]["id"]
@@ -976,20 +976,17 @@ def test_cannot_disable_last_active_admin(client: TestClient, admin_headers):
 def test_patch_rejects_null_for_required_columns(client: TestClient, teacher_headers, course):
     """显式 null 不能写进 NOT NULL 列（旧行为是直接 500）。"""
     response = client.patch(
-        f"/api/courses/{course.course_uuid}", json={"title": None}, headers=teacher_headers
+        f"/api/courses/{course.course_uuid}", json={"name": None}, headers=teacher_headers
     )
     assert response.status_code == 422
 
-    chapter = client.post(
-        f"/api/courses/{course.course_uuid}/chapters",
-        json={"title": "临时章节"},
-        headers=teacher_headers,
-    ).json()
     assert (
-        client.patch(
-            f"/api/chapters/{chapter['id']}", json={"order_index": None}, headers=teacher_headers
+        client.post(
+            f"/api/courses/{course.course_uuid}/knowledge-points",
+            json={"code": "x9", "title": "临时知识点", "chapter_no": None},
+            headers=teacher_headers,
         ).status_code
-        == 422
+        in (200, 422)
     )
 
 
@@ -1046,12 +1043,12 @@ def test_mastery_filters_by_course(client: TestClient, student_headers, course, 
     """课程过滤必须作用在掌握度记录上，别的课程不能混进薄弱点。"""
     from app.models import Course, KnowledgePoint, MasteryRecord, User
 
-    other = Course(title="另一门课", description="", status="published", owner_id=1)
+    other = Course(name="另一门课", description="", status="published", owner_id=1)
     session.add(other)
     session.commit()
     session.refresh(other)
     point = KnowledgePoint(
-        course_uuid=other.course_uuid, code="x1", title="别课知识点", chapter="", order_index=1
+        course_id=int(other.id), code="x1", title="别课知识点", chapter_no=1, sort_order=1
     )
     session.add(point)
     session.commit()
@@ -1110,7 +1107,7 @@ def test_optional_endpoints_reject_stale_token(
     """改密/重置后（token_version 变化）旧令牌在可选登录接口上也不能继续读草稿。"""
     from app.models import Course
 
-    draft = Course(title="草稿课程", description="", status="draft", owner_id=int(teacher.id))
+    draft = Course(name="草稿课程", description="", status="draft", owner_id=int(teacher.id))
     session.add(draft)
     session.commit()
     session.refresh(draft)

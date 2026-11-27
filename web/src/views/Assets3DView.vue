@@ -539,7 +539,7 @@ watch(
               <el-option
                 v-for="course in courseOptions"
                 :key="course.course_uuid"
-                :label="course.title"
+                :label="course.name"
                 :value="course.course_uuid"
               />
             </el-select>
