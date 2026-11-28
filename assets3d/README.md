@@ -2,7 +2,7 @@
 
 ## 规则
 
-1. **只放 GLB（终态）**。STEP/IGES/STL 源文件不放这里，用 `scripts/ops/step_to_glb.py` 离线转换（OCP + trimesh，不依赖 FreeCAD）。
+1. **只放 GLB（终态）**。STEP/IGES/STL 源文件不放这里：教师上传走 `POST /assets3d/convert` 由服务端转换；批量转换用 `scripts/ops/step_to_glb.py`（OCP + trimesh，不依赖 FreeCAD）。
 2. **节点命名即挂载点**：GLB 节点用语义化蛇形名（`gear_1`、`shaft`、`housing`），热点、爆炸、运动全部挂节点名，不用索引号。
 3. **大小**：单模型 ≤ 5 MB，库总量 ≤ 50 MB。
 4. **每个模型必须配 manifest**（`manifests/<中文模型名>.json`），没有 manifest 的 GLB 不入库。
@@ -52,9 +52,14 @@ assets3d/
 
 ## 转换器
 
-```bash
-.venv/bin/pip install cadquery-ocp trimesh numpy
+转换能力在 `server/app/services/assets3d/converter.py`（OCP + trimesh，已列入
+`server/requirements.txt`，延迟导入）。两条入口：
 
+- **教师上传**：`POST /api/v1/mechmind/assets3d/convert`，返回 `media.media_uuid` 与
+  `manifest`，前端直接填入编辑器。
+- **批量转换**：
+
+```bash
 # 单文件
 .venv/bin/python scripts/ops/step_to_glb.py Assembly.STEP -o /tmp/out
 # 目录批量（递归）
