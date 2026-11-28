@@ -67,7 +67,6 @@ class ProfileExtraction(BaseModel):
     weaknesses: list[str] = Field(default_factory=list)
     interests: list[str] = Field(default_factory=list)
     confidence: dict[str, float] = Field(default_factory=dict)
-    reply: str = ""
 
     @field_validator("knowledge_base", "cognitive_style", "pace", "goal", mode="before")
     @classmethod

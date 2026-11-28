@@ -112,18 +112,6 @@ def for_points(course_uuid: str, kp_ids: Optional[Iterable[int]]) -> RetrievalSc
     return RetrievalScope(kind=SCOPE_POINT, course_uuid=course_uuid, kp_ids=ids)
 
 
-def visible_course_uuids(session: Session) -> list[str]:
-    """当前对学习助手可见的课程：已发布（归档与草稿都不进）。
-
-    返回列表而不是子查询，是因为调用方要把它同时用于 SQL ``IN``
-    与 Python 侧过滤（向量矩阵按课程筛选）。
-    """
-    rows = session.exec(
-        select(Course.course_uuid).where(Course.status == CourseStatus.PUBLISHED)
-    ).all()
-    return [str(row) for row in rows]
-
-
 def related_point_ids(session: Session, kp_id: int) -> set[int]:
     """一个知识点的同主题关联知识点（``related`` / ``extension``，双向）。
 
@@ -196,11 +184,14 @@ def scope_links(session: Session, scope: RetrievalScope) -> list[tuple[int, int,
         )
         .join(KnowledgePoint, KnowledgePoint.id == ChunkKnowledgePoint.kp_id)
         .join(Course, Course.id == KnowledgePoint.course_id)
-        # 草稿（待审核）与驳回内容不进任何检索范围：可见性判定只有一个入口。
+        # 可见性判定只有一个入口：内容必须已发布且质量已通过；知识点必须
+        # 已发布。关联行的 review_status 是审核流程的记录，不参与检索过滤
+        # （历史上导入的 55 条表格内容是 pending，直接过滤会让它们消失）。
         .join(KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id)
         .where(
             KnowledgeChunk.status == "published",
-            KnowledgeChunk.quality_status != "rejected",
+            KnowledgeChunk.quality_status == "approved",
+            KnowledgePoint.status == PointStatus.PUBLISHED,
         )
     )
     if scope.kind == SCOPE_GLOBAL:
@@ -216,8 +207,12 @@ def scope_links(session: Session, scope: RetrievalScope) -> list[tuple[int, int,
                 KnowledgePoint.id.in_(allowed_points)  # type: ignore[attr-defined]
             )
     else:  # SCOPE_POINT
+        # 种子知识点可能属于当前课程（教师备课中的草稿课也允许）；关联扩展
+        # 只能来自已发布课程，否则会把别人草稿课程的内容带进已发布课程。
         statement = statement.where(
-            KnowledgePoint.id.in_(scope_point_ids(session, scope))  # type: ignore[attr-defined]
+            KnowledgePoint.id.in_(scope_point_ids(session, scope)),  # type: ignore[attr-defined]
+            (Course.status == CourseStatus.PUBLISHED)
+            | (Course.course_uuid == scope.course_uuid),
         )
     return [tuple(row) for row in session.exec(statement).all()]
 
@@ -250,5 +245,4 @@ __all__ = [
     "scope_links",
     "scope_point_ids",
     "visible_chunk_ids",
-    "visible_course_uuids",
 ]

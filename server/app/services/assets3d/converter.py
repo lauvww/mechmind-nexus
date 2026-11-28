@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 import unicodedata
@@ -26,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.services.assets3d.manifest import build_manifest, write_manifest
+
+logger = logging.getLogger(__name__)
 
 # 三角面告警阈值：超过后 GLB 体积与首屏时间都会明显变差
 TRIANGLE_WARN = 150_000
@@ -408,9 +411,10 @@ class CadReader:
                 continue
         merged = Part(shape=compound, raw_name=path.stem, label=path.stem, color=None)
         merged.extra["merged_shapes"] = len(parts)
-        print(
-            f"  ℹ {path.name}：{len(parts)} 个匿名自由形状（无产品名）已合并为 1 个零件",
-            file=sys.stderr,
+        logger.info(
+            "%s：%d 个匿名自由形状（无产品名）已合并为 1 个零件",
+            path.name,
+            len(parts),
         )
         return [merged]
 

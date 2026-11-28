@@ -105,33 +105,11 @@ def init_db(seed_admin: bool = True) -> None:
         session.commit()
         logger.info("已创建种子管理员：%s", admin.email)
         if generated:
-            # 只在这里打印一次；之后无法再取回，需要重置请用 upsert_admin 或管理端。
+            # 只在这里打印一次；之后无法再取回，需要重置请由另一位管理员在管理端操作。
             logger.warning(
                 "未配置 MECHMIND_ADMIN_PASSWORD，已生成一次性密码：%s （请立即登录后修改）",
                 password,
             )
 
 
-def upsert_admin(email: str, password: str, username: str = "管理员") -> User:
-    """创建或更新一个管理员账号（CLI/测试使用）。"""
-    with Session(engine) as session:
-        user = session.exec(select(User).where(User.email == email.strip().lower())).first()
-        if user is None:
-            user = User(
-                email=email.strip().lower(),
-                username=username,
-                password_hash=hash_password(password),
-                role=UserRole.ADMIN,
-            )
-            session.add(user)
-        else:
-            user.password_hash = hash_password(password)
-            user.role = UserRole.ADMIN
-            user.is_active = True
-            session.add(user)
-        session.commit()
-        session.refresh(user)
-        return user
-
-
-__all__ = ["engine", "get_session", "init_db", "upsert_admin"]
+__all__ = ["engine", "get_session", "init_db"]

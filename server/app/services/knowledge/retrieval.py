@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from rank_bm25 import BM25Plus
+
+from app.services.llm.async_bridge import run_async
 from sqlmodel import Session, select
 
 from app.models import KnowledgeChunk
@@ -612,7 +614,7 @@ def _vector_rerank(
         return candidates
 
     texts = [query] + [candidate.text[:2000] for candidate in candidates]
-    vectors = _run_async(embed_texts(provider, texts))
+    vectors = run_async(embed_texts(provider, texts))
     if not vectors or len(vectors) != len(texts):
         return candidates
 
@@ -623,24 +625,6 @@ def _vector_rerank(
         semantic = max(0.0, _cosine(query_vector, vector))
         candidate.score = round(0.5 * candidate.score + 0.5 * semantic, 6)
     return candidates
-
-
-def _run_async(coro):  # noqa: ANN001, ANN202
-    """在同步函数里运行一个协程。
-
-    若当前线程已有运行中的事件循环（例如 SSE 生成器内部），
-    用新线程跑，避免 ``asyncio.run`` 报 "loop already running"。
-    """
-    import asyncio
-    import concurrent.futures
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
 
 
 # ---------------------------------------------------------------------------

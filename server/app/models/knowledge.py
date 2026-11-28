@@ -71,7 +71,7 @@ class KnowledgeChunk(SQLModel, table=True):
 
     __tablename__ = "mm_knowledge_chunk"
     __table_args__ = (
-        Index("ix_mm_chunk_content_hash", "content_hash"),
+        Index("ux_mm_chunk_content_hash", "content_hash", unique=True),
         Index("ix_mm_chunk_status", "status", "quality_status"),
         Index("ix_mm_chunk_type", "content_type"),
     )

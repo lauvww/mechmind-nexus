@@ -18,7 +18,7 @@ import logging
 import re
 from typing import Optional
 
-from sqlmodel import Session, func, select
+from sqlmodel import Session, select
 
 from app.models import (
     ChunkKnowledgePoint,
@@ -120,41 +120,9 @@ def query_for_point(session: Session, point: KnowledgePoint, scope_ids: Optional
     return f"{base} {extra}".strip()
 
 
-def point_has_corpus(
-    session: Session, point: KnowledgePoint, scope_ids: Optional[set[int]]
-) -> bool:
-    """范围内是否至少有一条关联内容。
-
-    只用于"内容存在但词面完全对不上（中文标题 + 英文正文）"的兜底：
-    内容仍是原文摘录，不引入任何新事实。
-    """
-    if not scope_ids:
-        return False
-    count = session.exec(
-        select(func.count())
-        .select_from(ChunkKnowledgePoint)
-        .where(ChunkKnowledgePoint.kp_id.in_(scope_ids))  # type: ignore[attr-defined]
-    ).one()
-    return bool(count)
-
-
 def load_point(session: Session, kp_id: int) -> Optional[KnowledgePoint]:
     """按 id 取知识点。"""
     return session.get(KnowledgePoint, kp_id)
-
-
-def related_point_ids(session: Session, point: KnowledgePoint) -> Optional[set[int]]:
-    """当前知识点 + 其同主题关联知识点，用于限定检索范围。
-
-    关联来自 ``mm_knowledge_point_relation``（``related`` / ``extension``，可跨课程），
-    这正是辅助资料跨课程复用的落点。没有关联时至少包含它自己。
-    """
-    if point.id is None:
-        return None
-    from app.services.knowledge.scope import related_point_ids as _related
-
-    ids = {int(point.id)} | _related(session, int(point.id))
-    return ids or None
 
 
 def build_prompt(
@@ -413,11 +381,14 @@ def run_resource_generation(
 
     try:
         timer = StepTimer()
-        scope_ids = related_point_ids(session, point)
+        # 种子只传当前知识点：for_points 内部会扩展一跳 related/extension。
+        # 之前先把 seed+related 再交进去，等于扩展了两跳，范围越滚越大。
+        seed_ids = {int(point.id)}
+        query_ids = scope_mod.expand_point_ids(session, seed_ids)
         candidates = retrieval.search(
             session,
-            scope_mod.for_points(course_uuid, scope_ids),
-            query_for_point(session, point, scope_ids),
+            scope_mod.for_points(course_uuid, seed_ids),
+            query_for_point(session, point, query_ids),
             top_k=6,
         )
         context, citations = retrieval.build_context(candidates)
@@ -426,15 +397,14 @@ def run_resource_generation(
             f"检索到 {len(candidates)} 条资料，命中 {len(citations)} 条引用",
             step_ms=timer.ms(),
         )
-        # 依据判定：正常走词面命中；模块级知识点若整组绑定了已索引资料，
-        # 则「范围内有分块」即可生成（内容仍是原文摘录，不引入新事实）。
-        if not retrieval.has_evidence(candidates) and not point_has_corpus(
-            session, point, scope_ids
-        ):
+        # 依据判定只有一条：检索信号通过，且确实形成了可引用的片段。
+        # 不再用「范围内有行就算有语料」的兜底——那会把无引用内容写进资源库，
+        # 违背「无依据不落库」的约定。
+        if not retrieval.has_evidence(candidates) or not citations:
             ctx.trace.emit_sync("refusal", "知识库中没有足够依据，拒绝生成资源")
             result = {
                 "refused": True,
-                "reason": "知识库中没有与该知识点相关的资料，请先上传资料并建立索引",
+                "reason": "知识库中没有与该知识点相关的可引用资料，请先上传资料并建立索引",
                 "degraded": False,
                 "citations": [],
                 "run_id": ctx.run_id,

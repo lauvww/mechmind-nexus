@@ -15,6 +15,7 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -45,8 +46,8 @@ from app.models import (
     UserRole,
 )
 from app.models.user import utcnow
-from app.services.knowledge import retrieval, vector_index
 from app.services.knowledge import ingestion
+from app.services.knowledge.cache import invalidate_retrieval
 
 logger = logging.getLogger(__name__)
 
@@ -313,14 +314,12 @@ def _chunk_counts(session: Session, kp_ids: list[int]) -> dict[int, int]:
     """知识点 → 关联知识内容条数。"""
     if not kp_ids:
         return {}
-    counts: dict[int, int] = {}
-    for kp_id in session.exec(
-        select(ChunkKnowledgePoint.kp_id).where(
-            ChunkKnowledgePoint.kp_id.in_(kp_ids)  # type: ignore[attr-defined]
-        )
-    ).all():
-        counts[int(kp_id)] = counts.get(int(kp_id), 0) + 1
-    return counts
+    rows = session.exec(
+        select(ChunkKnowledgePoint.kp_id, func.count())
+        .where(ChunkKnowledgePoint.kp_id.in_(kp_ids))  # type: ignore[attr-defined]
+        .group_by(ChunkKnowledgePoint.kp_id)
+    ).all()
+    return {int(kp_id): int(count) for kp_id, count in rows}
 
 
 @router.patch("/courses/{course_uuid}", summary="更新课程")
@@ -342,6 +341,9 @@ def update_course(
     session.add(course)
     session.commit()
     session.refresh(course)
+    # 课程状态/名称决定全局检索的可见集合与引用里的课程名，必须同时清
+    # BM25 与向量矩阵两份缓存；只清一份会出现"下架后仍能检索到"。
+    invalidate_retrieval()
     return course_payload(course)
 
 
@@ -436,8 +438,7 @@ def delete_course(
     session.commit()
     # 分块是批量删的，绕过了 ingestion 的缓存失效入口：
     # 不在这里清，删除后同一进程仍能检索到已删课程的内容。
-    retrieval.invalidate_cache()
-    vector_index.invalidate_cache()
+    invalidate_retrieval()
     return {"deleted": uuid}
 
 
@@ -577,7 +578,8 @@ def update_point(
         session.rollback()
         raise HTTPException(status_code=409, detail="知识点编码已存在") from None
     session.refresh(point)
-    retrieval.invalidate_cache()
+    # 知识点状态决定它是否进入检索范围，向量矩阵也必须跟着失效。
+    invalidate_retrieval()
     return point_payload(point)
 
 
@@ -605,8 +607,7 @@ def delete_point(
         session.delete(relation)
     session.delete(point)
     session.commit()
-    retrieval.invalidate_cache()
-    vector_index.invalidate_cache()
+    invalidate_retrieval()
     return {"deleted": point_id, "removed_chunk_links": removed_links}
 
 
@@ -621,8 +622,13 @@ def list_point_relations(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """列出与某知识点有关的关联（前置有方向，相关/拓展无向）。"""
+    """列出与某知识点有关的关联（前置有方向，相关/拓展无向）。
+
+    源知识点所在课程必须对当前用户可见；返回的其它知识点也要逐个做可见性
+    判断，避免学生通过连续 id 枚举出草稿课程的章节标题。
+    """
     point = _get_point_or_404(session, point_id)
+    ensure_can_view(user, _course_of_point(session, point))
     rows = list(
         session.exec(
             select(KnowledgePointRelation).where(
@@ -643,6 +649,26 @@ def list_point_relations(
         ).all()
         if row.id is not None
     }
+    visible_points: dict[int, KnowledgePoint] = {}
+    for kp_id, row in points.items():
+        course = session.get(Course, row.course_id)
+        if course is not None and can_edit(user, course):
+            visible_points[kp_id] = row
+            continue
+        if course is None:
+            continue
+        try:
+            ensure_can_view(user, course)
+        except HTTPException:
+            continue
+        visible_points[kp_id] = row
+    rows = [
+        row
+        for row in rows
+        if (row.target_kp_id if row.source_kp_id == point_id else row.source_kp_id)
+        in visible_points
+    ]
+    points = visible_points
     return {
         "count": len(rows),
         "relations": [
@@ -690,6 +716,11 @@ def create_point_relation(
     target = session.get(KnowledgePoint, payload.target_kp_id)
     if target is None:
         raise HTTPException(status_code=422, detail="目标知识点不存在")
+    target_course = _course_of_point(session, target)
+    # 已发布的跨课程知识点任何人都可以关联；草稿知识点只有该课程的负责人
+    # 能关联。否则教师可以把别人的草稿章节挂进自己的课，变相公开备课内容。
+    if target_course.status != CourseStatus.PUBLISHED or target.status != PointStatus.PUBLISHED:
+        ensure_can_edit(user, target_course)
 
     source_id, target_id = int(point_id), int(payload.target_kp_id)
     if payload.relation_type in ("related", "extension"):
@@ -715,6 +746,8 @@ def create_point_relation(
     session.add(relation)
     session.commit()
     session.refresh(relation)
+    # 知识点范围会按关系扩展，关系变化必须让两份检索缓存失效。
+    invalidate_retrieval()
     return {
         "id": relation.id,
         "source_kp_id": relation.source_kp_id,
@@ -734,12 +767,20 @@ def delete_point_relation(
     relation = session.get(KnowledgePointRelation, relation_id)
     if relation is None:
         raise HTTPException(status_code=404, detail="关联不存在")
-    point = session.get(KnowledgePoint, relation.source_kp_id)
-    if point is None:
+    endpoints: list[KnowledgePoint] = []
+    for kp_id in (relation.source_kp_id, relation.target_kp_id):
+        point = session.get(KnowledgePoint, kp_id)
+        if point is not None:
+            endpoints.append(point)
+    if not endpoints:
         raise HTTPException(status_code=404, detail="知识点不存在")
-    ensure_can_edit(user, _course_of_point(session, point))
+    # 无向关系在写入时被归一化成 (小 id, 大 id)，创建者可能不是 source。
+    # 只要当前用户能编辑任意一端，就允许解除这条关联。
+    if not any(can_edit(user, _course_of_point(session, point)) for point in endpoints):
+        raise HTTPException(status_code=403, detail="只有课程创建者或管理员可以编辑")
     session.delete(relation)
     session.commit()
+    invalidate_retrieval()
     return {"deleted": relation_id}
 
 

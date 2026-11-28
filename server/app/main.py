@@ -49,6 +49,17 @@ def on_startup() -> None:
     """建表 + 种子管理员（幂等，可反复重启）。"""
     logger.info("正在初始化 SQLite 数据库：%s", settings.db_file)
     init_db()
+    # 单进程部署：启动时不存在仍在执行的 Agent 线程，遗留的 running 都是
+    # 上次崩溃/强杀留下的，必须收尾，否则台账永远停在运行中。
+    from sqlmodel import Session
+
+    from app.db import engine
+    from app.services.agents.runtime import recover_stale_runs
+
+    with Session(engine) as session:
+        recovered = recover_stale_runs(session)
+    if recovered:
+        logger.warning("已收尾 %d 条上次未完成的运行记录", recovered)
     logger.info("服务启动完成，监听 /api 与 /api/v1/mechmind")
 
 

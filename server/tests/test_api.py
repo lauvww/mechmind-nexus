@@ -725,7 +725,7 @@ def test_assets3d_crud(client: TestClient, teacher_headers, course, point):
             "course_uuid": course.course_uuid,
             "kp_id": point.id,
             "name": "六轴机械臂",
-            "glb_path": "models/robot.glb",
+            "glb_path": "",
             "manifest": {"nodes": ["base", "link1"], "scale": 1.0},
             "hotspots": [{"node": "base", "label": "基座", "position": [0, 0, 0]}],
             "status": "published",
@@ -934,10 +934,14 @@ def test_assets3d_accepts_uploaded_media_uuid(
     assert any(item["id"] == asset["id"] for item in listing["assets"])
 
 
-def test_assets3d_allows_external_url(
+def test_assets3d_rejects_external_url(
     client: TestClient, teacher_headers, course
 ):
-    """非 uuid 形式（外部 CDN 地址）不做媒体库校验，直接放行。"""
+    """glb_path 只接受本系统上传的 GLB 媒体，外部 URL 一律拒绝。
+
+    运行时不再允许任意地址进模型路径：既避免 SSRF/失效链接，也避免把
+    任意外链当作课程资产发布。
+    """
     response = client.post(
         "/api/v1/mechmind/assets3d",
         json={
@@ -947,7 +951,7 @@ def test_assets3d_allows_external_url(
         },
         headers=teacher_headers,
     )
-    assert response.status_code == 200
+    assert response.status_code == 422
 
 
 def test_admin_cannot_demote_self(client: TestClient, admin_headers, admin_token):

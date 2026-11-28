@@ -110,23 +110,25 @@ def payload(asset: Asset3D, user: Optional[User] = None) -> dict:
     }
 
 
-def _validate_glb(session: Session, glb_path: str) -> None:
-    """校验 ``glb_path`` 指向一个真实存在的媒体文件（若不是 UUID 则原样放行）。
+def _validate_glb(session: Session, glb_path: str, user: User) -> None:
+    """校验 ``glb_path`` 是本用户上传的 GLB 媒体。
 
-    约定：``glb_path`` 填 ``MediaFile.media_uuid``（前端据此拼 ``/api/media/{uuid}``）。
-    允许填任意非 UUID 字符串是为了兼容外部 CDN 地址；但如果是 UUID 形式，
-    必须能在媒体库查到，避免存了指向不存在文件的悬空引用。
+    ``glb_path`` 只接受 ``MediaFile.media_uuid``：外部 URL 不进入运行时，
+    避免把任意地址塞进模型路径。引用别人的媒体同样拒绝——教师能看到
+    全部媒体列表，但只有上传者本人或管理员能把它发布成课程资产。
     """
     if not glb_path:
         return
-    looks_like_uuid = glb_path.startswith("media_") or (
-        len(glb_path) >= 24 and "-" not in glb_path and "/" not in glb_path
-    )
-    if not looks_like_uuid:
-        return
     media = session.exec(select(MediaFile).where(MediaFile.media_uuid == glb_path)).first()
     if media is None:
-        raise HTTPException(status_code=422, detail=f"GLB 媒体不存在：{glb_path}")
+        raise HTTPException(
+            status_code=422,
+            detail="glb_path 必须是已上传的 GLB 媒体（media_uuid）",
+        )
+    if media.mime != "model/gltf-binary" and not media.filename.lower().endswith(".glb"):
+        raise HTTPException(status_code=422, detail="该媒体不是 GLB 模型")
+    if user.role != UserRole.ADMIN and media.uploader_id != user.id:
+        raise HTTPException(status_code=403, detail="不能引用其他用户上传的模型文件")
 
 
 def _validate_category(session: Session, category_id: Optional[int]) -> None:
@@ -258,6 +260,8 @@ async def convert_cad(
     if suffix not in SUPPORTED_SUFFIXES:
         raise HTTPException(status_code=422, detail="只支持 .step / .stp / .iges / .igs / .stl 文件")
 
+    if file.size is not None and file.size > MAX_CAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 80MB 限制")
     data = await file.read()
     if not data:
         raise HTTPException(status_code=422, detail="文件为空")
@@ -327,7 +331,7 @@ def create_asset(
             raise HTTPException(status_code=403, detail="只有教师或管理员可以创建 3D 资源")
     _validate_kp(session, body.kp_id, body.course_uuid)
     _validate_category(session, body.category_id)
-    _validate_glb(session, body.glb_path)
+    _validate_glb(session, body.glb_path, user)
 
     asset = Asset3D(
         course_uuid=body.course_uuid,
@@ -398,7 +402,7 @@ def update_asset(
     if "category_id" in data:
         _validate_category(session, data["category_id"])
     if data.get("glb_path"):
-        _validate_glb(session, data["glb_path"])
+        _validate_glb(session, data["glb_path"], user)
     for field, value in data.items():
         setattr(asset, field, value)
     asset.updated_at = utcnow()

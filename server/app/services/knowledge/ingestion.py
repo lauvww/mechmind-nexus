@@ -29,6 +29,7 @@ from app.models import (
 )
 from app.models.user import utcnow
 from app.services.knowledge import retrieval
+from app.services.knowledge.cache import invalidate_retrieval
 from app.services.knowledge import scope as scope_mod
 
 logger = logging.getLogger(__name__)
@@ -345,7 +346,7 @@ def create_chunk(
         session.commit()
         session.refresh(row)
     # 新增内容必须让检索缓存失效，否则同一进程里的下一次检索看不到它
-    retrieval.invalidate_cache()
+    invalidate_retrieval()
     return row, True
 
 
@@ -399,7 +400,7 @@ def import_text(
             reused_count += 1
     if commit:
         session.commit()
-    retrieval.invalidate_cache()
+    invalidate_retrieval()
     return {
         "course_uuid": course_uuid,
         "chunks": len(pieces),
@@ -407,17 +408,6 @@ def import_text(
         "reused": reused_count,
         "chunk_ids": chunk_ids,
     }
-
-
-def delete_chunk(session: Session, chunk_id: int) -> bool:
-    """删除一条知识内容（关联与向量由外键级联清理）。"""
-    row = session.get(KnowledgeChunk, chunk_id)
-    if row is None:
-        return False
-    session.delete(row)
-    session.commit()
-    retrieval.invalidate_cache()
-    return True
 
 
 def delete_kp_links(session: Session, kp_id: int) -> int:
@@ -537,7 +527,6 @@ __all__ = [
     "course_index_state",
     "create_chunk",
     "current_index",
-    "delete_chunk",
     "delete_kp_links",
     "import_text",
     "insert_chunk_row",

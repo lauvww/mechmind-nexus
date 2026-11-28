@@ -43,7 +43,6 @@ MAX_TOKENS = 512
 # 模型自带的特殊 token（tokenizer.json 的 post_processor 自动加 BOS/EOS）
 # 注意：**不要**用这个 pad_id 手工补齐 batch——这份 quint8 导出的 attention_mask
 # 挡不住 pad 位置的激活，补齐会污染 CLS 向量（详见 encode() 的说明）。
-_PAD_ID = 179935
 
 
 class EmbeddingUnavailable(RuntimeError):

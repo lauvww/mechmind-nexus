@@ -21,17 +21,19 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlmodel import Session, select
 
-from app.core.deps import ensure_can_edit, ensure_can_view, get_course_or_404
+from app.core.deps import can_edit, ensure_can_edit, ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
 from app.db import get_session
 from app.models import (
     ChunkKnowledgePoint,
+    Course,
     KnowledgeChunk,
     KnowledgePoint,
     User,
 )
 from app.models.user import utcnow
 from app.services.knowledge import ingestion, retrieval, scope
+from app.services.knowledge.cache import invalidate_retrieval
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +184,7 @@ def rebuild_index(
     ensure_can_edit(user, course)
 
     state = ingestion.course_index_state(session, course.course_uuid)
-    retrieval.invalidate_cache()
+    invalidate_retrieval()
 
     from app.services.knowledge import embedding
 
@@ -363,8 +365,9 @@ def _store_chunks(
         commit=True,
     )
     # BM25 是进程内索引，内容落库即生效：清缓存后下一次检索自然重建。
-    # 向量由 scripts/ops/cli.py index-build 独立增量构建。
-    retrieval.invalidate_cache()
+    # 向量由 scripts/ops/cli.py index-build 独立增量构建；这里一并清掉
+    # 向量矩阵缓存，避免旧矩阵与新内容混用。
+    invalidate_retrieval()
 
     rows = session.exec(
         select(KnowledgeChunk).where(KnowledgeChunk.id.in_(result["chunk_ids"]))  # type: ignore[attr-defined]
@@ -450,7 +453,10 @@ def upload_chunks(
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
 
-    raw = file.file.read()
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 20MB 限制")
+    # 多读 1 字节用于判断越界，避免把超大文件整个读进内存。
+    raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="文件超过 20MB 限制")
     if not raw:
@@ -490,17 +496,7 @@ def update_chunk(
         raise HTTPException(status_code=404, detail="知识内容不存在")
 
     links = _links_for(session, [chunk_id]).get(chunk_id, [])
-    if not links:
-        raise HTTPException(status_code=409, detail="该内容没有关联知识点，无法判定权限")
-    first_point = session.get(KnowledgePoint, links[0]["kp_id"])
-    if first_point is None:
-        raise HTTPException(status_code=409, detail="关联的知识点已不存在")
-    from app.models import Course
-
-    course = session.get(Course, first_point.course_id)
-    if course is None:
-        raise HTTPException(status_code=404, detail="课程不存在")
-    ensure_can_edit(user, course)
+    _ensure_can_edit_links(session, links, user)
 
     data = payload.model_dump(exclude_unset=True)
     for field in ("title", "content", "content_type", "quality_status", "status"):
@@ -531,7 +527,7 @@ def update_chunk(
     row.updated_at = utcnow()
 
     if "kp_ids" in data and data["kp_ids"] is not None:
-        wanted = _validate_kp_ids(session, int(course.id), list(data["kp_ids"]))
+        wanted = set(_validate_kp_ids_editable(session, list(data["kp_ids"]), user))
         for link in session.exec(
             select(ChunkKnowledgePoint).where(ChunkKnowledgePoint.chunk_id == chunk_id)
         ).all():
@@ -556,8 +552,63 @@ def update_chunk(
     session.add(row)
     session.commit()
     session.refresh(row)
-    retrieval.invalidate_cache()
-    return chunk_payload(row, [item["kp_id"] for item in links])
+    invalidate_retrieval()
+    fresh_links = _links_for(session, [chunk_id]).get(chunk_id, [])
+    return chunk_payload(row, [item["kp_id"] for item in fresh_links])
+
+
+def _ensure_can_edit_links(
+    session: Session, links: list[dict], user: User
+) -> set[int]:
+    """内容被多门课复用时，必须能编辑**所有**关联课程才允许修改。
+
+    内容表没有"归属课程"字段：一段正文可以同时挂在多门课的知识点上。
+    只按第一条关联判权限，会让任课教师改掉别的课程正在用的正文。
+    返回关联课程 id 集合，供新增关联时的校验使用。
+    """
+    course_ids: set[int] = set()
+    for link in links:
+        point = session.get(KnowledgePoint, link["kp_id"])
+        if point is None or point.id is None:
+            continue
+        course_ids.add(int(point.course_id))
+    if not course_ids:
+        raise HTTPException(status_code=409, detail="该内容没有关联知识点，无法判定权限")
+    for course_id in sorted(course_ids):
+        course = session.get(Course, course_id)
+        if course is None:
+            raise HTTPException(status_code=409, detail="关联的课程已不存在")
+        ensure_can_edit(user, course)
+    return course_ids
+
+
+def _validate_kp_ids_editable(
+    session: Session, kp_ids: list[int], user: User
+) -> list[int]:
+    """新关联的知识点：必须存在，且其课程当前用户可编辑。"""
+    unique = list(dict.fromkeys(int(kp) for kp in kp_ids))
+    if not unique:
+        raise HTTPException(status_code=422, detail="请至少选择一个知识点")
+    points = {
+        int(row.id): row
+        for row in session.exec(
+            select(KnowledgePoint).where(KnowledgePoint.id.in_(unique))  # type: ignore[attr-defined]
+        ).all()
+        if row.id is not None
+    }
+    missing = [kp for kp in unique if kp not in points]
+    if missing:
+        raise HTTPException(status_code=422, detail=f"知识点不存在：{missing}")
+    for kp_id in unique:
+        course = session.get(Course, points[kp_id].course_id)
+        if course is None:
+            raise HTTPException(status_code=422, detail=f"知识点 {kp_id} 的课程不存在")
+        if not can_edit(user, course):
+            raise HTTPException(
+                status_code=403,
+                detail=f"不能关联到无权编辑的课程：{course.name}",
+            )
+    return unique
 
 
 @router.delete("/knowledge/chunks/{chunk_id}", summary="删除知识内容")
@@ -571,24 +622,14 @@ def delete_chunk(
     if row is None:
         raise HTTPException(status_code=404, detail="知识内容不存在")
     links = _links_for(session, [chunk_id]).get(chunk_id, [])
-    if not links:
-        raise HTTPException(status_code=409, detail="该内容没有关联知识点，无法判定权限")
-    point = session.get(KnowledgePoint, links[0]["kp_id"])
-    if point is None:
-        raise HTTPException(status_code=409, detail="关联的知识点已不存在")
-    from app.models import Course
-
-    course = session.get(Course, point.course_id)
-    if course is None:
-        raise HTTPException(status_code=404, detail="课程不存在")
-    ensure_can_edit(user, course)
+    _ensure_can_edit_links(session, links, user)
 
     from app.services.knowledge import vector_index
 
     vector_index.delete_vectors(session, [chunk_id])
     session.delete(row)
     session.commit()
-    retrieval.invalidate_cache()
+    invalidate_retrieval()
     return {"deleted": chunk_id}
 
 

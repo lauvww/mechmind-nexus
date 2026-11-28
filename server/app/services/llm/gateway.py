@@ -53,7 +53,6 @@ _ENV_DEFAULT_MODELS = {
 }
 
 # OpenAI 官方默认 base_url；其余兼容服务必须显式配置。
-_OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
 
 class NoProviderConfigured(RuntimeError):

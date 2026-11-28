@@ -38,7 +38,6 @@ from app.services.knowledge import scope as scope_mod
 logger = logging.getLogger(__name__)
 
 # 每批写库的行数（与编码批大小解耦：写库用 executemany 更划算）
-WRITE_BATCH = 256
 # 进度日志间隔
 PROGRESS_EVERY = 500
 # 模型版本：与 MODEL_NAME 一起构成唯一键；换模型/换导出时改这里即可并存旧向量

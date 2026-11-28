@@ -116,6 +116,10 @@ async def upload_media(
     if not (mime.startswith(_ALLOWED_PREFIXES) or mime in _ALLOWED_EXACT):
         raise HTTPException(status_code=415, detail=f"不支持的文件类型：{mime}")
 
+    # 先看 UploadFile.size（Starlette 在解析 multipart 时已统计），
+    # 不要先 read() 到内存再拒绝——那等于限制完全没起作用。
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 50MB 限制")
     data = await file.read()
     if not data:
         raise HTTPException(status_code=422, detail="文件为空")
@@ -174,16 +178,28 @@ def _referenced_by_asset(session: Session, media_uuid: str) -> bool:
 
 
 def _is_public_asset(session: Session, media_uuid: str) -> bool:
-    """该媒体是否被"已发布"的 3D 资产引用（学生需要能看课程模型）。"""
-    from app.models import Asset3D  # 局部导入，避免循环依赖
+    """该媒体是否被学生可见的 3D 资产引用。
 
-    row = session.exec(
+    资产自身 published 不够：资产挂在草稿/归档课程下时，详情接口已经
+    404，媒体下载也必须一起挡住，否则拿到 uuid 就能绕过课程可见性。
+    """
+    from app.models import Asset3D, Course, CourseStatus
+
+    rows = session.exec(
         select(Asset3D).where(
             Asset3D.glb_path == media_uuid,
             Asset3D.status == "published",
         )
-    ).first()
-    return row is not None
+    ).all()
+    for row in rows:
+        if not row.course_uuid:
+            return True
+        course = session.exec(
+            select(Course).where(Course.course_uuid == row.course_uuid)
+        ).first()
+        if course is not None and course.status == CourseStatus.PUBLISHED:
+            return True
+    return False
 
 
 @router.get("/media/{media_uuid}", summary="下载/预览文件")

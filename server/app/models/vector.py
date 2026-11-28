@@ -17,7 +17,16 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, LargeBinary, String
+from sqlalchemy import (
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+)
 from sqlmodel import Field, SQLModel
 
 from app.models.user import utcnow
@@ -28,6 +37,9 @@ class ChunkVector(SQLModel, table=True):
 
     __tablename__ = "mm_chunk_vector"
     __table_args__ = (
+        UniqueConstraint(
+            "chunk_id", "model_name", "model_version", name="ux_mm_chunk_vector"
+        ),
         Index("ix_mm_chunk_vector_model", "model_name", "model_version"),
         Index("ix_mm_chunk_vector_chunk", "chunk_id"),
     )

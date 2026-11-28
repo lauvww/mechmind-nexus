@@ -433,6 +433,22 @@ def run_path_generation(
         assert plan is not None
         ctx.trace.emit_sync("validation", f"路径校验通过，共 {len(plan['steps'])} 步")
 
+        # 归档、建路径、写步骤放在同一个事务里：任何一步失败都不能留下
+        # 一条 total_steps=0 的 active 路径，也不能出现两条 active。
+        others = list(
+            session.exec(
+                select(LearningPath).where(
+                    LearningPath.user_id == user_id,
+                    LearningPath.course_uuid == course_uuid,
+                    LearningPath.status == "active",
+                )
+            ).all()
+        )
+        for other in others:
+            other.status = "archived"
+            other.updated_at = utcnow()
+            session.add(other)
+
         path = LearningPath(
             user_id=user_id,
             course_uuid=course_uuid,
@@ -445,25 +461,7 @@ def run_path_generation(
             updated_at=utcnow(),
         )
         session.add(path)
-        session.commit()
-        session.refresh(path)
-
-        # 旧路径归档，保证 /paths/current 唯一
-        others = list(
-            session.exec(
-                select(LearningPath).where(
-                    LearningPath.user_id == user_id,
-                    LearningPath.course_uuid == course_uuid,
-                    LearningPath.id != path.id,
-                    LearningPath.status == "active",
-                )
-            ).all()
-        )
-        for other in others:
-            other.status = "archived"
-            other.updated_at = utcnow()
-            session.add(other)
-        session.commit()
+        session.flush()  # 拿到自增 id，供步骤外键使用；不提交
 
         step_rows: list[LearningPathStep] = []
         for order, step in enumerate(plan["steps"], start=1):
@@ -480,6 +478,7 @@ def run_path_generation(
             session.add(row)
             step_rows.append(row)
         session.commit()
+        session.refresh(path)
         for row in step_rows:
             session.refresh(row)
 

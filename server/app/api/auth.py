@@ -316,7 +316,7 @@ def update_user(
     user = session.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
-    if payload.role is not None and payload.role != UserRole.ADMIN:
+    if payload.role is not None and payload.role != user.role:
         admin_count = len(
             session.exec(select(User).where(User.role == UserRole.ADMIN)).all()
         )
@@ -325,6 +325,7 @@ def update_user(
             raise HTTPException(status_code=400, detail="不能修改自己的角色，请让另一位管理员操作")
         if user.role == UserRole.ADMIN and admin_count <= 1:
             raise HTTPException(status_code=400, detail="不能降级最后一个管理员，否则将无法登录后台")
+        # 这里不再排除 ADMIN：管理员可以把教师提升为管理员。
         user.role = payload.role
     if payload.is_active is not None:
         if user.id == admin.id and not payload.is_active:

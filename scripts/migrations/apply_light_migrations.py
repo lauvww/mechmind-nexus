@@ -85,6 +85,10 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
         "用户名大小写不敏感唯一索引",
         [],  # 特殊迁移，见 _apply_index_migration
     ),
+    10: ("学习路径 active 唯一索引", []),
+    11: ("知识内容哈希唯一索引", []),
+    12: ("向量 (chunk, model, version) 唯一索引", []),
+    13: ("删除已废弃的画像对话表", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -171,6 +175,72 @@ def _apply_index_migration(conn, version: int, name: str) -> list[str]:
     return changed
 
 
+def _index_columns(conn, table: str, index: str) -> list[str]:
+    rows = conn.exec_driver_sql(f"PRAGMA index_info({index})").fetchall()
+    return [str(row[2]) for row in rows]
+
+
+def _has_unique_index(conn, table: str, columns: list[str]) -> bool:
+    index_rows = conn.exec_driver_sql(f"PRAGMA index_list({table})").fetchall()
+    for row in index_rows:
+        name, unique = str(row[1]), int(row[2])
+        if not unique or name.startswith("sqlite_autoindex"):
+            # autoindex 也要看：迁移脚本建的命名约束在 SQLite 里就是 autoindex。
+            if not unique:
+                continue
+        if _index_columns(conn, table, name) == columns:
+            return True
+    return False
+
+
+def _apply_unique_index_migration(conn, version: int, name: str) -> list[str]:
+    """补齐模型里声明、但旧库可能缺失的唯一索引。"""
+    changed: list[str] = []
+    if version == 10:
+        duplicates = conn.exec_driver_sql(
+            "SELECT user_id, course_uuid, COUNT(*) AS n FROM mm_learning_path "
+            "WHERE status='active' GROUP BY user_id, course_uuid HAVING n > 1 LIMIT 5"
+        ).fetchall()
+        if duplicates:
+            sample = "，".join(f"user={r[0]} course={r[1]}×{r[2]}" for r in duplicates)
+            raise RuntimeError(f"存在多条 active 路径，无法建立唯一索引：{sample}")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_path_active "
+            "ON mm_learning_path(user_id, course_uuid) WHERE status='active'"
+        )
+        changed.append("ux_mm_path_active")
+    elif version == 11:
+        duplicates = conn.exec_driver_sql(
+            "SELECT content_hash, COUNT(*) AS n FROM mm_knowledge_chunk "
+            "GROUP BY content_hash HAVING n > 1 LIMIT 5"
+        ).fetchall()
+        if duplicates:
+            sample = "，".join(f"{str(r[0])[:12]}…×{r[1]}" for r in duplicates)
+            raise RuntimeError(f"存在重复正文哈希，无法建立唯一索引：{sample}")
+        conn.exec_driver_sql("DROP INDEX IF EXISTS ix_mm_chunk_content_hash")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_chunk_content_hash "
+            "ON mm_knowledge_chunk(content_hash)"
+        )
+        changed.append("ux_mm_chunk_content_hash")
+    elif version == 12:
+        if not _has_unique_index(conn, "mm_chunk_vector", ["chunk_id", "model_name", "model_version"]):
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_chunk_vector "
+                "ON mm_chunk_vector(chunk_id, model_name, model_version)"
+            )
+            changed.append("ux_mm_chunk_vector")
+    elif version == 13:
+        table = conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='mm_profile_message'"
+        ).fetchone()
+        if table is not None:
+            conn.exec_driver_sql("DROP TABLE mm_profile_message")
+            changed.append("drop mm_profile_message")
+    _record(conn, version, name)
+    return changed
+
+
 def apply_migrations() -> int:
     from app.db import engine
 
@@ -190,6 +260,8 @@ def apply_migrations() -> int:
             with engine.begin() as conn:
                 if version == 9:
                     changed = _apply_index_migration(conn, version, name)
+                elif version in (10, 11, 12, 13):
+                    changed = _apply_unique_index_migration(conn, version, name)
                 else:
                     changed = _apply_column_migration(conn, version, name, columns)
         except Exception as exc:  # noqa: BLE001 - 逐条报告，后续可重跑

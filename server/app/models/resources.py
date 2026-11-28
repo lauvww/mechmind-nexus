@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, JSON, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, JSON, Text, text
 from sqlmodel import Field, SQLModel
 
 from app.models.user import utcnow
@@ -83,6 +83,15 @@ class LearningPath(SQLModel, table=True):
     __table_args__ = (
         Index("ix_mm_path_user_course", "user_id", "course_uuid"),
         Index("ix_mm_path_status", "status"),
+        # 同一用户在同一课程下只能有一条 active 路径：归档与新插入必须在
+        # 同一个事务里完成，数据库这一层再兜一次底。
+        Index(
+            "ux_mm_path_active",
+            "user_id",
+            "course_uuid",
+            unique=True,
+            sqlite_where=text("status = 'active'"),
+        ),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)

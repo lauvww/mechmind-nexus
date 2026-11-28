@@ -200,13 +200,16 @@ async def _events(
             "profile_pending": pending,
         }
     except GeneratorExit:
-        finish_run(
-            session,
-            ctx.run,
-            status="cancelled",
-            trace=ctx.trace.events,
-            error="客户端断开连接",
-        )
+        # 回答已经成功落库后，浏览器可能在等画像抽取时断开；此时不能再把
+        # succeeded 覆盖成 cancelled，否则历史里答案会丢失。
+        if ctx.run.status == "running":
+            finish_run(
+                session,
+                ctx.run,
+                status="cancelled",
+                trace=ctx.trace.events,
+                error="客户端断开连接",
+            )
         raise
     except Exception as exc:  # pragma: no cover
         logger.exception("学习助手执行失败")

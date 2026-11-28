@@ -445,8 +445,9 @@ def run_assessment(
                     "last_score": record.last_score,
                 }
             )
-        session.commit()
 
+        # 掌握度与作答记录必须同一个事务：先提交掌握度、再插 attempt 的写法
+        # 在第二步失败时会留下"掌握度涨了但没有作答记录"的脏数据。
         # 掌握度变化表要显示知识点名称，不能把内部 id 直接给用户。
         point_rows = session.exec(
             select(KnowledgePoint).where(KnowledgePoint.id.in_([c["kp_id"] for c in mastery_changes]))  # type: ignore[attr-defined]

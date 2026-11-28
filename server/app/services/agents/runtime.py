@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.models import AgentRun
 from app.models.user import utcnow
@@ -75,7 +75,13 @@ def finish_run(
     trace: Optional[list] = None,
     error: Optional[str] = None,
 ) -> AgentRun:
-    """结束运行：写状态、输出、引用、trace 与结束时间。"""
+    """结束运行：写状态、输出、引用、trace 与结束时间。
+
+    ``cancelled`` 不能覆盖已经写入的终态：流式回答往往在 ``succeeded``
+    落库之后才收到客户端断连，此时 ``GeneratorExit`` 不能再把答案清掉。
+    """
+    if status == "cancelled" and run.status != "running":
+        return run
     run.status = status
     run.output = output or {}
     run.citations = citations or []
@@ -86,6 +92,23 @@ def finish_run(
     session.commit()
     session.refresh(run)
     return run
+
+
+def recover_stale_runs(session: Session) -> int:
+    """把上次进程遗留的 ``running`` 记录收尾。
+
+    单进程部署下，进程启动时不存在仍在执行的线程；这些行只可能是崩溃或
+    被强杀留下的。标成 ``failed`` 并写结束时间，避免台账永远停在 running。
+    """
+    rows = list(session.exec(select(AgentRun).where(AgentRun.status == "running")).all())
+    for run in rows:
+        run.status = "failed"
+        run.error = "进程重启，运行未完成"
+        run.finished_at = utcnow()
+        session.add(run)
+    if rows:
+        session.commit()
+    return len(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -231,16 +254,8 @@ def profile_summary(dimensions: dict, confidence: dict) -> str:
     return "\n".join(lines)
 
 
-SAFETY_RULES = (
-    "严格依据【参考资料】作答，不得编造资料之外的公式、数据、标准号或结论。\n"
-    "如果参考资料不足以支撑回答，必须明确说明无法回答。\n"
-    "所有结论必须能对应到参考资料的编号 [1]、[2]……。"
-)
-
-
 __all__ = [
     "RunContext",
-    "SAFETY_RULES",
     "StepTimer",
     "TraceRecorder",
     "begin",
