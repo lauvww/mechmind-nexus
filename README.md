@@ -9,6 +9,7 @@ mechmind-nexus/
 ├── server/     FastAPI 单体后端（SQLite + SQLModel）
 ├── web/        Vue 3 + TypeScript + Element Plus 前端
 ├── assets3d/   3D 资产（GLB 模型 + manifest）
+├── models/     本地向量模型（git 忽略）
 ├── scripts/    dev 不入库；ops 与 migrations 入库
 └── docx/       项目文档（技术方案真相源）
 ```

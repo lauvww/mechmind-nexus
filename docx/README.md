@@ -80,6 +80,7 @@ mechmind-nexus/
 │   └── requirements.txt
 ├── web/                  Vue 3 + Element Plus + Vite
 ├── assets3d/             GLB 模型与 manifest
+├── models/               本地向量模型（git 忽略）
 ├── scripts/              dev 不入库；ops 与 migrations 入库
 └── docx/                 技术方案、部署、语料、决策
 ```

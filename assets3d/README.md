@@ -55,9 +55,8 @@ assets3d/
 转换能力在 `server/app/services/assets3d/converter.py`（OCP + trimesh，已列入
 `server/requirements.txt`，延迟导入）。两条入口：
 
-- **教师上传**：`POST /api/v1/mechmind/assets3d/convert`，返回 `media.media_uuid` 与
-  `manifest`，前端直接填入编辑器。
-- **批量转换**：
+教师上传走 `POST /api/v1/mechmind/assets3d/convert`，返回 `media.media_uuid` 与 `manifest`，
+前端直接填入编辑器。批量转换用脚本：
 
 ```bash
 # 单文件

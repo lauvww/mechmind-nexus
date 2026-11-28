@@ -59,7 +59,7 @@ npm run build      # 产出 web/dist，由 FastAPI 托管
 | `MECHMIND_UPLOAD_DIR` | 上传目录，默认 `server/data/uploads` |
 | `MECHMIND_ADMIN_EMAIL` / `MECHMIND_ADMIN_PASSWORD` | 首次启动创建的管理员；口令留空时生成一次性随机密码并打印 |
 | `MECHMIND_EMBEDDING_ENABLED` | 本地向量检索开关，默认 `true`；`false` 退回纯 BM25 |
-| `MECHMIND_EMBEDDING_MODEL_DIR` | 模型目录，默认 `models/granite-embedding-97m-multilingual-r2` |
+| `MECHMIND_EMBEDDING_MODEL_DIR` | 模型目录，默认 `../models/granite-embedding-97m-multilingual-r2`（相对 `server/` 解析） |
 | `MECHMIND_LLM_BASE_URL` / `_API_KEY` / `_MODEL_*` | LLM 兜底配置；生产建议在管理端加密入库 |
 
 无任何 LLM 配置时进入**降级模式**：页面全部可用，资源生成走知识库原文模板并标注。
@@ -71,15 +71,18 @@ npm run build      # 产出 web/dist，由 FastAPI 托管
 .venv/bin/python scripts/ops/cli.py model-fetch
 .venv/bin/python scripts/ops/cli.py model-fetch --check
 
-# 全量建 / 重建索引；内容增删后必跑（按 content_hash 跳过未变内容）
+# 增量补建（按 content_hash 跳过未变内容）
+.venv/bin/python scripts/ops/cli.py index-build --all
+
+# 全量重建（语料大改或换模型后）
 .venv/bin/python scripts/ops/cli.py index-build --all --rebuild
 
 # 状态：已建 / 总数
 .venv/bin/python scripts/ops/cli.py index-status
 ```
 
-当前 12,663 条内容。本机实测约 3–20 块/秒（取决于同时是否有其它重任务），全量重建
-25–70 分钟。`mm_chunk_vector` 为空时检索退回 BM25，日志有 `向量检索不可用`。
+当前 12,663 条内容。本机实测空载约 20 块/秒，与 MinerU 等重任务并发时约 3 块/秒，
+全量重建约 10–70 分钟。`mm_chunk_vector` 为空时检索退回 BM25，日志有 `向量检索不可用`。
 
 阈值（`services/knowledge/evidence.py` 的 `THRESHOLDS`）在当前语料上标定，**语料显著
 变化后必须重跑**：

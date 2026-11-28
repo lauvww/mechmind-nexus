@@ -11,7 +11,7 @@
 | 知识内容 `mm_knowledge_chunk` | 12,663 |
 | 内容-知识点关联 `mm_chunk_knowledge_point` | 14,188 |
 | 知识点关系 `mm_knowledge_point_relation` | 73 |
-| 向量 `mm_chunk_vector` | 与内容一一对应，按需重建 |
+| 向量 `mm_chunk_vector` | 目标与内容 1:1；内容变更后重建 |
 
 关联类型：core 12,600 / supplementary 1,060 / reference 528。知识点关系：prerequisite 45 /
 related 21 / extension 7。向量模型 `ibm-granite/granite-embedding-97m-multilingual-r2`。
