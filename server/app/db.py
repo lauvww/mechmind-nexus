@@ -1,5 +1,8 @@
 """数据库引擎、会话依赖与建表/种子逻辑。
 
+结构迁移（补列、唯一索引）不在启动时隐式执行，见
+``scripts/migrations/apply_light_migrations.py``。
+
 SQLite 特性处理：
 - ``check_same_thread=False``：FastAPI 的线程池会跨线程使用连接；
 - 开启 ``PRAGMA foreign_keys=ON``：SQLite 默认不强制外键，必须显式打开，
@@ -55,52 +58,6 @@ def hash_password(plain: str) -> str:
     return _hash(plain)
 
 
-def _apply_light_migrations() -> None:
-    """SQLite 轻量迁移：给已有库补新增列。
-
-    SQLModel 的 ``create_all`` 只建表、不会给已存在的表加列。项目没有引入
-    Alembic（保持零额外依赖），因此这里只处理"新增可空列"这一种安全场景。
-    字段默认值必须由 SQL 提供，否则已有行会违反 NOT NULL。
-    """
-    migrations = [
-        ("mm_user", "token_version", "INTEGER NOT NULL DEFAULT 0"),
-        ("mm_learning_path_step", "reason", "VARCHAR(500) NOT NULL DEFAULT ''"),
-        ("mm_asset3d", "category_id", "INTEGER"),
-        ("mm_asset3d", "owner_id", "INTEGER"),
-        ("mm_learning_profile", "revision", "INTEGER NOT NULL DEFAULT 0"),
-        ("mm_learning_profile", "last_evidence_hash", "VARCHAR(64) NOT NULL DEFAULT ''"),
-        ("mm_course", "category", "VARCHAR(64) NOT NULL DEFAULT ''"),
-        ("mm_course", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
-        ("mm_knowledge_point", "chapter_no", "INTEGER NOT NULL DEFAULT 0"),
-        ("mm_knowledge_point", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
-        ("mm_knowledge_point", "status", "VARCHAR(16) NOT NULL DEFAULT 'published'"),
-        ("mm_knowledge_chunk", "content_hash", "VARCHAR(64) NOT NULL DEFAULT ''"),
-        ("mm_knowledge_chunk", "content_type", "VARCHAR(16) NOT NULL DEFAULT 'text'"),
-        ("mm_knowledge_chunk", "quality_status", "VARCHAR(16) NOT NULL DEFAULT 'approved'"),
-        ("mm_knowledge_chunk", "status", "VARCHAR(16) NOT NULL DEFAULT 'published'"),
-        ("mm_knowledge_chunk", "token_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("mm_knowledge_chunk", "updated_at", "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'"),
-        ("mm_content_block", "kp_id", "INTEGER"),
-    ]
-    with engine.begin() as conn:
-        for table, column, ddl in migrations:
-            exists = conn.exec_driver_sql(
-                f"PRAGMA table_info({table})"  # noqa: S608 - 表名/列名为常量
-            ).fetchall()
-            if not exists:
-                continue
-            names = {row[1] for row in exists}
-            if column not in names:
-                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")  # noqa: S608
-                logger.info("已补充列 %s.%s", table, column)
-        # 用户名是登录标识，唯一性不能只靠“先查后插”；旧库也要补索引。
-        # 用 lower() 保证大小写不敏感；已有重复数据会在这里直接暴露，避免带病运行。
-        conn.exec_driver_sql(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_user_username_lower "
-            "ON mm_user(lower(username))"
-        )
-
-
 def init_db(seed_admin: bool = True) -> None:
     """建表（幂等）并创建种子管理员。
 
@@ -111,12 +68,11 @@ def init_db(seed_admin: bool = True) -> None:
     早期版本默认 ``admin12345``，任何人都能直接登录，已移除。
     """
     SQLModel.metadata.create_all(engine)
-    _apply_light_migrations()
     logger.info("SQLite 数据表已就绪：%s", settings.db_file)
 
     # 3D 资源目录：空表时按 assets3d/models 的结构播种（幂等）。
     # 目录是数据不是常量——用户会先建目录、之后再把模型放进去。
-    from app.services.asset_catalog import seed_categories
+    from app.services.assets3d.catalog import seed_categories
 
     with Session(engine) as session:
         created = seed_categories(session)

@@ -30,7 +30,7 @@ os.environ["MECHMIND_ADMIN_EMAIL"] = "admin@test.edu.cn"
 os.environ["MECHMIND_ADMIN_PASSWORD"] = "admin12345"
 # 测试环境不要读到开发机的 .env
 # 测试里有大量 127.0.0.1 上的 mock LLM 服务，需要放行私网地址；
-# 生产默认 False（见 app/services/url_guard.py）。
+# 生产默认 False（见 app/services/llm/security.py）。
 os.environ["MECHMIND_LLM_ALLOW_PRIVATE_HOSTS"] = "true"
 os.environ["MECHMIND_LLM_BASE_URL"] = ""
 os.environ["MECHMIND_LLM_API_KEY"] = ""
@@ -52,7 +52,7 @@ from app.models import (  # noqa: E402
     User,
     UserRole,
 )
-from app.services import indexing, retrieval  # noqa: E402
+from app.services.knowledge import ingestion, retrieval  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -90,7 +90,7 @@ def _clear_login_failures() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def _clear_index_cache() -> Iterator[None]:
     """每个测试前后清空 BM25 与向量矩阵缓存，避免跨测试串味。"""
-    from app.services import vector_index
+    from app.services.knowledge import vector_index
 
     retrieval.invalidate_cache()
     vector_index.invalidate_cache()
@@ -301,10 +301,10 @@ def add_document(
             point = make_point(session, course, code="01", title="测试知识点")
         point_id = int(point.id)
 
-    pieces = indexing.split_text(text) or [text]
+    pieces = ingestion.split_text(text) or [text]
     chunk: KnowledgeChunk | None = None
     for index, piece in enumerate(pieces, start=1):
-        chunk, _created = indexing.create_chunk(
+        chunk, _created = ingestion.create_chunk(
             session,
             title=title if len(pieces) == 1 else f"{title} {index}",
             content=piece,

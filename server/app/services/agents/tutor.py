@@ -27,8 +27,9 @@ from typing import Any, AsyncIterator, Optional
 from sqlmodel import Session, select
 
 from app.models import KnowledgePoint
-from app.services import gateway, retrieval
-from app.services.scope import GLOBAL_VISIBLE, RetrievalScope
+from app.services.knowledge import retrieval
+from app.services.llm import gateway
+from app.services.knowledge.scope import GLOBAL_VISIBLE, RetrievalScope
 
 logger = logging.getLogger(__name__)
 

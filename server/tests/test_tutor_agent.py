@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 from sqlmodel import Session
 
-from app.services import scope
+from app.services.knowledge import scope
 from app.services.agents import tutor as tutor_agent
 
 
@@ -79,7 +79,7 @@ def test_system_prompt_has_safety_rules():
 
 
 def test_extractive_answer_marks_not_rewritten():
-    from app.services.retrieval import Candidate
+    from app.services.knowledge.retrieval import Candidate
 
     candidate = Candidate(
         chunk_id=1, kp_ids=(), kp_id=None, title="讲义", text="原文内容", score=0.9
@@ -90,7 +90,7 @@ def test_extractive_answer_marks_not_rewritten():
 
 
 def test_degraded_answer_prefers_excerpt_then_falls_back():
-    from app.services.retrieval import Candidate
+    from app.services.knowledge.retrieval import Candidate
 
     candidate = Candidate(
         chunk_id=1, kp_ids=(), kp_id=None, title="讲义", text="原文内容", score=0.9
@@ -123,7 +123,7 @@ def test_global_scope_sees_published_courses_only(
     other_course.status = CourseStatus.DRAFT
     session.add(other_course)
     session.commit()
-    from app.services import retrieval
+    from app.services.knowledge import retrieval
 
     retrieval.invalidate_cache()
     prepared = tutor_agent.prepare_context(

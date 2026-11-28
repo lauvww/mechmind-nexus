@@ -80,6 +80,33 @@ export async function createChunks(payload: {
   return data
 }
 
+export interface CadConvertResult {
+  media: MediaUpload
+  manifest: Record<string, unknown>
+  stats: {
+    parts: number
+    triangles: number
+    glb_bytes: number
+    elapsed: number
+    warnings: string[]
+  }
+  suggested_name: string
+}
+
+/** 上传 STEP/IGES，由服务端转成 GLB 并登记为媒体文件。 */
+export async function convertCad(file: File, name = '', tolerance = 0.1): Promise<CadConvertResult> {
+  const data = new FormData()
+  data.append('file', file)
+  data.append('name', name)
+  data.append('tolerance', String(tolerance))
+  const { data: result } = await http.post<CadConvertResult>('/v1/mechmind/assets3d/convert', data, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    // 转换是 CPU 密集操作，装配体可能几十秒；给足超时
+    timeout: 180_000,
+  })
+  return result
+}
+
 export async function uploadChunks(form: FormData): Promise<{ chunks: number; created: number; reused: number }> {
   const { data } = await http.post('/v1/mechmind/knowledge/chunks/upload', form, {
     headers: { 'Content-Type': 'multipart/form-data' },

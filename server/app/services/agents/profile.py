@@ -31,10 +31,10 @@ from app.db import engine
 from app.models import LearningProfile
 from app.models.profile import PROFILE_DIMENSIONS
 from app.models.user import utcnow
-from app.services import gateway
-from app.services.agents.orchestrator import profile_summary
-from app.services.async_bridge import run_async
-from app.services.validators import (
+from app.services.llm import gateway
+from app.services.agents.runtime import profile_summary
+from app.services.llm.async_bridge import run_async
+from app.services.agents.validators import (
     ValidationFailure,
     extract_json,
     validate_profile,

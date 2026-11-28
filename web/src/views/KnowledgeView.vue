@@ -162,8 +162,8 @@ function onFileChange(uploadFile: { raw?: File }): void {
     return
   }
   const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
-  if (!['txt', 'md', 'pdf'].includes(extension)) {
-    ElMessage.warning('只支持 .txt / .md / .pdf 文件')
+  if (!['txt', 'md'].includes(extension)) {
+    ElMessage.warning('只支持 .txt / .md 文件')
     fileList.value = []
     return
   }
@@ -420,17 +420,17 @@ async function search(): Promise<void> {
 
         <el-radio-group v-model="uploadMode" class="mode">
           <el-radio-button value="text">粘贴文本</el-radio-button>
-          <el-radio-button value="file">上传文件（txt/md/pdf）</el-radio-button>
+          <el-radio-button value="file">上传文件（txt/md）</el-radio-button>
         </el-radio-group>
 
         <el-form-item v-if="uploadMode === 'text'" label="正文" required>
           <el-input v-model="form.text" type="textarea" :rows="10" placeholder="粘贴知识点正文" />
         </el-form-item>
         <el-form-item v-else label="文件" required>
-          <el-upload :auto-upload="false" :limit="1" accept=".txt,.md,.pdf" :on-change="onFileChange">
+          <el-upload :auto-upload="false" :limit="1" accept=".txt,.md" :on-change="onFileChange">
             <el-button>选择文件</el-button>
             <template #tip>
-              <div class="mm-muted tip">支持 .txt / .md / .pdf，单份不超过 20MB</div>
+              <div class="mm-muted tip">支持 .txt / .md，单份不超过 20MB；PDF 请先转成 Markdown</div>
             </template>
           </el-upload>
         </el-form-item>

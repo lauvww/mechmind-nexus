@@ -38,9 +38,10 @@
 
 ## 技术红线
 
-- 运行时依赖保持轻可移植：**禁 ChromaDB / PyMuPDF / Open3D 进运行时**；检索用 BM25（rank-bm25，纯 Python），PDF 解析用 pypdf。
+- 运行时依赖保持轻可移植：**禁 ChromaDB / PyMuPDF / Open3D 进运行时**；检索用 BM25（rank-bm25，纯 Python）。
+- **知识库入库只接受 Markdown / 纯文本**：PDF 必须在离线阶段转成 Markdown 并清理页眉页脚、OCR 噪声后再上传，不允许把 PDF 直接灌进知识库（会污染检索）。
 - 不训练任何模型、不自研算法：LLM 只走 OpenAI 兼容 API（统一 Gateway，多供应商：DeepSeek/百炼/Ollama 等）。
-- 3D 资产终态为 **GLB**（保留节点名与层级，热点/爆炸/运动脚本挂节点名）；STEP 等 CAD 格式只在离线 `scripts/step_to_glb.py` 转换，不进运行时。
+- 3D 资产终态为 **GLB**（保留节点名与层级，热点/爆炸/运动脚本挂节点名）。**教师可以上传 STEP/STP/IGES，由服务端 `app/services/assets3d/converter.py` 转换为 GLB（STEP/STP/IGES/STL）**（CAD 依赖延迟导入，不拖慢服务启动）；批量转换仍可用 `scripts/ops/step_to_glb.py`。
 - API Key / JWT_SECRET 等只走 `.env` / 环境变量，禁止写入文档、脚本、日志或提交 git。
 
 ## 基座与参考（2026-11-16 修订：路线 C 自建精简版）

@@ -9,8 +9,22 @@ passlib[bcrypt]==1.7.4
 bcrypt==4.0.1
 python-multipart==0.0.20
 httpx==0.28.1
-pypdf==5.1.0
 rank-bm25==0.2.2
 cryptography==44.0.0
 pytest==8.3.4
 pytest-asyncio==0.25.0
+
+# 本地向量检索（Granite 97M ONNX）。
+#
+# 注意：批大小必须是 1。这份 quint8 ONNX 的激活量化是逐张量的，
+# 同批不同文本会互相影响（等长、无 padding 也一样），实测 top-10 排序
+# 只有 84% 与逐条编码一致。详见 app/services/knowledge/embedding.py 的 encode()。
+onnxruntime==1.32.0
+tokenizers==0.23.3
+
+# CAD 转换（教师上传 STEP/IGES → GLB）。
+# OCP 体积约 158 MB，但只在收到转换请求时才导入（app/services/assets3d/converter.py
+# 里是延迟 import），不拖慢服务启动。
+cadquery-ocp==8.0.1.1.0
+trimesh==5.2.2
+numpy==2.5.5

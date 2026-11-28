@@ -22,9 +22,13 @@ from app.core.security import require_admin
 from app.db import get_session
 from app.models import LLMProvider, TokenUsage, User
 from app.models.user import utcnow
-from app.services import gateway
-from app.services.crypto import encrypt_secret, mask_secret
-from app.services.url_guard import UnsafeBaseURLError, validate_base_url
+from app.services.llm import gateway
+from app.services.llm.security import (
+    UnsafeBaseURLError,
+    encrypt_secret,
+    mask_secret,
+    validate_base_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -210,7 +214,7 @@ def test_provider(
     provider = session.get(LLMProvider, provider_id)
     if provider is None:
         raise HTTPException(status_code=404, detail="供应商不存在")
-    from app.services.async_bridge import run_async
+    from app.services.llm.async_bridge import run_async
 
     ok = run_async(gateway.test_connectivity(session, provider))
     return {

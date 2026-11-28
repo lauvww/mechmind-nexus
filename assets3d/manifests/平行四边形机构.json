@@ -1,5 +1,4 @@
 {
-  "model_id": "double_crank_primitive",
   "nodes": {
     "link1": {
       "label": "主动曲柄",
@@ -389,6 +388,5 @@
         "rpm": 30
       }
     ]
-  },
-  "notes": "平行四边形双曲柄机构：两曲柄 170 mm 是最短杆，机架与连杆各 300 mm，满足 Grashof 条件（s+l=170+300=470=p+q，临界），两曲柄均能整周转动且角速度相同（ω₁=ω₃），连杆作平移运动。运动由通用平面约束图 + Newton 求解器实时求解。该机构在任务书的自由度公式下是 0（4 个 revolute ×2 + 1 个驱动 = 9 = 3×3）；若把两条杆长再写成冗余 distance 约束才会得到 −2，这里按迁移数据不加。求解器只读 kinematics.points；改几何时要同步改 primitive 与 points。"
+  }
 }

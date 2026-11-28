@@ -7,8 +7,8 @@ from sqlmodel import Session, select
 
 from app.models import LearningPath, LearningPathStep, MasteryRecord
 from app.services.agents import path as path_agent
-from app.services.gateway import LLMResult
-from app.services.validators import ValidationFailure, validate_path
+from app.services.llm.gateway import LLMResult
+from app.services.agents.validators import ValidationFailure, validate_path
 
 
 # ---------------------------------------------------------------------------
@@ -171,7 +171,7 @@ def test_generate_path_llm_plan_is_validated(
     async def _fake(session, **kwargs):  # noqa: ANN001, ARG001
         return LLMResult(text=payload, model="fake")
 
-    monkeypatch.setattr("app.services.gateway.generate", _fake)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake)
     result = path_agent.run_path_generation(
         session, user_id=student.id, course_uuid=course.course_uuid, goal="掌握结构"
     )
@@ -192,7 +192,7 @@ def test_generate_path_llm_hallucinated_kp_falls_back(
         calls["n"] += 1
         return LLMResult(text=bad, model="fake")
 
-    monkeypatch.setattr("app.services.gateway.generate", _fake)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake)
     result = path_agent.run_path_generation(
         session, user_id=student.id, course_uuid=course.course_uuid
     )

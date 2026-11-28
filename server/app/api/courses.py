@@ -45,8 +45,8 @@ from app.models import (
     UserRole,
 )
 from app.models.user import utcnow
-from app.services import retrieval, vector_index
-from app.services import indexing
+from app.services.knowledge import retrieval, vector_index
+from app.services.knowledge import ingestion
 
 logger = logging.getLogger(__name__)
 
@@ -358,7 +358,7 @@ def delete_course(
 
     知识内容本身**不随课程删除**：一段内容可能被别的课程通过多对多关联复用，
     删课只解除关联。没有任何知识点关联的内容由
-    ``scripts/prune_orphan_chunks.py`` 清理（也可在此显式调用）。
+    ``scripts/ops/database/prune_orphan_chunks.py`` 清理（也可在此显式调用）。
 
     媒体文件不随课程删除：``MediaFile`` 没有课程外键，可能被其他课程/资产共享。
     """
@@ -434,7 +434,7 @@ def delete_course(
 
     session.delete(course)
     session.commit()
-    # 分块是批量删的，绕过了 indexing 的缓存失效入口：
+    # 分块是批量删的，绕过了 ingestion 的缓存失效入口：
     # 不在这里清，删除后同一进程仍能检索到已删课程的内容。
     retrieval.invalidate_cache()
     vector_index.invalidate_cache()
@@ -595,7 +595,7 @@ def delete_point(
     point = _get_point_or_404(session, point_id)
     ensure_can_edit(user, _course_of_point(session, point))
 
-    removed_links = indexing.delete_kp_links(session, point_id)
+    removed_links = ingestion.delete_kp_links(session, point_id)
     for relation in session.exec(
         select(KnowledgePointRelation).where(
             (KnowledgePointRelation.source_kp_id == point_id)

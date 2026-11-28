@@ -7,7 +7,7 @@ from sqlmodel import Session, select
 
 from app.models import QuizAttempt, QuizItem, MasteryRecord
 from app.services.agents import assess as assess_agent
-from app.services.gateway import LLMResult
+from app.services.llm.gateway import LLMResult
 
 
 def _make_quiz(session: Session, corpus: dict, teacher) -> dict:
@@ -182,7 +182,7 @@ def test_subjective_grading_falls_back_to_keywords(
     session: Session, corpus: dict, teacher, student, monkeypatch: pytest.MonkeyPatch
 ):
     """无 LLM 时主观题按关键词覆盖率评分，标 degraded。"""
-    from app.services.gateway import DegradedResult
+    from app.services.llm.gateway import DegradedResult
 
     content = {
         "title": "简答题",
@@ -240,7 +240,7 @@ def test_subjective_grading_falls_back_to_keywords(
     async def _fake(session, **kwargs):  # noqa: ANN001, ARG001
         return DegradedResult(reason="未配置")
 
-    monkeypatch.setattr("app.services.gateway.generate", _fake)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake)
     result = assess_agent.run_assessment(
         session,
         user_id=student.id,
@@ -294,7 +294,7 @@ def test_subjective_grading_uses_llm_when_available(
             model="fake",
         )
 
-    monkeypatch.setattr("app.services.gateway.generate", _fake)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake)
     result = assess_agent.run_assessment(
         session,
         user_id=student.id,

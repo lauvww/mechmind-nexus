@@ -29,17 +29,13 @@ from app.models import (
 )
 from app.models.resources import RESOURCE_TYPES
 from app.models.user import utcnow
-from app.services import gateway, retrieval
-from app.services import scope as scope_mod
-from app.services.agents.orchestrator import (
-    RunContext,
-    begin,
-    finish_run,
-)
-from app.services.async_bridge import run_async
-from app.services.resource_payload import resource_payload
-from app.services.trace import StepTimer
-from app.services.validators import (
+from app.services.knowledge import retrieval
+from app.services.knowledge import scope as scope_mod
+from app.services.llm import gateway
+from app.services.llm.async_bridge import run_async
+from app.services.resources.payload import resource_payload
+from app.services.agents.runtime import RunContext, StepTimer, begin, finish_run
+from app.services.agents.validators import (
     ValidationFailure,
     extract_json,
     validate_resource,
@@ -155,7 +151,7 @@ def related_point_ids(session: Session, point: KnowledgePoint) -> Optional[set[i
     """
     if point.id is None:
         return None
-    from app.services.scope import related_point_ids as _related
+    from app.services.knowledge.scope import related_point_ids as _related
 
     ids = {int(point.id)} | _related(session, int(point.id))
     return ids or None

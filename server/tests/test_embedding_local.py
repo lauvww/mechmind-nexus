@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from app.config import settings
-from app.services import embedding_local
+from app.services.knowledge import embedding
 
 
 @pytest.fixture(scope="module")
@@ -20,14 +20,14 @@ def embedder():
     批大小用生产配置（1）：这份 quint8 导出的前向结果依赖批大小，
     用别的批大小测出来的"批量顺序一致性"在生产上并不成立。
     """
-    instance = embedding_local.LocalEmbedder(
+    instance = embedding.LocalEmbedder(
         settings.embedding_path, threads=8, batch_size=settings.embedding_batch_size
     )
     if not instance.files_present():
         pytest.skip(f"本地向量模型缺失：{settings.embedding_path}")
     try:
         instance._ensure_loaded()
-    except embedding_local.EmbeddingUnavailable as exc:  # pragma: no cover
+    except embedding.EmbeddingUnavailable as exc:  # pragma: no cover
         pytest.skip(str(exc))
     yield instance
     instance.close()
@@ -101,13 +101,13 @@ def test_truncation_handles_long_text(embedder):
 
 def test_missing_model_raises_clear_error(tmp_path):
     """模型文件缺失时抛 EmbeddingUnavailable（调用方据此降级），不静默返回空。"""
-    missing = embedding_local.LocalEmbedder(tmp_path, threads=2, batch_size=2)
+    missing = embedding.LocalEmbedder(tmp_path, threads=2, batch_size=2)
     assert missing.files_present() is False
-    with pytest.raises(embedding_local.EmbeddingUnavailable):
+    with pytest.raises(embedding.EmbeddingUnavailable):
         missing.encode(["任意文本"])
 
 
 def test_signature_changes_with_text():
     """文本指纹随内容变化（向量过期检测依赖它）。"""
-    assert embedding_local.text_signature("abc") == embedding_local.text_signature("abc")
-    assert embedding_local.text_signature("abc") != embedding_local.text_signature("abd")
+    assert embedding.text_signature("abc") == embedding.text_signature("abc")
+    assert embedding.text_signature("abc") != embedding.text_signature("abd")

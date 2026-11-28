@@ -268,7 +268,7 @@ function blockText(block: ContentBlock): string {
       <el-form label-position="top">
         <div class="row2">
           <el-form-item label="编码" required>
-            <el-input v-model="pointForm.code" placeholder="y1" maxlength="64" />
+            <el-input v-model="pointForm.code" placeholder="td01" maxlength="64" />
           </el-form-item>
           <el-form-item label="章号" required>
             <el-input-number v-model="pointForm.chapter_no" :min="1" :max="200" style="width: 100%" />

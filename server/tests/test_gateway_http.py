@@ -28,9 +28,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlmodel import Session, select
 
 from app.models import LLMProvider, TokenUsage
-from app.services import gateway
-from app.services.async_bridge import run_async
-from app.services.crypto import encrypt_secret
+from app.services.llm import gateway
+from app.services.llm.async_bridge import run_async
+from app.services.llm.security import encrypt_secret
 
 
 def _free_port() -> int:

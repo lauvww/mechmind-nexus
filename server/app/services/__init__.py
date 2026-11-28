@@ -1,1 +1,1 @@
-"""机理智枢服务层包：网关、检索、校验、索引与五类 Agent。"""
+"""机理智枢服务层包：knowledge / agents / llm / assets3d / resources 五个业务分组。"""

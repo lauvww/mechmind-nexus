@@ -49,11 +49,9 @@ import type { MechanismSpec } from './kinematics'
 
 export interface ManifestNode {
   label?: string
-  kp_id?: string | number | null
 }
 
 export interface AssemblyManifest {
-  model_id: string
   dimensions_mm?: Vec3
   scale_to_unit?: number
   nodes: Record<string, ManifestNode>
@@ -97,9 +95,6 @@ function normalizeNodeEntry(value: unknown): ManifestNode {
   const record = value as Record<string, unknown>
   const node: ManifestNode = {}
   if (typeof record.label === 'string') node.label = record.label
-  if (record.kp_id === null || typeof record.kp_id === 'string' || typeof record.kp_id === 'number') {
-    node.kp_id = record.kp_id as string | number | null
-  }
   return node
 }
 
@@ -213,7 +208,6 @@ export function parseManifest(raw: unknown): AssemblyManifest {
     : undefined
 
   return {
-    model_id: typeof record.model_id === 'string' ? record.model_id : '',
     dimensions_mm: isVec3(record.dimensions_mm) ? (record.dimensions_mm as Vec3) : undefined,
     scale_to_unit:
       typeof record.scale_to_unit === 'number' && record.scale_to_unit > 0
@@ -234,7 +228,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 export function emptyManifest(): AssemblyManifest {
   return {
-    model_id: '',
     nodes: {},
     motions: [],
     explode: { mode: 'radial', distance: 0.55 },

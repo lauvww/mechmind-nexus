@@ -22,7 +22,7 @@ RESOURCE_TYPES: tuple[str, ...] = ("doc", "mindmap", "quiz", "reading", "animati
 class LearningResource(SQLModel, table=True):
     """AI 生成（或降级模板生成）的学习资源。
 
-    ``content`` 的结构随 ``resource_type`` 变化，并由 :mod:`app.services.validators`
+    ``content`` 的结构随 ``resource_type`` 变化，并由 :mod:`app.services.agents.validators`
     做严格结构校验；``validation_error`` 记录最后一次校验失败的原因。
     """
 

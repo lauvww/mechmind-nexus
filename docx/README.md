@@ -26,7 +26,7 @@
 | 存储 | **SQLite 单文件** | 零外部依赖、提交即拷即走；数据库文件随项目走 |
 | 认证 | JWT（PyJWT）+ bcrypt（passlib） | 三角色：学生 / 教师 / 管理员 |
 | 检索 | **BM25（rank-bm25）+ 字符二元组分词** 与**本地向量**加权融合（0.4/0.6） | 离线可用；中文不引 jieba，用二元组切分 |
-| 文档解析 | pypdf（PDF）+ markdown/txt 直读 | 知识库上传 |
+| 文档解析 | Markdown / 纯文本直读（PDF 需离线转换并清理） | 知识库上传 |
 | 智能体 | **自建五类 agent**（画像/资源/路径/辅导/评测）+ **SSE 执行轨迹** | 固定顺序编排，每步 emit 事件，前端零模拟 |
 | LLM 出口 | **统一 LLM Gateway**：多供应商（对话/视觉/向量三类模型，BaseURL/Key/启停/连通性测试），OpenAI 兼容协议；**无 Key 自动降级** | key 用 Fernet 加密存库，派生自 `.env` 的 JWT secret |
 | 部署 | **无外部服务依赖**：`uvicorn` 单进程 + 前端静态构建产物由后端托管（或 `vite preview`） | 评委机器上 `pip install -r` + 一条命令启动 |
@@ -51,16 +51,15 @@
                             │ REST + SSE（/api/*）
 ┌───────────────────────────▼──────────────────────────────────┐
 │ 后端 server/（FastAPI 单体）                                    │
-│  api/     auth · courses · knowledge · profile · resources     │
-│           paths · tutor · assess · assets3d · admin            │
+│  api/     auth · courses · knowledge · assistant · resources    │
+│           paths · assess · assets3d · media · admin_llm · runs  │
 │  services/                                                     │
-│    gateway.py     多供应商 LLM 出口（加密 key / 降级 / 用量）    │
-│    retrieval.py   BM25 ∪ 本地向量检索 + 依据判定                 │
-│    agents/        profile · resource · path · tutor · assess    │
-│                   orchestrator（trace 事件 + SSE）              │
-│    validators.py  资源结构校验（quiz/mindmap/doc 的硬约束）      │
-│    crypto.py      Fernet（密钥派生自 JWT secret）               │
-│  core/    security（JWT/角色依赖）· db（SQLModel）· trace        │
+│    knowledge/  入库 · BM25 · 向量 · 混合检索 · 证据 · 索引      │
+│    agents/     五类 Agent + runtime（生命周期/trace）+ 校验      │
+│    llm/        gateway · security（Key/SSRF）· async_bridge     │
+│    assets3d/   converter（STEP/IGES/STL→GLB）· manifest·catalog │
+│    resources/  payload（统一输出契约）                          │
+│  core/    security（JWT/角色依赖）· deps · sse（含线程桥接）     │
 └───────────────────────────┬──────────────────────────────────┘
                             │
                      SQLite（单文件）
@@ -75,7 +74,7 @@
 | 认证 | 注册/登录/会话/三角色/密码哈希 | A3 要求区分学生/教师/管理员 |
 | 课程 | 课程 → 章级知识点 两级结构 + 专业方向 + 排序 + 发布状态 | 知识库与路径的载体 |
 | 内容块 | 课程（可绑定知识点）下的 markdown 内容块（其余类型已移除，避免只存不渲染） | 生成产物要能给学生看 |
-| 媒体 | 上传、存储、访问（本地目录） | 3D 模型、图片、PDF |
+| 媒体 | 上传、存储、访问（本地目录） | 3D 模型、图片、附件 |
 
 ## 4. AI 的角色与边界
 
@@ -109,24 +108,27 @@ mechmind-nexus/
 │   │   ├── db.py                # SQLModel engine / session / init
 │   │   ├── models/              # users, courses, knowledge, profile,
 │   │   │                        # resources, paths, quizzes, assets3d, llm, runs
-│   │   ├── api/                 # auth, courses, knowledge, profile, resources,
-│   │   │                        # paths, tutor, assess, assets3d, admin
+│   │   ├── api/                 # auth, courses, knowledge, assistant, resources,
+│   │   │                        # paths, assess, assets3d, media, admin_llm, runs
 │   │   ├── services/
-│   │   │   ├── gateway.py       # 多供应商 LLM 出口 + 降级 + 用量
-│   │   │   ├── retrieval.py     # BM25 ∪ 本地向量 + 依据判定
-│   │   │   ├── agents/          # profile / resource / path / tutor / assess / orchestrator
-│   │   │   ├── validators.py    # 资源结构校验
-│   │   │   ├── crypto.py        # Fernet
-│   │   │   └── trace.py         # 执行轨迹事件
-│   │   ├── core/                # security（JWT/角色）、deps、sse
-│   │   └── data/                # SQLite 文件与上传目录（git 忽略）
-│   ├── tests/                   # pytest
+│   │   │   ├── knowledge/       # ingestion, retrieval, hybrid, evidence,
+│   │   │   │                    # embedding, vector_index, scope
+│   │   │   ├── agents/          # tutor / profile / resource / path / assess,
+│   │   │   │                    # runtime（生命周期/trace）, validators
+│   │   │   ├── llm/             # gateway, security（Key 加密 + SSRF）, async_bridge
+│   │   │   ├── assets3d/        # converter, manifest, catalog
+│   │   │   └── resources/       # payload
+│   │   └── core/                # security（JWT/角色）、deps、sse
+│   ├── data/                    # SQLite 文件与上传目录（git 忽略）
+│   ├── tests/                   # pytest + fixtures/ + assets3d/ 验收脚本
 │   └── requirements.txt
 ├── web/                         # Vue 3 + Element Plus + Vite
 │   └── src/{api,views,router,stores,components,three,styles}
 ├── assets3d/                    # 内置 3D 库（GLB + manifest 规范）
-├── data/courses/                # 课程知识库（course.yaml + 资料 + sources.md）
-├── scripts/                     # 运维 / 转换 / 验收（历史脚本在 archive/）
+├── scripts/                     # dev 不入库；ops/migrations 入库
+│   ├── dev/{corpus,assets3d,utils}/
+│   ├── ops/{cli.py,checks,database,embedding,indexing}/
+│   └── migrations/              # 版本化结构迁移
 └── docx/                        # 技术方案与状态文档
 ```
 
@@ -142,16 +144,16 @@ P1（4 项）：模型上传（GLB）/ 第二门课程 / 学习行为看板 / �
 
 ## 7. 三维资产方案
 
-- **GLB 终态**：CAD（STEP/IGES/STL）→ `scripts/step_to_glb.py` / `stl_to_glb.py`（OCP + trimesh）→ GLB。
+- **GLB 终态**：CAD（STEP/IGES/STL）→ 服务端 `services/assets3d/converter.py`（OCP + trimesh）→ GLB；`scripts/ops/` 只是批量入口。
   保留装配层级、零件节点名与材质；热点、爆炸、运动全挂节点名。转换与后端共用项目根 `.venv`。
 - **参数化图元**：机构可用 `primitive` JSON 直接生成几何（box / cylinder / tube / channel / screw /
   bearing / profile / assembly），无 GLB，体积从 MB 级降到 KB 级；齿廓用渐开线点集。
 - **查看器**：`web/src/three/assemblyViewer.ts`（内核）+ `Asset3DViewer.vue`（外壳）。
   零件清单扁平为顶层单位；爆炸 radial/axis/custom；声明式 `motions` 与约束图 `kinematics`
   两条运动通路；逐件装配演示；视角预设；统一钢灰金属材质；点选只高亮该零件。
-- **manifest**：`<中文模型名>.json`，只保留运行时字段（nodes / motions / explode / assembly_steps /
-  dimensions_mm / scale_to_unit / primitive / kinematics / notes）。来源与许可登记在
-  `assets3d/README.md` 台账，不写进每个模型。
+- **manifest**：`<中文模型名>.json`，只保留运行时字段（`dimensions_mm` / `nodes` / `motions` /
+  `explode` / `assembly_steps` / `primitive` / `kinematics`）。归一化系数由
+  `1 / max(dimensions_mm)` 计算（参数化图元由构建结果给出），manifest 不记来源与许可。
 - **动起来的原则**：有真实传动比才写 rpm；没有就留空。四杆/滑块用约束图逐帧解几何约束，
   不是给每个零件拍一个转速。齿轮只按传动比转，不逐齿模拟啮合。
 - **已知边界**：空间机构（锥齿轮）不进平面求解器；归一化显示（真实比例模式已移除）。
@@ -159,9 +161,10 @@ P1（4 项）：模型上传（GLB）/ 第二门课程 / 学习行为看板 / �
 ## 8. 数据与知识库方案
 
 - A3 官方硬性测试数据：自建一门完整课程知识库（用户主笔）。
-- 结构与合规：见 `data/README.md`（course.yaml 章节-知识点树 + sources.md 来源登记；来源为公有领域/CC/自撰/用户自备，如实登记授权状态）。
-- 检索链路：上传（PDF/MD/TXT）→ pypdf/md 解析 → 按标题分块 → BM25 ∪ 向量融合 → 依据判定。
-  当前 7 门课 / 896 份资料 / 29,954 块；来源与许可、已知限制见 `docx/知识库与RAG语料.md`。
+- 结构与合规：课程按真实教材章结构建章级知识点，来源与授权登记见 `docx/知识库与RAG语料.md`。
+- 检索链路：上传（MD/TXT）→ 按标题分块 → 哈希去重 → BM25 ∪ Granite 向量融合 → 依据判定。
+  当前 12 门课 / 155 个章级知识点 / 12,800 条规范知识内容；PDF 前后端均不接受直接入库，
+  须离线转 Markdown。来源与许可、已知限制见 `docx/知识库与RAG语料.md`。
 
 ## 9. 工程规范
 
@@ -174,10 +177,10 @@ P1（4 项）：模型上传（GLB）/ 第二门课程 / 学习行为看板 / �
 ## 10. 当前状态
 
 - 后端：FastAPI + SQLModel + SQLite，认证/课程/知识库/五类 agent/评测/3D 资源/管理端全部可跑；
-  `pytest` **242 passed**（知识库 v2 结构重构后）。
+  `pytest` **251 passed**（Services 分组重构后）。
 - 前端：Vue 3 + TypeScript，`vue-tsc --noUnusedLocals --noUnusedParameters` 零错误，`vite build` 通过。
-- 知识库：7 门课程 / 37 个章级知识点 / 29,734 条规范知识内容 / 29,734 向量；
-  内容与知识点多对多，BM25 ∪ 向量融合检索。
+- 知识库：12 门课程 / 155 个章级知识点 / 12,663 条规范知识内容 / 14,188 条知识点关联；
+  内容与知识点多对多，BM25 ∪ 向量融合检索，向量索引按需重建。
 - 3D 资源：6 个机构资产（5 个 GLB + 1 个参数化图元），全部在真实 Chromium 中验收。
 - 详细决策见 `docx/DECISIONS.md`，部署见 `docx/DEPLOY.md`。
 

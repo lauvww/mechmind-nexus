@@ -10,8 +10,8 @@ import pytest
 from sqlmodel import Session, select
 
 from app.models import LLMProvider, TokenUsage
-from app.services import gateway
-from app.services.crypto import SecretDecryptError, decrypt_secret, encrypt_secret, mask_secret
+from app.services.llm import gateway
+from app.services.llm.security import SecretDecryptError, decrypt_secret, encrypt_secret, mask_secret
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +114,7 @@ def test_provider_without_key_is_skipped(session: Session):
 
 def test_env_fallback_used_when_no_db_provider(session: Session, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
-        "app.services.gateway.settings",
+        "app.services.llm.gateway.settings",
         type(
             "S",
             (),
@@ -150,7 +150,7 @@ def test_model_for_falls_back(session: Session):
 
 def test_generate_returns_degraded_without_provider(session: Session):
     """没有供应商时必须返回 DegradedResult，不抛异常。"""
-    from app.services.async_bridge import run_async
+    from app.services.llm.async_bridge import run_async
 
     result = run_async(
         gateway.generate(session, user_id=1, messages=[{"role": "user", "content": "hi"}])
@@ -161,7 +161,7 @@ def test_generate_returns_degraded_without_provider(session: Session):
 
 def test_generate_retries_then_degrades(session: Session, monkeypatch: pytest.MonkeyPatch):
     """网络失败重试 2 次后降级，且调用次数为 3。"""
-    from app.services.async_bridge import run_async
+    from app.services.llm.async_bridge import run_async
 
     session.add(
         LLMProvider(
@@ -194,8 +194,8 @@ def test_generate_records_usage_and_agent_run(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ):
     """成功调用后写 TokenUsage 并累加 AgentRun 用量。"""
-    from app.services.agents.orchestrator import start_run
-    from app.services.async_bridge import run_async
+    from app.services.agents.runtime import start_run
+    from app.services.llm.async_bridge import run_async
 
     session.add(
         LLMProvider(
@@ -242,7 +242,7 @@ def test_generate_json_schema_sets_response_format(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ):
     """传了 json_schema 就必须带 response_format=json_object。"""
-    from app.services.async_bridge import run_async
+    from app.services.llm.async_bridge import run_async
 
     session.add(
         LLMProvider(
@@ -273,7 +273,7 @@ def test_generate_json_schema_sets_response_format(
 
 def test_connectivity_failure_is_recorded(session: Session):
     """连通性测试失败时写 last_check_ok=False 与错误信息。"""
-    from app.services.async_bridge import run_async
+    from app.services.llm.async_bridge import run_async
 
     provider = LLMProvider(
         name="坏",
@@ -319,7 +319,7 @@ def test_streaming_without_usage_is_estimated_not_zero(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ):
     """上游不返回 usage 时，流式调用也必须记录估算用量（不能是 0）。"""
-    from app.services.async_bridge import run_async
+    from app.services.llm.async_bridge import run_async
 
     session.add(
         LLMProvider(

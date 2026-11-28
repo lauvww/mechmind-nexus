@@ -66,6 +66,41 @@ def media_payload(media: MediaFile) -> dict:
     }
 
 
+def store_media_bytes(
+    session: Session,
+    data: bytes,
+    *,
+    filename: str,
+    mime: str,
+    uploader_id: int,
+) -> MediaFile:
+    """把字节写进内容寻址目录并创建媒体记录（上传与格式转换共用）。
+
+    路径 ``<sha256 前 2 位>/<sha256 前 32 位><扩展名>``：同内容只落一份，
+    不同记录可共享同一 ``stored_path``。
+    """
+    digest = hashlib.sha256(data).hexdigest()
+    suffix = _safe_suffix(filename)
+    relative = Path(digest[:2]) / f"{digest[:32]}{suffix}"
+    target = settings.upload_path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        target.write_bytes(data)
+
+    media = MediaFile(
+        filename=filename,
+        stored_path=str(relative),
+        mime=mime,
+        size=len(data),
+        uploader_id=uploader_id,
+        created_at=utcnow(),
+    )
+    session.add(media)
+    session.commit()
+    session.refresh(media)
+    return media
+
+
 @router.post("/media", summary="上传文件")
 async def upload_media(
     file: UploadFile = File(...),
@@ -87,25 +122,13 @@ async def upload_media(
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="文件超过 50MB 限制")
 
-    digest = hashlib.sha256(data).hexdigest()
-    suffix = _safe_suffix(raw_name)
-    relative = Path(digest[:2]) / f"{digest[:32]}{suffix}"
-    target = settings.upload_path / relative
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if not target.exists():
-        target.write_bytes(data)
-
-    media = MediaFile(
+    media = store_media_bytes(
+        session,
+        data,
         filename=raw_name,
-        stored_path=str(relative),
         mime=mime,
-        size=len(data),
         uploader_id=user.id,
-        created_at=utcnow(),
     )
-    session.add(media)
-    session.commit()
-    session.refresh(media)
     return media_payload(media)
 
 

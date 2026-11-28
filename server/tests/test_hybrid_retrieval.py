@@ -14,12 +14,12 @@ from sqlmodel import Session, select
 
 from app.config import settings
 from app.models import KnowledgeChunk
-from app.services import embedding_local, evidence, hybrid, retrieval, scope, vector_index
+from app.services.knowledge import embedding, evidence, hybrid, retrieval, scope, vector_index
 from tests.conftest import add_document
 
 
 def _model_ready() -> bool:
-    return embedding_local.LocalEmbedder(
+    return embedding.LocalEmbedder(
         settings.embedding_path, threads=8, batch_size=16
     ).files_present()
 

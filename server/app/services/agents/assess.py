@@ -31,11 +31,11 @@ from app.models import (
     QuizItem,
 )
 from app.models.user import utcnow
-from app.services import gateway
-from app.services.agents.orchestrator import RunContext, begin, dumps, finish_run
-from app.services.async_bridge import run_async
-from app.services.trace import StepTimer
-from app.services.validators import ValidationFailure, extract_json, validate_grading
+from app.services.llm import gateway
+from app.services.agents.runtime import RunContext, begin, dumps, finish_run
+from app.services.llm.async_bridge import run_async
+from app.services.agents.runtime import StepTimer
+from app.services.agents.validators import ValidationFailure, extract_json, validate_grading
 
 logger = logging.getLogger(__name__)
 

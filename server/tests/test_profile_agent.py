@@ -15,7 +15,7 @@ from sqlmodel import Session, select
 
 from app.models import LearningProfile
 from app.services.agents import profile as profile_agent
-from app.services.gateway import DegradedResult, LLMResult
+from app.services.llm.gateway import DegradedResult, LLMResult
 
 EMPTY_JSON = """{
   "knowledge_base": "",
@@ -62,7 +62,7 @@ def _fake_llm(payload: str, *, degraded: bool = False, reason: str = ""):
 
 def test_no_signal_means_no_write(session: Session, student, monkeypatch: pytest.MonkeyPatch):
     """模型返回六维全空 → 不写库（不为更新而更新）。"""
-    monkeypatch.setattr("app.services.gateway.generate", _fake_llm(EMPTY_JSON))
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake_llm(EMPTY_JSON))
     parsed = profile_agent.extract_increment(
         session, user_id=student.id, text="齿轮的失效形式有哪些？"
     )
@@ -73,7 +73,7 @@ def test_no_signal_means_no_write(session: Session, student, monkeypatch: pytest
 def test_degraded_llm_means_no_write(session: Session, student, monkeypatch: pytest.MonkeyPatch):
     """LLM 不可用时跳过，不退回规则猜测（猜出来的画像会污染下游）。"""
     monkeypatch.setattr(
-        "app.services.gateway.generate", _fake_llm("", degraded=True, reason="未配置")
+        "app.services.llm.gateway.generate", _fake_llm("", degraded=True, reason="未配置")
     )
     assert (
         profile_agent.extract_increment(session, user_id=student.id, text="我零基础")
@@ -88,7 +88,7 @@ def test_invalid_json_means_no_write(session: Session, student, monkeypatch: pyt
     async def _bad(session, **kwargs):  # noqa: ANN001, ARG001
         return LLMResult(text="这不是 JSON", model="fake")
 
-    monkeypatch.setattr("app.services.gateway.generate", _bad)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _bad)
     assert profile_agent.extract_increment(
         session, user_id=student.id, text="我零基础"
     ) is None
@@ -96,7 +96,7 @@ def test_invalid_json_means_no_write(session: Session, student, monkeypatch: pyt
 
 def test_increment_is_persisted(session: Session, student, monkeypatch: pytest.MonkeyPatch):
     """有信息时写入画像，六个维度齐全、置信度保留。"""
-    monkeypatch.setattr("app.services.gateway.generate", _fake_llm(FULL_JSON))
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake_llm(FULL_JSON))
     parsed = profile_agent.extract_increment(
         session, user_id=student.id, text="我学过工程力学，想准备机器人比赛"
     )
@@ -113,7 +113,7 @@ def test_increment_is_persisted(session: Session, student, monkeypatch: pytest.M
 
 def test_merge_keeps_old_values(session: Session, student, monkeypatch: pytest.MonkeyPatch):
     """第二次只说薄弱点时，第一次记下的目标不能被抹掉。"""
-    monkeypatch.setattr("app.services.gateway.generate", _fake_llm(FULL_JSON))
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake_llm(FULL_JSON))
     first = profile_agent.persist_increment(
         session,
         user_id=student.id,
@@ -122,7 +122,7 @@ def test_merge_keeps_old_values(session: Session, student, monkeypatch: pytest.M
     )
     assert first is not None
 
-    monkeypatch.setattr("app.services.gateway.generate", _fake_llm(PARTIAL_JSON))
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake_llm(PARTIAL_JSON))
     second = profile_agent.persist_increment(
         session,
         user_id=student.id,
@@ -137,7 +137,7 @@ def test_merge_keeps_old_values(session: Session, student, monkeypatch: pytest.M
 
 def test_confidence_only_rises(session: Session, student, monkeypatch: pytest.MonkeyPatch):
     """置信度只升不降：已确认的信息不会因一次模糊表述被降级。"""
-    monkeypatch.setattr("app.services.gateway.generate", _fake_llm(FULL_JSON))
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake_llm(FULL_JSON))
     profile_agent.persist_increment(
         session,
         user_id=student.id,
@@ -145,7 +145,7 @@ def test_confidence_only_rises(session: Session, student, monkeypatch: pytest.Mo
         evidence_hash="h1",
     )
     low = FULL_JSON.replace('"goal": 0.9', '"goal": 0.2')
-    monkeypatch.setattr("app.services.gateway.generate", _fake_llm(low))
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake_llm(low))
     record = profile_agent.persist_increment(
         session,
         user_id=student.id,
@@ -158,7 +158,7 @@ def test_confidence_only_rises(session: Session, student, monkeypatch: pytest.Mo
 
 def test_same_evidence_is_ignored(session: Session, student, monkeypatch: pytest.MonkeyPatch):
     """同一句话重复提交不会把画像改写两遍（hash 去重）。"""
-    monkeypatch.setattr("app.services.gateway.generate", _fake_llm(FULL_JSON))
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake_llm(FULL_JSON))
     parsed = profile_agent.extract_increment(session, user_id=student.id, text="同一句")
     first = profile_agent.persist_increment(
         session, user_id=student.id, parsed=parsed, evidence_hash="same"
@@ -175,7 +175,7 @@ def test_same_evidence_is_ignored(session: Session, student, monkeypatch: pytest
 
 def test_learn_from_question_uses_own_session(session: Session, student, monkeypatch: pytest.MonkeyPatch):
     """后台入口用独立会话：调用方会话关闭后画像仍然写进去了。"""
-    monkeypatch.setattr("app.services.gateway.generate", _fake_llm(FULL_JSON))
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake_llm(FULL_JSON))
     created = profile_agent.learn_from_question(student.id, "我学过工程力学，想准备机器人比赛")
     assert created is not None
 
@@ -193,7 +193,7 @@ def test_learn_from_question_swallows_errors(student, monkeypatch: pytest.Monkey
     async def _boom(session, **kwargs):  # noqa: ANN001, ARG001
         raise RuntimeError("模拟 LLM 崩溃")
 
-    monkeypatch.setattr("app.services.gateway.generate", _boom)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _boom)
     assert profile_agent.learn_from_question(student.id, "我零基础") is None
 
 

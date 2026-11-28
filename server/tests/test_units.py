@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-from app.services import indexing
-from app.services.validators import (
+from app.services.knowledge import ingestion
+from app.services.agents.validators import (
     ValidationFailure,
     extract_json,
     validate_grading,
@@ -21,7 +21,7 @@ def test_split_text_keeps_all_sentences():
     """每一句都必须完整出现在某个分块里（不丢内容）。"""
     sentences = [f"第{i}句：机械臂的关节需要伺服电机驱动。" for i in range(1, 31)]
     text = "".join(sentences)
-    chunks = indexing.split_text(text, target=120, overlap=20)
+    chunks = ingestion.split_text(text, target=120, overlap=20)
     joined = "".join(chunks)
     for sentence in sentences:
         assert sentence in joined or sentence in "".join(chunks)
@@ -30,7 +30,7 @@ def test_split_text_keeps_all_sentences():
 def test_split_text_handles_no_punctuation():
     """无标点的长文本按字符硬切，不返回空列表。"""
     text = "机械" * 1000
-    chunks = indexing.split_text(text, target=200, overlap=20)
+    chunks = ingestion.split_text(text, target=200, overlap=20)
     assert chunks
     assert all(len(chunk) <= 220 for chunk in chunks)
 
@@ -38,8 +38,8 @@ def test_split_text_handles_no_punctuation():
 def test_split_text_respects_max_chunks():
     """超长输入被截断到上限，防止打爆索引。"""
     text = "机械臂。" * 200_000
-    chunks = indexing.split_text(text)
-    assert len(chunks) <= indexing.MAX_CHUNKS_PER_DOC
+    chunks = ingestion.split_text(text)
+    assert len(chunks) <= ingestion.MAX_CHUNKS_PER_DOC
 
 
 def test_validate_profile_fills_missing_dimensions():

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migrate_knowledge_v2.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "migrations" / "migrate_knowledge_v2.py"
 
 
 @pytest.fixture(scope="module")

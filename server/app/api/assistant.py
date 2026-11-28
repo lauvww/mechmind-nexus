@@ -35,10 +35,9 @@ from app.models import AgentRun, User
 from app.models.profile import PROFILE_DIMENSIONS
 from app.services.agents import profile as profile_agent
 from app.services.agents import tutor as tutor_agent
-from app.services.agents.orchestrator import begin, finish_run, profile_summary
-from app.services.async_bridge import run_async
-from app.services.scope import GLOBAL_VISIBLE
-from app.services.trace import StepTimer
+from app.services.agents.runtime import StepTimer, begin, finish_run, profile_summary
+from app.services.knowledge.scope import GLOBAL_VISIBLE
+from app.services.llm.async_bridge import run_async
 
 logger = logging.getLogger(__name__)
 

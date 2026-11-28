@@ -12,19 +12,19 @@ from sqlmodel import Session, select
 
 from app.config import settings
 from app.models import ChunkVector, EmbeddingMeta, KnowledgeChunk
-from app.services import embedding_local, indexing, scope, vector_index
+from app.services.knowledge import embedding, ingestion, scope, vector_index
 from tests.conftest import add_document
 
 
 @pytest.fixture(scope="module")
 def model_ready() -> bool:
-    return embedding_local.LocalEmbedder(
+    return embedding.LocalEmbedder(
         settings.embedding_path, threads=8, batch_size=16
     ).files_present()
 
 
 def _needs_model() -> None:
-    if not embedding_local.LocalEmbedder(
+    if not embedding.LocalEmbedder(
         settings.embedding_path, threads=8, batch_size=16
     ).files_present():
         pytest.skip(f"本地向量模型缺失：{settings.embedding_path}")
@@ -57,7 +57,7 @@ def test_build_index_creates_one_vector_per_chunk(session: Session, course):
     for row in rows:
         assert row.dimension == 384
         assert len(row.vector_data) == 384 * 4
-        assert row.model_name == embedding_local.MODEL_NAME
+        assert row.model_name == embedding.MODEL_NAME
         assert row.model_version == vector_index.MODEL_VERSION
         assert row.content_hash
 
@@ -128,7 +128,7 @@ def test_search_vectors_respects_candidate_filter(session: Session, course):
     allowed = [all_hits[0][0]]
     filtered = vector_index.search_vectors(
         session,
-        embedding_local.encode_one("失效形式"),
+        embedding.encode_one("失效形式"),
         scope=scope.for_course(course.course_uuid),
         candidate_ids=allowed,
         top_k=3,

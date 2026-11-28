@@ -6,7 +6,7 @@
  * 同时保留「高级用户直接编辑 JSON」入口。
  *
  * 兼容策略：只读写 v1 已知字段 + 本项目查看器新增的可选字段，
- * 其余字段（dimensions_mm / scale_to_unit 等）原样保留，不丢数据。
+ * 其余字段（dimensions_mm 等）原样保留，不丢数据。
  */
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
@@ -40,12 +40,11 @@ const emit = defineEmits<{ (e: 'update:modelValue', value: Record<string, unknow
 const jsonText = ref('')
 
 /** 已知字段之外的内容原样保留 */
-const PASSTHROUGH = new Set(['dimensions_mm', 'scale_to_unit'])
+const PASSTHROUGH = new Set(['dimensions_mm'])
 
 const draft = ref<Record<string, unknown>>({})
 /** 输入框本地草稿：逐字符输入不立刻落库/重算，失焦或回车才提交 */
 const localLabels = ref<Record<string, string>>({})
-const localKp = ref<Record<string, string>>({})
 
 function clone(value: Record<string, unknown>): Record<string, unknown> {
   return JSON.parse(JSON.stringify(value ?? {})) as Record<string, unknown>
@@ -57,16 +56,13 @@ watch(
     draft.value = clone(value)
     jsonText.value = JSON.stringify(draft.value, null, 2)
     const labels: Record<string, string> = {}
-    const kps: Record<string, string> = {}
     const nodes = draft.value.nodes
     if (nodes && typeof nodes === 'object' && !Array.isArray(nodes)) {
       for (const [name, entry] of Object.entries(nodes as Record<string, Record<string, unknown>>)) {
         labels[name] = typeof entry?.label === 'string' ? entry.label : ''
-        kps[name] = entry?.kp_id == null ? '' : String(entry.kp_id)
       }
     }
     localLabels.value = labels
-    localKp.value = kps
   },
   { immediate: true, deep: true },
 )
@@ -198,14 +194,6 @@ function commitNodeLabel(name: string): void {
   commit()
 }
 
-function setNodeKpDraft(name: string, value: string): void {
-  localKp.value = { ...localKp.value, [name]: value }
-}
-
-function commitNodeKp(name: string): void {
-  setNodeKp(name, localKp.value[name] ?? '')
-}
-
 function addNode(): void {
   const names = new Set(Object.keys(nodeMap.value))
   let index = 1
@@ -234,16 +222,6 @@ function removeNode(name: string): void {
     explode.nodes = (explode.nodes as string[]).filter((item) => item !== name)
     draft.value.explode = explode
   }
-  commit()
-}
-
-function setNodeKp(name: string, value: string): void {
-  const nodes = { ...nodeMap.value }
-  const entry = { ...(nodes[name] ?? {}) }
-  if (value.trim()) entry.kp_id = value.trim()
-  else delete entry.kp_id
-  nodes[name] = entry
-  draft.value.nodes = nodes
   commit()
 }
 
@@ -412,18 +390,6 @@ function passthroughSummary(): string {
                 @update:model-value="(value: string) => setNodeLabel(name, value)"
                 @blur="commitNodeLabel(name)"
                 @keyup.enter="commitNodeLabel(name)"
-              />
-            </template>
-          </el-table-column>
-          <el-table-column label="知识点 id" width="120">
-            <template #default="{ row: name }">
-              <el-input
-                :model-value="localKp[name] ?? ''"
-                size="small"
-                placeholder="kp_id"
-                @update:model-value="(value: string) => setNodeKpDraft(name, value)"
-                @blur="commitNodeKp(name)"
-                @keyup.enter="commitNodeKp(name)"
               />
             </template>
           </el-table-column>

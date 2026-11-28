@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import Boolean, Column, DateTime, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, Index, Integer, String, func
 from sqlmodel import Field, SQLModel
 
 
@@ -50,6 +50,14 @@ class User(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(DateTime, nullable=False))
     updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(DateTime, nullable=False))
 
+
+# 用户名是登录标识，唯一性不能只靠"先查后插"：数据库层再兜一层。
+# 用 lower() 保证大小写不敏感；索引随 SQLModel.metadata.create_all 建到新库。
+Index(
+    "ux_mm_user_username_lower",
+    func.lower(User.username),
+    unique=True,
+)
 
 
 __all__ = ["User", "UserRole", "utcnow"]

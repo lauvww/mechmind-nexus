@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 from sqlmodel import Session
 
-from app.services import indexing, retrieval, scope
+from app.services.knowledge import ingestion, retrieval, scope
 from tests.conftest import add_document
 
 
@@ -106,8 +106,8 @@ def test_search_does_not_leak_other_courses(session: Session, corpus: dict, othe
 def test_indexing_is_idempotent(session: Session, corpus: dict):
     """重复导入同一正文不会累积分块（按 content_hash 复用）。"""
     document = corpus["documents"][0]
-    before = indexing.course_index_state(session, corpus["course"].course_uuid)["chunk_count"]
-    chunk, created = indexing.create_chunk(
+    before = ingestion.course_index_state(session, corpus["course"].course_uuid)["chunk_count"]
+    chunk, created = ingestion.create_chunk(
         session,
         title=document.title,
         content=document.content,
@@ -115,31 +115,31 @@ def test_indexing_is_idempotent(session: Session, corpus: dict):
     )
     assert created is False
     assert chunk.id == document.id
-    after = indexing.course_index_state(session, corpus["course"].course_uuid)["chunk_count"]
+    after = ingestion.course_index_state(session, corpus["course"].course_uuid)["chunk_count"]
     assert after == before
 
 
 def test_split_text_bounds_and_preserves_content():
     """分块不超长，且不丢关键内容。"""
     text = "机械臂由基座、连杆、关节和末端执行器组成。" * 40
-    chunks = indexing.split_text(text, target=200, overlap=40)
+    chunks = ingestion.split_text(text, target=200, overlap=40)
     assert len(chunks) > 1
     assert all(len(chunk) <= 260 for chunk in chunks)
     assert "末端执行器" in "".join(chunks)
 
 
 def test_split_text_empty_returns_empty_list():
-    assert indexing.split_text("   ") == []
+    assert ingestion.split_text("   ") == []
 
 
 def test_vector_rerank_skipped_without_embedding_model(
     session: Session, corpus: dict, monkeypatch: pytest.MonkeyPatch
 ):
     """供应商未配置 embedding_model 时，向量重排应静默跳过并返回 BM25 结果。"""
-    from app.services.gateway import ProviderConfig
+    from app.services.llm.gateway import ProviderConfig
 
     monkeypatch.setattr(
-        "app.services.gateway.resolve_provider",
+        "app.services.llm.gateway.resolve_provider",
         lambda _session: ProviderConfig(
             name="t", base_url="http://127.0.0.1:9/v1", api_key="", embedding_model=""
         ),
@@ -152,10 +152,10 @@ def test_vector_rerank_applies_cosine_blend(
     session: Session, corpus: dict, monkeypatch: pytest.MonkeyPatch
 ):
     """配置了 embedding_model 且嵌入可用时，分数落在 [0,1] 的混合区间。"""
-    from app.services.gateway import ProviderConfig
+    from app.services.llm.gateway import ProviderConfig
 
     monkeypatch.setattr(
-        "app.services.gateway.resolve_provider",
+        "app.services.llm.gateway.resolve_provider",
         lambda _session: ProviderConfig(
             name="t", base_url="http://127.0.0.1:9/v1", api_key="k", embedding_model="text-embed"
         ),
@@ -164,7 +164,7 @@ def test_vector_rerank_applies_cosine_blend(
     async def fake_embed(provider, texts):  # noqa: ANN001
         return [[1.0, 0.0]] + [[1.0, 0.0] for _ in texts[1:]]
 
-    monkeypatch.setattr("app.services.gateway.embed_texts", fake_embed)
+    monkeypatch.setattr("app.services.llm.gateway.embed_texts", fake_embed)
     results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "关节 驱动", top_k=2)
     assert results
     assert all(0.0 <= row.score <= 1.0 for row in results)

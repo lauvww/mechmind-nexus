@@ -35,19 +35,19 @@
 
 ## 关键路径
 
-- 源码：`server/`（FastAPI）、`web/`（Vue3）；本项目新增 `assets3d/`、`data/courses/`、`scripts/`
+- 源码：`server/`（FastAPI）、`web/`（Vue3）；本项目新增 `assets3d/`、`scripts/`
 - 配置：`server/.env`（不提交）；LLM 供应商可经管理端加密入库
 - 文档：`docx/`（技术方案 `docx/README.md` 为唯一真相源）
 - 测试：`server/tests/`（pytest）
-- 3D 资产：`assets3d/`（GLB + manifest）；转换脚本 `scripts/step_to_glb.py`
-- 知识库：`data/courses/<course_slug>/`
+- 3D 资产：`assets3d/`（GLB + manifest）；转换能力在 `server/app/services/assets3d/converter.py`，批量入口 `scripts/ops/step_to_glb.py`
+- 知识库：SQLite（`server/data/mechmind.db`），正文不带书名/作者/路径
 - 无二开基座遗留（`base/` 已删除）
 
 ## 验证方式
 
 - 构建：`cd web && npm ci && npm run build`；`cd server && ../.venv/bin/python -m pytest -q`
 - 测试：pytest 全覆盖 + 关键链路真实 Chromium 验收
-- 本地运行：`bash scripts/restart_api.sh`（单端口 8000，FastAPI 托管 dist）；降级模式（无 Key）全流程可演
+- 本地运行：`bash scripts/ops/restart_api.sh`（单端口 8000，FastAPI 托管 dist）；降级模式（无 Key）全流程可演
 
 ## 安全规则
 
@@ -56,6 +56,12 @@
 
 ## 课程范围
 
-已建 7 门课程：机械设计、机械原理、工程力学与动力学、机械制造工艺、材料与热处理、
-润滑与轴承寿命、设备使用与维护；知识库规模与授权见 `docx/知识库与RAG语料.md`。
+已建 12 门课程，分三个方向：
+
+- **机械基础与设计**：机械制图、工程力学（理论力学 + 材料力学）、机械原理、机械设计、机械控制工程
+- **机械制造与材料成型**：机械制造技术、材料科学基础、材料成型技术、冲压成形与模具设计、注射成型工艺与材料应用
+- **汽车工程**：汽车构造、汽车理论
+
+知识库规模、分块与检索策略见 `docx/知识库与RAG语料.md`。机械原理、机械设计本轮没有新教材，
+内容来自旧库按重叠去重重切；机械设计手册第 1–4 卷待转换完成后增量补入。
 报名与团队信息在比赛侧资料中维护，不写入本仓库。

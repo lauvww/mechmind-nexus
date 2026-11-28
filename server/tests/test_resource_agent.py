@@ -10,8 +10,8 @@ from sqlmodel import Session, select
 
 from app.models import LearningResource, QuizItem
 from app.services.agents import resource as resource_agent
-from app.services.gateway import LLMResult
-from app.services.validators import ValidationFailure, validate_resource
+from app.services.llm.gateway import LLMResult
+from app.services.agents.validators import ValidationFailure, validate_resource
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +193,7 @@ def test_llm_output_is_validated_and_saved(
     async def _fake(session, **kwargs):  # noqa: ANN001, ARG001
         return LLMResult(text=payload, model="fake", prompt_tokens=100, completion_tokens=200)
 
-    monkeypatch.setattr("app.services.gateway.generate", _fake)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _fake)
     result = resource_agent.run_resource_generation(
         session,
         user_id=teacher.id,
@@ -217,7 +217,7 @@ def test_invalid_llm_output_is_retried_then_marked_draft(
         calls["n"] += 1
         return LLMResult(text='{"title":"t","questions":[]}', model="fake")
 
-    monkeypatch.setattr("app.services.gateway.generate", _bad)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _bad)
     result = resource_agent.run_resource_generation(
         session,
         user_id=teacher.id,
@@ -242,7 +242,7 @@ def test_retry_with_valid_output_succeeds(
         calls["n"] += 1
         return LLMResult(text='{"title":"坏了"}' if calls["n"] == 1 else good, model="fake")
 
-    monkeypatch.setattr("app.services.gateway.generate", _flaky)
+    monkeypatch.setattr("app.services.llm.gateway.generate", _flaky)
     result = resource_agent.run_resource_generation(
         session,
         user_id=teacher.id,

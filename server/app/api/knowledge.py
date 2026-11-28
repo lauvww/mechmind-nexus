@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import io
 import logging
 from typing import Optional
 
@@ -31,13 +30,23 @@ from app.models import (
     User,
 )
 from app.models.user import utcnow
-from app.services import indexing, retrieval, scope
+from app.services.knowledge import ingestion, retrieval, scope
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 单次导入 20MB 上限
+
+# 教材入库只接受纯文本：扩展名 + MIME 双重校验。
+# 浏览器/命令行对 .md 常报 text/markdown、text/plain 或 application/octet-stream。
+_ALLOWED_UPLOAD_MIMES = {
+    "",
+    "text/plain",
+    "text/markdown",
+    "text/x-markdown",
+    "application/octet-stream",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -122,14 +131,14 @@ def index_status(
     """返回内容数、token 估算与每章内容数。"""
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
-    state = indexing.course_index_state(session, course.course_uuid)
+    state = ingestion.course_index_state(session, course.course_uuid)
     state["bm25_index"] = _index_brief(session, "bm25")
     state["embedding_index"] = _index_brief(session, "embedding")
     return state
 
 
 def _index_brief(session: Session, index_type: str) -> Optional[dict]:
-    row = indexing.current_index(session, index_type)
+    row = ingestion.current_index(session, index_type)
     if row is None:
         return None
     return {
@@ -153,21 +162,21 @@ def rebuild_index(
     """让课程的知识内容重新参与检索，并登记一次索引状态。
 
     BM25 是进程内索引，重建 = 失效缓存后按当前范围重新加载；
-    向量索引由 ``scripts/build_vector_index.py`` 增量构建（内容不变则跳过）。
+    向量索引由 ``python scripts/ops/cli.py index-build`` 增量构建（内容不变则跳过）。
     """
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
 
-    state = indexing.course_index_state(session, course.course_uuid)
+    state = ingestion.course_index_state(session, course.course_uuid)
     retrieval.invalidate_cache()
 
-    from app.services import embedding_local
+    from app.services.knowledge import embedding
 
-    if not embedding_local.available():
+    if not embedding.available():
         note = "本地向量模型不可用，当前只走 BM25"
     else:
-        note = "向量索引未重建；如需补齐请运行 scripts/build_vector_index.py"
-    indexing.record_index(
+        note = "向量索引未重建；如需补齐请运行 python scripts/ops/cli.py index-build --all"
+    ingestion.record_index(
         session,
         index_type="bm25",
         status="ready",
@@ -339,7 +348,7 @@ def _store_chunks(
     course = get_course_or_404(session, course_uuid)
     valid_ids = _validate_kp_ids(session, int(course.id), kp_ids)
 
-    result = indexing.import_text(
+    result = ingestion.import_text(
         session,
         course_uuid=course.course_uuid,
         text=text,
@@ -351,7 +360,7 @@ def _store_chunks(
     # auto_index 只影响是否登记索引状态：BM25 是进程内索引，内容落库即生效，
     # 这里清缓存后下一次检索自然重建；向量由独立脚本增量构建。
     if auto_index:
-        indexing.record_index(
+        ingestion.record_index(
             session,
             index_type="bm25",
             status="ready",
@@ -401,28 +410,39 @@ def create_chunks(
     )
 
 
-def _decode_upload(raw: bytes, filename: str) -> tuple[str, str]:
-    """把上传内容解码成纯文本，返回 ``(文本, content_type)``。"""
+def _decode_upload(raw: bytes, filename: str, mime: str = "") -> tuple[str, str]:
+    """把上传内容解码成纯文本，返回 ``(文本, content_type)``。
+
+    **只接受 .md / .txt**，并同时校验扩展名与 MIME。PDF 需要在离线阶段完成
+    解析与噪声清理（页眉页脚、OCR 错误、排版残留），直接入库会污染知识库；
+    需要 PDF 资料时先转成 Markdown 再上传。编码先试 UTF-8（含 BOM），再回退
+    GB18030（Windows 中文文本常见），两者都失败则明确拒绝。
+    """
     lower = (filename or "").lower()
     if lower.endswith(".pdf"):
+        raise HTTPException(
+            status_code=422,
+            detail="PDF 请先转成 Markdown 或纯文本再上传（PDF 的页眉页脚与 OCR 噪声会污染知识库）",
+        )
+    if not lower.endswith((".md", ".txt")):
+        raise HTTPException(status_code=422, detail="只支持 .md / .txt 文件")
+
+    normalized_mime = (mime or "").split(";", 1)[0].strip().lower()
+    if normalized_mime not in _ALLOWED_UPLOAD_MIMES:
+        raise HTTPException(
+            status_code=415,
+            detail=f"文件类型不支持：{normalized_mime or '未知'}（教材入库只接受 .md / .txt 纯文本）",
+        )
+
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
-            from pypdf import PdfReader
-        except ImportError as exc:  # pragma: no cover - requirements 已固定 pypdf
-            raise HTTPException(status_code=500, detail="服务端缺少 pypdf，无法解析 PDF") from exc
-        try:
-            reader = PdfReader(io.BytesIO(raw))
-            text = "\n".join((page.extract_text() or "") for page in reader.pages)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"PDF 解析失败：{exc}") from exc
-        return text.strip(), "text"
-    if lower.endswith(".md"):
-        return raw.decode("utf-8", errors="replace").strip(), "text"
-    if lower.endswith(".txt"):
-        return raw.decode("utf-8", errors="replace").strip(), "text"
-    raise HTTPException(status_code=422, detail="只支持 .txt / .md / .pdf 文件")
+            return raw.decode(encoding).strip(), "text"
+        except UnicodeDecodeError:
+            continue
+    raise HTTPException(status_code=422, detail="文件编码无法识别，请另存为 UTF-8 或 GB18030")
 
 
-@router.post("/knowledge/chunks/upload", summary="导入知识文件（txt/md/pdf）")
+@router.post("/knowledge/chunks/upload", summary="导入知识文件（md/txt）")
 def upload_chunks(
     course_uuid: str = Form(...),
     kp_ids: str = Form(..., description="逗号分隔的知识点 id"),
@@ -431,7 +451,7 @@ def upload_chunks(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """multipart 导入：txt / md 直读，PDF 用 pypdf 抽取文本。"""
+    """multipart 导入：只接受 txt / md 纯文本，PDF 需先在离线阶段转成 Markdown。"""
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
 
@@ -448,7 +468,7 @@ def upload_chunks(
     if not ids:
         raise HTTPException(status_code=422, detail="请至少选择一个知识点")
 
-    text, content_type = _decode_upload(raw, file.filename or "")
+    text, content_type = _decode_upload(raw, file.filename or "", file.content_type or "")
     if not text:
         raise HTTPException(status_code=422, detail="未能从文件中提取到文本")
 
@@ -569,7 +589,7 @@ def delete_chunk(
         raise HTTPException(status_code=404, detail="课程不存在")
     ensure_can_edit(user, course)
 
-    from app.services import vector_index
+    from app.services.knowledge import vector_index
 
     vector_index.delete_vectors(session, [chunk_id])
     session.delete(row)

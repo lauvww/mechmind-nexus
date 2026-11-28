@@ -232,6 +232,32 @@ function closePreview(): void {
 onMounted(refresh)
 
 const uploadingGlb = ref(false)
+const convertRef = ref<{ clearFiles: () => void } | null>(null)
+
+const convertingCad = ref(false)
+
+/** 上传 STEP/IGES/STL，由服务端转成 GLB，并回填模型地址与显示配置。 */
+async function convertCad(uploadFile: { raw?: File }): Promise<void> {
+  const file = uploadFile.raw
+  if (!file) return
+  convertingCad.value = true
+  try {
+    const result = await mech.convertCad(file, form.name || file.name.replace(/\.[^.]+$/, ''))
+    form.glb_path = result.media.media_uuid
+    if (!form.name) form.name = result.suggested_name
+    form.manifest = result.manifest as Record<string, unknown>
+    const { parts, triangles, elapsed } = result.stats
+    ElMessage.success(
+      `已转换：${parts} 个零件 / ${triangles.toLocaleString()} 三角面 / ${elapsed.toFixed(1)}s`,
+    )
+    for (const warning of result.stats.warnings) ElMessage.warning(warning)
+  } catch (error) {
+    ElMessage.error(`转换失败：${(error as Error).message}`)
+  } finally {
+    convertingCad.value = false
+  }
+  convertRef.value?.clearFiles()
+}
 
 async function uploadGlb(uploadFile: { raw?: File }): Promise<void> {
   const file = uploadFile.raw
@@ -576,11 +602,23 @@ watch(
               ref="uploadRef"
               :on-change="uploadGlb"
             >
-              <el-button :loading="uploadingGlb">上传文件</el-button>
+              <el-button :loading="uploadingGlb">上传 GLB</el-button>
+            </el-upload>
+            <el-upload
+              :auto-upload="false"
+              :limit="1"
+              accept=".step,.stp,.iges,.igs,.stl"
+              :show-file-list="false"
+              ref="convertRef"
+              :on-change="convertCad"
+            >
+              <el-button :loading="convertingCad" title="上传 STEP/IGES/STL，服务端转成 GLB">
+                上传 CAD 转换
+              </el-button>
             </el-upload>
           </div>
           <div class="mm-muted tip">
-            支持上传 GLB 文件，或填写可直接访问的模型地址。
+            可直接上传 GLB，或上传 STEP/STP/IGES/STL 由服务器转换（自动生成显示配置，转换后可继续调整）。
           </div>
         </el-form-item>
         <el-form-item label="显示配置">

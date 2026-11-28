@@ -31,7 +31,7 @@ from app.db import get_session
 from app.models import LearningPathStep, LearningResource, User, UserRole
 from app.models.resources import RESOURCE_TYPES
 from app.models.user import utcnow
-from app.services.resource_payload import resource_payload as payload
+from app.services.resources.payload import resource_payload as payload
 from app.services.agents import resource as resource_agent
 
 logger = logging.getLogger(__name__)
@@ -103,7 +103,7 @@ def generate_resource_stream(
     ensure_can_edit(user, course)
     get_kp_or_404(session, body.kp_id, body.course_uuid)
 
-    from app.api.sse_jobs import resource_events, run_sync_agent_stream
+    from app.core.sse import resource_events, run_sync_agent_stream
 
     events = run_sync_agent_stream(
         resource_agent.run_resource_generation,

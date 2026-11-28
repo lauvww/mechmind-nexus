@@ -30,16 +30,16 @@ from app.models import (
     MasteryRecord,
 )
 from app.models.user import utcnow
-from app.services import gateway
-from app.services.agents.orchestrator import (
+from app.services.llm import gateway
+from app.services.agents.runtime import (
     RunContext,
     begin,
     finish_run,
     profile_summary,
 )
-from app.services.async_bridge import run_async
-from app.services.trace import StepTimer
-from app.services.validators import ValidationFailure, extract_json, validate_path
+from app.services.llm.async_bridge import run_async
+from app.services.agents.runtime import StepTimer
+from app.services.agents.validators import ValidationFailure, extract_json, validate_path
 
 logger = logging.getLogger(__name__)
 
@@ -315,7 +315,7 @@ def run_path_generation(
         )
         # 学习路径的检索范围 = 当前课程 + 规划出的各知识点（含其关联知识点），
         # 供后续资源/答疑沿用同一条范围口径；这里只记录范围规模。
-        from app.services import scope as scope_mod
+        from app.services.knowledge import scope as scope_mod
 
         plan_scope = scope_mod.for_points(
             course_uuid, [int(point.id) for point in points if point.id is not None]

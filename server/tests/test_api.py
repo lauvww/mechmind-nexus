@@ -566,7 +566,7 @@ def test_assistant_answers_out_of_corpus_without_citations(
     client: TestClient, student_headers, corpus, monkeypatch: pytest.MonkeyPatch
 ):
     """库外问题也作答（模型知识），但引用为空——证据分层而不是拒答。"""
-    from app.services.gateway import LLMResult
+    from app.services.llm.gateway import LLMResult
 
     async def _fake_stream(session, **kwargs):  # noqa: ANN001, ARG001
         yield {"type": "delta", "text": "这类问题可以按通用知识理解……"}
@@ -817,7 +817,7 @@ def test_provider_key_is_encrypted_in_db(client: TestClient, admin_headers, sess
     assert "plain-secret-123" not in row.api_key_encrypted
 
     # 能正确解密回原值（证明加密可逆且用同一派生密钥）
-    from app.services.crypto import decrypt_secret
+    from app.services.llm.security import decrypt_secret
 
     assert decrypt_secret(row.api_key_encrypted) == "plain-secret-123"
 
@@ -1163,3 +1163,101 @@ def test_global_draft_owner_can_get_detail(client: TestClient, teacher_headers):
     detail = client.get(f"/api/v1/mechmind/assets3d/{asset['id']}", headers=teacher_headers)
     assert detail.status_code == 200, detail.text
     assert detail.json()["id"] == asset["id"]
+
+
+def test_knowledge_upload_rejects_pdf(client: TestClient, teacher_headers, corpus):
+    """PDF 不允许直接入库：页眉页脚与 OCR 噪声会污染知识库。"""
+    course = corpus["course"]
+    kp_id = corpus["point"].id
+
+    response = client.post(
+        "/api/v1/mechmind/knowledge/chunks/upload",
+        data={"course_uuid": course.course_uuid, "kp_ids": str(kp_id)},
+        files={"file": ("讲义.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        headers=teacher_headers,
+    )
+    assert response.status_code == 422, response.text
+    assert "Markdown" in response.text
+
+
+def test_knowledge_upload_accepts_markdown(client: TestClient, teacher_headers, corpus):
+    """md/txt 是允许的入库格式。"""
+    course = corpus["course"]
+    kp_id = corpus["point"].id
+
+    response = client.post(
+        "/api/v1/mechmind/knowledge/chunks/upload",
+        data={"course_uuid": course.course_uuid, "kp_ids": str(kp_id)},
+        files={"file": ("讲义.md", "# 齿轮\n\n齿轮传动的失效形式包括轮齿折断。".encode(), "text/markdown")},
+        headers=teacher_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["chunks"] >= 1
+
+
+def test_assets3d_convert_rejects_non_cad(client: TestClient, teacher_headers):
+    response = client.post(
+        "/api/v1/mechmind/assets3d/convert",
+        files={"file": ("part.glb", b"glTF", "application/octet-stream")},
+        headers=teacher_headers,
+    )
+    assert response.status_code == 422, response.text
+    assert "step" in response.text.lower()
+
+
+def test_assets3d_convert_rejects_student(client: TestClient, student_headers):
+    response = client.post(
+        "/api/v1/mechmind/assets3d/convert",
+        files={"file": ("part.step", b"ISO-10303-21;", "application/octet-stream")},
+        headers=student_headers,
+    )
+    assert response.status_code == 403, response.text
+
+
+def test_assets3d_convert_calls_converter(
+    client: TestClient, teacher_headers, monkeypatch
+):
+    """转换端点：把字节交给 cad_convert，再把 GLB 登记成媒体文件。"""
+    import app.services.assets3d.converter as cad
+
+    captured: dict = {}
+
+    def fake_convert(path, out_dir, *, tolerance=0.1, model_id=None, **_):
+        captured["suffix"] = path.suffix
+        captured["tolerance"] = tolerance
+        (out_dir / f"{model_id}.glb").write_bytes(b"glTF\x02\x00\x00\x00fake")
+        return (
+            {"nodes": {"box": {"label": "方块"}}, "dimensions_mm": [10, 10, 10]},
+            {
+                "model_id": model_id,
+                "parts": 1,
+                "triangles": 12,
+                "glb_bytes": 16,
+                "elapsed": 0.1,
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(cad, "convert_file", fake_convert)
+    response = client.post(
+        "/api/v1/mechmind/assets3d/convert",
+        data={"name": "测试方块", "tolerance": "0.2"},
+        files={"file": ("方块.step", b"ISO-10303-21;\n", "application/octet-stream")},
+        headers=teacher_headers,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert captured["suffix"] == ".step"
+    assert captured["tolerance"] == 0.2
+    assert body["suggested_name"] == "测试方块"
+    assert body["manifest"]["nodes"]["box"]["label"] == "方块"
+    assert body["media"]["filename"] == "测试方块.glb"
+    assert body["media"]["mime"] == "model/gltf-binary"
+
+    # 返回的媒体能立刻作为 glb_path 建资产
+    created = client.post(
+        "/api/v1/mechmind/assets3d",
+        json={"name": "测试方块", "glb_path": body["media"]["media_uuid"]},
+        headers=teacher_headers,
+    )
+    assert created.status_code == 200, created.text

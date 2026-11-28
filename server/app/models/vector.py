@@ -56,7 +56,7 @@ class EmbeddingMeta(SQLModel, table=True):
 
     用途：
     - ``signature``：规范知识内容的指纹。内容重建后指纹变化，
-      由 :func:`app.services.vector_index.is_fresh` 判断向量是否过期；
+      由 :func:`app.services.knowledge.vector_index.is_fresh` 判断向量是否过期；
     - ``built_at`` / ``model`` / ``dim`` / ``model_version``：运维排查用。
     """
 
