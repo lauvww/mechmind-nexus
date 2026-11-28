@@ -20,8 +20,10 @@ import logging
 import re
 from typing import Optional
 
+from sqlalchemy import text
 from sqlmodel import Session, select
 
+from app.core.time import iso_utc
 from app.models import (
     Course,
     KnowledgePoint,
@@ -223,27 +225,61 @@ def grade_subjective(
     }, False
 
 
-def update_mastery(
-    record: Optional[MasteryRecord], *, user_id: int, kp_id: int, score: float
-) -> MasteryRecord:
-    """用 EMA 更新掌握度（首次作答直接取本次分数）。"""
-    if record is None:
-        record = MasteryRecord(
-            user_id=user_id,
-            kp_id=kp_id,
-            mastery=round(max(0.0, min(1.0, score)), 4),
-            attempts=1,
-            last_score=round(score, 4),
-            updated_at=utcnow(),
+_MASTERY_UPSERT_SQL = text(
+    """
+    INSERT INTO mm_mastery_record
+        (user_id, kp_id, mastery, attempts, last_score, updated_at)
+    VALUES
+        (:user_id, :kp_id, :score, 1, :score, :now)
+    ON CONFLICT(user_id, kp_id) DO UPDATE SET
+        mastery = round(
+            (1.0 - :alpha) * mm_mastery_record.mastery + :alpha * excluded.mastery,
+            4
+        ),
+        attempts = mm_mastery_record.attempts + 1,
+        last_score = excluded.last_score,
+        updated_at = excluded.updated_at
+    RETURNING mastery, attempts, last_score
+    """
+)
+
+
+def apply_mastery_score(
+    session: Session, *, user_id: int, kp_id: int, score: float
+) -> dict:
+    """原子更新掌握度并返回本次变化。
+
+    SQLite 的 ``INSERT ... ON CONFLICT DO UPDATE`` 在同一条语句里完成
+    "首次插入 / 后续 EMA 累加"，两个并发请求不会互相覆盖 attempts，
+    首次并发插入也不会撞唯一约束。``before`` 取本语句执行前读到的值。
+    """
+    safe_score = round(max(0.0, min(1.0, float(score))), 4)
+    existing = session.exec(
+        select(MasteryRecord).where(
+            MasteryRecord.user_id == user_id, MasteryRecord.kp_id == kp_id
         )
-        return record
-    record.mastery = round(
-        max(0.0, min(1.0, (1 - EMA_ALPHA) * record.mastery + EMA_ALPHA * score)), 4
-    )
-    record.attempts = (record.attempts or 0) + 1
-    record.last_score = round(score, 4)
-    record.updated_at = utcnow()
-    return record
+    ).first()
+    before = float(existing.mastery) if existing is not None else 0.0
+    now = utcnow()
+    row = session.execute(
+        _MASTERY_UPSERT_SQL,
+        {
+            "user_id": user_id,
+            "kp_id": kp_id,
+            "score": safe_score,
+            "alpha": EMA_ALPHA,
+            "now": now.isoformat(" "),
+        },
+    ).one()
+    return {
+        "kp_id": kp_id,
+        "kp_code": "",
+        "kp_title": "",
+        "before": round(before, 4),
+        "after": round(float(row[0]), 4),
+        "attempts": int(row[1]),
+        "last_score": round(float(row[2]), 4),
+    }
 
 
 def run_assessment(
@@ -422,28 +458,15 @@ def run_assessment(
             f"批改完成：{graded_count} 题，得分 {total_score:.2f}/{expected_count}",
         )
 
-        # 更新掌握度（按知识点聚合本次得分）
+        # 更新掌握度（按知识点聚合本次得分）。先读 before 仅用于返回展示；
+        # 写入用原子 upsert，两个并发批改不会丢 attempts。
         mastery_changes: list[dict] = []
         for kp_id, scores in kp_scores.items():
             score = sum(scores) / len(scores)
-            existing = session.exec(
-                select(MasteryRecord).where(
-                    MasteryRecord.user_id == user_id, MasteryRecord.kp_id == kp_id
-                )
-            ).first()
-            before = existing.mastery if existing else 0.0
-            record = update_mastery(existing, user_id=user_id, kp_id=kp_id, score=score)
-            session.add(record)
             mastery_changes.append(
-                {
-                    "kp_id": kp_id,
-                    "kp_code": "",
-                    "kp_title": "",
-                    "before": round(before, 4),
-                    "after": record.mastery,
-                    "attempts": record.attempts,
-                    "last_score": record.last_score,
-                }
+                apply_mastery_score(
+                    session, user_id=user_id, kp_id=kp_id, score=score
+                )
             )
 
         # 掌握度与作答记录必须同一个事务：先提交掌握度、再插 attempt 的写法
@@ -551,7 +574,7 @@ def list_mastery(
             "mastery": record.mastery,
             "attempts": record.attempts,
             "last_score": record.last_score,
-            "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+            "updated_at": iso_utc(record.updated_at),
             "weak": record.mastery < WEAK_THRESHOLD,
         }
         for record in records
@@ -562,10 +585,10 @@ __all__ = [
     "EMA_ALPHA",
     "GRADING_SYSTEM_PROMPT",
     "WEAK_THRESHOLD",
+    "apply_mastery_score",
     "grade_objective",
     "keyword_overlap",
     "list_mastery",
     "normalize_answer",
     "run_assessment",
-    "update_mastery",
 ]

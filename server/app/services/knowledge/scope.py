@@ -103,12 +103,12 @@ def for_course(course_uuid: str) -> RetrievalScope:
 def for_points(course_uuid: str, kp_ids: Optional[Iterable[int]]) -> RetrievalScope:
     """课程内 + 限定知识点（资源生成、评测、学习路径）。
 
-    ``kp_ids`` 为空时退化为整门课程——这是"该知识点还没有任何关联内容"时的
-    合理兜底，由调用方决定是否接受。
+    ``kp_ids`` 为空直接抛 ``ValueError``：设计明确要求"没有命中时不退回
+    整门课"——跨章串味比少召回更糟。调用方应先判断有没有知识点/关联。
     """
     ids = frozenset(int(i) for i in (kp_ids or ()))
     if not ids:
-        return for_course(course_uuid)
+        raise ValueError("知识点范围不能为空")
     return RetrievalScope(kind=SCOPE_POINT, course_uuid=course_uuid, kp_ids=ids)
 
 

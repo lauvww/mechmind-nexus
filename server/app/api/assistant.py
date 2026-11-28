@@ -30,6 +30,7 @@ from sqlmodel import Session, select
 
 from app.core.security import get_current_user
 from app.core.sse import SSE_HEADERS, sse_stream
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import AgentRun, User
 from app.models.profile import PROFILE_DIMENSIONS
@@ -353,7 +354,7 @@ def history(
                 "answer": (row.output or {}).get("answer", ""),
                 "reasoning": (row.output or {}).get("reasoning", ""),
                 "citations": row.citations,
-                "created_at": row.started_at.isoformat() if row.started_at else None,
+                "created_at": iso_utc(row.started_at),
             }
             for row in rows
         ],
@@ -381,7 +382,7 @@ def get_learning_profile(
         "exists": True,
         "dimensions": record.dimensions or {},
         "confidence": record.confidence or {},
-        "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+        "updated_at": iso_utc(record.updated_at),
     }
 
 

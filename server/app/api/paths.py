@@ -15,6 +15,7 @@ from sqlmodel import Session, select
 
 from app.core.deps import ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import LearningPath, LearningPathStep, User
 from app.models.user import utcnow
@@ -43,12 +44,16 @@ def generate_path(
     """
     course = get_course_or_404(session, body.course_uuid)
     ensure_can_view(user, course)
-    return path_agent.run_path_generation(
-        session,
-        user_id=int(user.id),
-        course_uuid=course.course_uuid,
-        goal=body.goal,
-    )
+    try:
+        return path_agent.run_path_generation(
+            session,
+            user_id=int(user.id),
+            course_uuid=course.course_uuid,
+            goal=body.goal,
+        )
+    except path_agent.PathGenerationConflict:
+        # 并发请求正在为同一用户/课程生成路径；重试一次仍冲突就明确让客户端稍后重试。
+        raise HTTPException(status_code=409, detail="路径正在生成，请稍后重试") from None
 
 
 @router.get("/paths/current", summary="当前学习路径")
@@ -127,7 +132,7 @@ def complete_step(
     return {
         "step_id": step.id,
         "status": step.status,
-        "completed_at": step.completed_at.isoformat() if step.completed_at else None,
+        "completed_at": iso_utc(step.completed_at),
         "path_status": path.status,
         "pending_steps": len(pending),
     }

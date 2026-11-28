@@ -11,7 +11,7 @@ import pytest
 from sqlmodel import Session, select
 
 from app.config import settings
-from app.models import ChunkVector, EmbeddingMeta, KnowledgeChunk
+from app.models import ChunkVector, EmbeddingMeta, KnowledgeChunk, content_hash
 from app.services.knowledge import embedding, ingestion, scope, vector_index
 from tests.conftest import add_document
 
@@ -191,9 +191,9 @@ def test_meta_signature_detects_corpus_change(session: Session, course):
     _needs_model()
     _seed(session, course)
     vector_index.build_index(session, course.course_uuid)
-    assert vector_index.is_fresh(session, course.course_uuid) is True
+    assert vector_index.is_fresh(session, scope.for_course(course.course_uuid)) is True
     add_document(session, course, title="新资料", text="这是一段全新的资料，用于改变语料指纹。")
-    assert vector_index.is_fresh(session, course.course_uuid) is False
+    assert vector_index.is_fresh(session, scope.for_course(course.course_uuid)) is False
 
 
 def test_meta_rows_written(session: Session, course):
@@ -203,6 +203,24 @@ def test_meta_rows_written(session: Session, course):
     vector_index.build_index(session, course.course_uuid)
     keys = {row.key for row in session.exec(select(EmbeddingMeta)).all()}
     assert {"signature", "model", "dim", "built_at"} <= keys
+    built_at = session.get(EmbeddingMeta, "built_at")
+    assert built_at is not None and built_at.value.endswith("Z")
+
+
+def test_meta_signature_detects_same_length_edit(session: Session, course):
+    """正文长度不变但内容改了，指纹也必须变化（旧实现只看 sum(length)）。"""
+    _needs_model()
+    ids = _seed(session, course)
+    vector_index.build_index(session, course.course_uuid)
+    chunk = session.get(KnowledgeChunk, ids[0])
+    assert chunk is not None
+    edited = chunk.content[:-1] + ("磨" if chunk.content[-1] != "磨" else "损")
+    assert len(edited) == len(chunk.content)
+    chunk.content = edited
+    chunk.content_hash = content_hash(edited)
+    session.add(chunk)
+    session.commit()
+    assert vector_index.is_fresh(session, scope.for_course(course.course_uuid)) is False
 
 
 def test_chunk_text_normalisation_drops_table_rules():

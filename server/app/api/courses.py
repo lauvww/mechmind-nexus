@@ -15,7 +15,7 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -28,6 +28,7 @@ from app.core.deps import (
     get_course_or_404,
 )
 from app.core.security import get_current_user, get_optional_user
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import (
     Asset3D,
@@ -159,8 +160,8 @@ def course_payload(course: Course) -> dict:
         "sort_order": course.sort_order,
         "status": course.status,
         "owner_id": course.owner_id,
-        "created_at": course.created_at.isoformat() if course.created_at else None,
-        "updated_at": course.updated_at.isoformat() if course.updated_at else None,
+        "created_at": iso_utc(course.created_at),
+        "updated_at": iso_utc(course.updated_at),
     }
 
 
@@ -175,8 +176,8 @@ def point_payload(point: KnowledgePoint) -> dict:
         "chapter_no": point.chapter_no,
         "sort_order": point.sort_order,
         "status": point.status,
-        "created_at": point.created_at.isoformat() if point.created_at else None,
-        "updated_at": point.updated_at.isoformat() if point.updated_at else None,
+        "created_at": iso_utc(point.created_at),
+        "updated_at": iso_utc(point.updated_at),
     }
 
 
@@ -192,7 +193,7 @@ def block_payload(block: ContentBlock) -> dict:
         "order_index": block.order_index,
         "origin": block.origin,
         "visible": block.visible,
-        "created_at": block.created_at.isoformat() if block.created_at else None,
+        "created_at": iso_utc(block.created_at),
     }
 
 
@@ -370,27 +371,22 @@ def delete_course(
     ensure_can_edit(user, course)
     uuid = course.course_uuid
 
-    path_ids = [
-        row.id
-        for row in session.exec(
-            select(LearningPath).where(LearningPath.course_uuid == uuid)
-        ).all()
-        if row.id is not None
-    ]
-    resource_ids = [
-        row.id
-        for row in session.exec(
+    path_rows = list(
+        session.exec(select(LearningPath).where(LearningPath.course_uuid == uuid)).all()
+    )
+    resource_rows = list(
+        session.exec(
             select(LearningResource).where(LearningResource.course_uuid == uuid)
         ).all()
-        if row.id is not None
-    ]
-    point_ids = [
-        row.id
-        for row in session.exec(
+    )
+    point_rows = list(
+        session.exec(
             select(KnowledgePoint).where(KnowledgePoint.course_id == course.id)
         ).all()
-        if row.id is not None
-    ]
+    )
+    path_ids = [row.id for row in path_rows if row.id is not None]
+    resource_ids = [row.id for row in resource_rows if row.id is not None]
+    point_ids = [row.id for row in point_rows if row.id is not None]
 
     if path_ids:
         for step in session.exec(
@@ -399,16 +395,22 @@ def delete_course(
             session.delete(step)
     for row in session.exec(select(QuizAttempt).where(QuizAttempt.course_uuid == uuid)).all():
         session.delete(row)
-    if resource_ids:
-        for item in session.exec(
-            select(QuizItem).where(QuizItem.resource_id.in_(resource_ids))  # type: ignore[attr-defined]
-        ).all():
+    if resource_ids or point_ids:
+        # 资源下的题目，以及已失去资源但 kp 仍属于本课程的孤儿题目。
+        item_filter = QuizItem.resource_id.in_(resource_ids)  # type: ignore[attr-defined]
+        if point_ids:
+            item_filter = or_(
+                item_filter,
+                and_(
+                    QuizItem.resource_id.is_(None),  # type: ignore[attr-defined]
+                    QuizItem.kp_id.in_(point_ids),  # type: ignore[attr-defined]
+                ),
+            )
+        for item in session.exec(select(QuizItem).where(item_filter)).all():
             session.delete(item)
-    for row in session.exec(select(LearningPath).where(LearningPath.course_uuid == uuid)).all():
+    for row in path_rows:
         session.delete(row)
-    for row in session.exec(
-        select(LearningResource).where(LearningResource.course_uuid == uuid)
-    ).all():
+    for row in resource_rows:
         session.delete(row)
     for row in session.exec(select(Asset3D).where(Asset3D.course_uuid == uuid)).all():
         session.delete(row)
@@ -429,10 +431,11 @@ def delete_course(
             )
         ).all():
             session.delete(relation)
-    for row in session.exec(
-        select(KnowledgePoint).where(KnowledgePoint.course_id == course.id)
-    ).all():
+    for row in point_rows:
         session.delete(row)
+    # 先落知识点删除，再删课程：没有 ORM relationship 时 UoW 不保证
+    # 子表先删，避免数据库 CASCADE 先删掉后出现 "0 rows matched"。
+    session.flush()
 
     session.delete(course)
     session.commit()

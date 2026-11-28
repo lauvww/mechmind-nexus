@@ -28,7 +28,7 @@ from app.core.deps import (
 from app.core.security import get_current_user, get_optional_user
 from app.core.sse import SSE_HEADERS, sse_stream
 from app.db import get_session
-from app.models import LearningPathStep, LearningResource, User, UserRole
+from app.models import LearningResource, User, UserRole
 from app.models.resources import RESOURCE_TYPES
 from app.models.user import utcnow
 from app.services.resources.payload import resource_payload as payload
@@ -265,22 +265,6 @@ def review_resource(
     session.add(row)
     session.commit()
     session.refresh(row)
-
-    # 审核通过后，把同知识点的路径步骤绑定到该资源（便于前端跳转）
-    if row.status == "approved" and row.kp_id is not None:
-        steps = list(
-            session.exec(
-                select(LearningPathStep).where(
-                    LearningPathStep.kp_id == row.kp_id,
-                    LearningPathStep.resource_id.is_(None),  # type: ignore[attr-defined]
-                )
-            ).all()
-        )
-        for step in steps:
-            step.resource_id = row.id
-            session.add(step)
-        if steps:
-            session.commit()
 
     return payload(row, viewer=user)
 

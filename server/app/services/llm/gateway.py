@@ -60,11 +60,22 @@ class NoProviderConfigured(RuntimeError):
 
 
 class LLMCallError(RuntimeError):
-    """调用 LLM 失败；HTTP 错误尽量带结构化状态码，供重试判定使用。"""
+    """调用 LLM 失败；HTTP 错误尽量带结构化状态码，供重试判定使用。
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    ``retryable`` 为 ``None`` 时按 ``status_code`` 推断（4xx 不重试）；
+    明确的响应格式错误应传 ``retryable=False``，不要靠错误文案匹配。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        *,
+        retryable: bool | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retryable = retryable
 
 
 @dataclass(slots=True)
@@ -385,20 +396,30 @@ async def _post_chat(
         aggregated = _parse_sse_response(response.text)
         if aggregated is not None:
             return aggregated
-        raise LLMCallError("LLM 返回非 JSON 响应")
+        raise LLMCallError("LLM 返回非 JSON 响应", retryable=False)
 
 
 def _extract_text(data: dict[str, Any]) -> str:
-    """从 OpenAI 兼容响应里取第一条消息内容。"""
-    choices = data.get("choices") or []
-    if not choices:
-        raise LLMCallError("LLM 响应缺少 choices")
-    message = choices[0].get("message") or {}
+    """从 OpenAI 兼容响应里取第一条消息内容。
+
+    上游 200 也可能返回畸形结构（``choices`` 不是列表、首项不是对象、
+    ``message`` 不是对象）。这些情况统一转成 ``LLMCallError``，由网关按
+    供应商降级处理，不能让 ``AttributeError``/``TypeError`` 冒成 500。
+    """
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices:
+        raise LLMCallError("LLM 响应缺少 choices", retryable=False)
+    first = choices[0]
+    if not isinstance(first, dict):
+        raise LLMCallError("LLM 响应缺少 choices", retryable=False)
+    message = first.get("message")
+    if not isinstance(message, dict):
+        raise LLMCallError("LLM 响应缺少 choices", retryable=False)
     content = message.get("content")
     if isinstance(content, list):
         # 少数兼容实现返回分段内容数组
         parts = [part.get("text", "") for part in content if isinstance(part, dict)]
-        content = "".join(parts)
+        content = "".join(str(part) for part in parts)
     if not isinstance(content, str) or not content.strip():
         raise LLMCallError("LLM 返回空内容")
     return content.strip()
@@ -406,7 +427,9 @@ def _extract_text(data: dict[str, Any]) -> str:
 
 def _extract_usage(data: dict[str, Any]) -> tuple[int, int]:
     """取 usage 里的 prompt/completion token 数，缺失时记 0。"""
-    usage = data.get("usage") or {}
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return 0, 0
     return int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
 
 
@@ -548,13 +571,13 @@ async def _try_provider(
 
 
 def _is_non_retryable(error: Exception) -> bool:
-    """4xx（除 408/429）与鉴权问题不重试。"""
-    if isinstance(error, LLMCallError) and error.status_code is not None:
-        return error.status_code in {400, 401, 403, 404, 422}
-    # 兼容非 HTTP 的旧调用点：只把明确的格式错误视为不可重试，
-    # 不再让上游 500 响应体里恰好出现的“返回 400”误导重试策略。
-    text = str(error)
-    return "LLM 返回非 JSON" in text or "响应缺少 choices" in text
+    """4xx（除 408/429）与明确的结构/格式错误不重试。"""
+    if isinstance(error, LLMCallError):
+        if error.retryable is not None:
+            return not error.retryable
+        if error.status_code is not None:
+            return error.status_code in {400, 401, 403, 404, 422}
+    return False
 
 
 async def generate_stream(

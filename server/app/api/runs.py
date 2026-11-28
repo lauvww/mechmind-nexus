@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, select
 
 from app.core.security import get_current_user
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import AgentRun, User, UserRole
 
@@ -36,8 +37,8 @@ _SUMMARY_FIELDS = (
 def _summary(run: AgentRun) -> dict:
     """列表用的摘要（不含 trace 全量，避免响应过大）。"""
     payload: dict[str, Any] = {field: getattr(run, field) for field in _SUMMARY_FIELDS}
-    payload["started_at"] = run.started_at.isoformat() if run.started_at else None
-    payload["finished_at"] = run.finished_at.isoformat() if run.finished_at else None
+    payload["started_at"] = iso_utc(run.started_at)
+    payload["finished_at"] = iso_utc(run.finished_at)
     payload["citation_count"] = len(run.citations or [])
     payload["trace_steps"] = len(run.trace or [])
     return payload
@@ -91,8 +92,8 @@ def get_run(
 
     return {
         **{field: getattr(run, field) for field in _SUMMARY_FIELDS},
-        "started_at": run.started_at.isoformat() if run.started_at else None,
-        "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "started_at": iso_utc(run.started_at),
+        "finished_at": iso_utc(run.finished_at),
         "input": run.input,
         "output": run.output,
         "citations": run.citations,

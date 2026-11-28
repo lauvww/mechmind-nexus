@@ -146,10 +146,12 @@ def extractive_answer(candidates: list[retrieval.Candidate], limit: int = 1200) 
     """无 LLM 时的抽取式回答：拼接最相关原文，不添加任何新表述。"""
     parts = ["（以下为课程原文摘录，未做改写）"]
     used = 0
-    for index, candidate in enumerate(candidates, start=1):
+    index = 0
+    for candidate in candidates:
         excerpt = candidate.text.strip()
         if not excerpt:
             continue
+        index += 1
         if used + len(excerpt) > limit:
             excerpt = excerpt[: max(0, limit - used)]
         used += len(excerpt)

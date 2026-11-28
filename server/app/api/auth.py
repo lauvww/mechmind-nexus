@@ -27,8 +27,10 @@ from app.core.security import (
     require_admin,
     verify_password,
 )
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import User, UserRole
+from app.models.user import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +187,7 @@ def user_payload(user: User) -> dict:
         "is_active": user.is_active,
         "avatar": user.avatar,
         "bio": user.bio,
-        "created_at": user.created_at.isoformat() if user.created_at else None,
+        "created_at": iso_utc(user.created_at),
     }
 
 
@@ -354,6 +356,7 @@ def update_user(
     if payload.new_password:
         user.password_hash = hash_password(payload.new_password)
         user.token_version += 1
+    user.updated_at = utcnow()
     session.add(user)
     try:
         session.commit()

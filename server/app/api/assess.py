@@ -19,6 +19,7 @@ from sqlmodel import Session, select
 
 from app.core.deps import can_edit, ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import LearningResource, QuizAttempt, QuizItem, User, UserRole
 from app.services.agents import assess as assess_agent
@@ -133,7 +134,7 @@ def list_attempts(
                 "correct": row.correct,
                 "weak_kp_ids": row.weak_kp_ids,
                 "degraded": row.degraded,
-                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "created_at": iso_utc(row.created_at),
             }
             for row in rows
         ],
@@ -175,7 +176,7 @@ def get_attempt(
         "details": details,
         "weak_kp_ids": row.weak_kp_ids,
         "degraded": row.degraded,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "created_at": iso_utc(row.created_at),
     }
 
 

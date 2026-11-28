@@ -89,6 +89,7 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     11: ("知识内容哈希唯一索引", []),
     12: ("向量 (chunk, model, version) 唯一索引", []),
     13: ("删除已废弃的画像对话表", []),
+    14: ("掌握度 (user, kp) 唯一索引（原子 upsert 依赖）", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -237,6 +238,24 @@ def _apply_unique_index_migration(conn, version: int, name: str) -> list[str]:
         if table is not None:
             conn.exec_driver_sql("DROP TABLE mm_profile_message")
             changed.append("drop mm_profile_message")
+    elif version == 14:
+        # 掌握度用 INSERT ... ON CONFLICT(user_id, kp_id) 原子更新；旧库若没有
+        # 唯一索引，upsert 会直接报 "ON CONFLICT clause does not match"。
+        # 有重复行时明确失败，先人工合并再迁移，不能悄悄丢学习记录。
+        duplicates = conn.exec_driver_sql(
+            "SELECT user_id, kp_id, COUNT(*) AS n FROM mm_mastery_record "
+            "GROUP BY user_id, kp_id HAVING n > 1 LIMIT 5"
+        ).fetchall()
+        if duplicates:
+            sample = "，".join(f"user={r[0]} kp={r[1]}×{r[2]}" for r in duplicates)
+            raise RuntimeError(f"存在重复掌握度记录，无法建立唯一索引：{sample}")
+        if not _has_unique_index(conn, "mm_mastery_record", ["user_id", "kp_id"]):
+            conn.exec_driver_sql("DROP INDEX IF EXISTS ix_mm_mastery_user_kp")
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_mm_mastery_user_kp "
+                "ON mm_mastery_record(user_id, kp_id)"
+            )
+            changed.append("ix_mm_mastery_user_kp")
     _record(conn, version, name)
     return changed
 
@@ -260,7 +279,7 @@ def apply_migrations() -> int:
             with engine.begin() as conn:
                 if version == 9:
                     changed = _apply_index_migration(conn, version, name)
-                elif version in (10, 11, 12, 13):
+                elif version in (10, 11, 12, 13, 14):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:
                     changed = _apply_column_migration(conn, version, name, columns)

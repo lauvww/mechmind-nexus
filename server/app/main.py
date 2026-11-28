@@ -12,16 +12,18 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlmodel import Session
 
 from app.api import base_router, mechmind_router
 from app.config import BASE_DIR, settings
-from app.db import init_db
+from app.db import engine, init_db
 
 logging.basicConfig(
     level=settings.log_level.upper(),
@@ -29,10 +31,29 @@ logging.basicConfig(
 )
 logger = logging.getLogger("mechmind")
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """启动：建表 + 种子管理员 + 回收上次遗留的 running 运行记录。"""
+    logger.info("正在初始化 SQLite 数据库：%s", settings.db_file)
+    init_db()
+    # 单进程部署：启动时不存在仍在执行的 Agent 线程，遗留的 running 都是
+    # 上次崩溃/强杀留下的，必须收尾，否则台账永远停在运行中。
+    from app.services.agents.runtime import recover_stale_runs
+
+    with Session(engine) as session:
+        recovered = recover_stale_runs(session)
+    if recovered:
+        logger.warning("已收尾 %d 条上次未完成的运行记录", recovered)
+    logger.info("服务启动完成，监听 /api 与 /api/v1/mechmind")
+    yield
+
+
 app = FastAPI(
     title=settings.app_name,
     description="大模型驱动的机械职教多智能体学习平台后端",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -42,25 +63,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.on_event("startup")
-def on_startup() -> None:
-    """建表 + 种子管理员（幂等，可反复重启）。"""
-    logger.info("正在初始化 SQLite 数据库：%s", settings.db_file)
-    init_db()
-    # 单进程部署：启动时不存在仍在执行的 Agent 线程，遗留的 running 都是
-    # 上次崩溃/强杀留下的，必须收尾，否则台账永远停在运行中。
-    from sqlmodel import Session
-
-    from app.db import engine
-    from app.services.agents.runtime import recover_stale_runs
-
-    with Session(engine) as session:
-        recovered = recover_stale_runs(session)
-    if recovered:
-        logger.warning("已收尾 %d 条上次未完成的运行记录", recovered)
-    logger.info("服务启动完成，监听 /api 与 /api/v1/mechmind")
 
 
 @app.get("/api/health", tags=["health"], summary="健康检查")

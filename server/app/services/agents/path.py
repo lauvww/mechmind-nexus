@@ -19,8 +19,10 @@ import logging
 import re
 from typing import Optional
 
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlmodel import Session, select
 
+from app.core.time import iso_utc
 from app.models import (
     Course,
     KnowledgePoint,
@@ -45,6 +47,12 @@ logger = logging.getLogger(__name__)
 
 # 掌握度低于该值视为薄弱，优先安排
 WEAK_MASTERY = 0.6
+
+
+class PathGenerationConflict(RuntimeError):
+    """同一用户/课程并发生成路径，重试后仍然冲突（API 转 409）。"""
+
+
 # 每步默认时长（分钟）。知识点是章级单元，不再有难度字段：
 # 章内容多、前置少时由 LLM 自行估计，规则路径用统一值。
 DEFAULT_STEP_MINUTES = 35
@@ -213,7 +221,7 @@ def _step_payload(step: LearningPathStep, point_map: dict[int, KnowledgePoint]) 
         "reason": step.reason,
         "resource_id": step.resource_id,
         "status": step.status,
-        "completed_at": step.completed_at.isoformat() if step.completed_at else None,
+        "completed_at": iso_utc(step.completed_at),
     }
 
 
@@ -230,7 +238,7 @@ def _path_payload(
         "status": path.status,
         "degraded": path.degraded,
         "agent_run_id": path.agent_run_id,
-        "created_at": path.created_at.isoformat() if path.created_at else None,
+        "created_at": iso_utc(path.created_at),
         "steps": [
             _step_payload(step, point_map)
             for step in sorted(steps, key=lambda row: row.order_index)
@@ -258,6 +266,113 @@ def load_path_payload(session: Session, path: LearningPath) -> dict:
             ).all()
         )
     return _path_payload(path, steps, {int(p.id): p for p in points if p.id})
+
+
+def _write_path(
+    session: Session,
+    *,
+    user_id: int,
+    course_uuid: str,
+    goal: str,
+    plan: dict,
+    degraded: bool,
+    agent_run_id: int,
+) -> tuple[LearningPath, list[LearningPathStep]]:
+    """在一个事务里归档旧 active、插入新路径与全部步骤。
+
+    入口先 ``rollback`` 结束规划阶段的读事务：SQLite 的读快照不会自动看到
+    并发请求刚提交的 active 路径，必须开新事务再归档。
+    """
+    session.rollback()
+    others = list(
+        session.exec(
+            select(LearningPath).where(
+                LearningPath.user_id == user_id,
+                LearningPath.course_uuid == course_uuid,
+                LearningPath.status == "active",
+            )
+        ).all()
+    )
+    for other in others:
+        other.status = "archived"
+        other.updated_at = utcnow()
+        session.add(other)
+
+    path = LearningPath(
+        user_id=user_id,
+        course_uuid=course_uuid,
+        goal=plan.get("goal") or goal or "课程学习路径",
+        rationale=plan.get("rationale", ""),
+        status="active",
+        degraded=degraded,
+        agent_run_id=agent_run_id,
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
+    session.add(path)
+    session.flush()  # 拿到自增 id，供步骤外键使用；不提交
+
+    step_rows: list[LearningPathStep] = []
+    for order, step in enumerate(plan["steps"], start=1):
+        row = LearningPathStep(
+            path_id=int(path.id),
+            order_index=order,
+            kp_id=int(step["kp_id"]),
+            action=step.get("action", "learn"),
+            est_minutes=int(step.get("est_minutes", 30)),
+            status="pending",
+            reason=str(step.get("reason", ""))[:500],
+            created_at=utcnow(),
+        )
+        session.add(row)
+        step_rows.append(row)
+    session.commit()
+    session.refresh(path)
+    for row in step_rows:
+        session.refresh(row)
+    return path, step_rows
+
+
+def _persist_path(
+    session: Session,
+    *,
+    user_id: int,
+    course_uuid: str,
+    goal: str,
+    plan: dict,
+    degraded: bool,
+    agent_run_id: int,
+) -> tuple[LearningPath, list[LearningPathStep]]:
+    """落库路径；唯一索引冲突/写锁冲突时回滚并重试一次。
+
+    两次请求同时生成同一 user+course 时，后提交者会撞
+    ``ux_mm_path_active``（或 SQLite 的写锁快照错误）。回滚后在新事务里
+    重新归档再插入；仍冲突则抛领域异常，由 API 转 409，不能 500。
+    """
+    last_error: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            return _write_path(
+                session,
+                user_id=user_id,
+                course_uuid=course_uuid,
+                goal=goal,
+                plan=plan,
+                degraded=degraded,
+                agent_run_id=agent_run_id,
+            )
+        except IntegrityError as exc:
+            session.rollback()
+            last_error = exc
+            logger.warning("路径写入唯一约束冲突（第 %d 次），准备重试", attempt + 1)
+        except OperationalError as exc:
+            session.rollback()
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            last_error = exc
+            logger.warning("路径写入遇到 SQLite 写锁（第 %d 次），准备重试", attempt + 1)
+    raise PathGenerationConflict("路径正在生成，请稍后重试") from last_error
 
 
 def run_path_generation(
@@ -435,52 +550,15 @@ def run_path_generation(
 
         # 归档、建路径、写步骤放在同一个事务里：任何一步失败都不能留下
         # 一条 total_steps=0 的 active 路径，也不能出现两条 active。
-        others = list(
-            session.exec(
-                select(LearningPath).where(
-                    LearningPath.user_id == user_id,
-                    LearningPath.course_uuid == course_uuid,
-                    LearningPath.status == "active",
-                )
-            ).all()
-        )
-        for other in others:
-            other.status = "archived"
-            other.updated_at = utcnow()
-            session.add(other)
-
-        path = LearningPath(
+        path, step_rows = _persist_path(
+            session,
             user_id=user_id,
             course_uuid=course_uuid,
-            goal=plan.get("goal") or goal or "课程学习路径",
-            rationale=plan.get("rationale", ""),
-            status="active",
+            goal=goal,
+            plan=plan,
             degraded=degraded,
             agent_run_id=ctx.run_id,
-            created_at=utcnow(),
-            updated_at=utcnow(),
         )
-        session.add(path)
-        session.flush()  # 拿到自增 id，供步骤外键使用；不提交
-
-        step_rows: list[LearningPathStep] = []
-        for order, step in enumerate(plan["steps"], start=1):
-            row = LearningPathStep(
-                path_id=int(path.id),
-                order_index=order,
-                kp_id=int(step["kp_id"]),
-                action=step.get("action", "learn"),
-                est_minutes=int(step.get("est_minutes", 30)),
-                status="pending",
-                reason=str(step.get("reason", ""))[:500],
-                created_at=utcnow(),
-            )
-            session.add(row)
-            step_rows.append(row)
-        session.commit()
-        session.refresh(path)
-        for row in step_rows:
-            session.refresh(row)
 
         point_map = {int(point.id): point for point in points if point.id is not None}
         steps_payload = [_step_payload(row, point_map) for row in step_rows]
@@ -504,6 +582,16 @@ def run_path_generation(
             error=validation_error,
         )
         return {**output, "run_id": ctx.run_id, "trace": ctx.trace.events}
+    except PathGenerationConflict:
+        ctx.trace.emit_sync("error", "路径正在生成，请稍后重试")
+        finish_run(
+            session,
+            ctx.run,
+            status="failed",
+            trace=ctx.trace.events,
+            error="路径正在生成，请稍后重试",
+        )
+        raise
     except Exception as exc:  # pragma: no cover
         logger.exception("路径 Agent 执行失败")
         ctx.trace.emit_sync("error", f"路径生成失败：{exc}")
@@ -515,6 +603,7 @@ def run_path_generation(
 
 __all__ = [
     "PATH_SYSTEM_PROMPT",
+    "PathGenerationConflict",
     "WEAK_MASTERY",
     "build_rule_plan",
     "load_mastery",

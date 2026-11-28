@@ -84,22 +84,30 @@ def test_keyword_overlap_scores_by_rubric():
     assert 0 <= low <= 1 and 0 <= high <= 1
 
 
-def test_update_mastery_uses_ema():
+def test_apply_mastery_score_uses_ema(session, student, point):
     """首次取本次分数；之后按 α=0.4 滑动。"""
-    record = assess_agent.update_mastery(None, user_id=1, kp_id=1, score=0.5)
-    assert record.mastery == 0.5
-    assert record.attempts == 1
+    first = assess_agent.apply_mastery_score(
+        session, user_id=int(student.id), kp_id=int(point.id), score=0.5
+    )
+    session.commit()
+    assert first["after"] == 0.5
+    assert first["attempts"] == 1
 
-    record = assess_agent.update_mastery(record, user_id=1, kp_id=1, score=1.0)
-    expected = round((1 - 0.4) * 0.5 + 0.4 * 1.0, 4)
-    assert record.mastery == expected
-    assert record.attempts == 2
-    assert record.last_score == 1.0
+    second = assess_agent.apply_mastery_score(
+        session, user_id=int(student.id), kp_id=int(point.id), score=1.0
+    )
+    session.commit()
+    assert second["before"] == 0.5
+    assert second["after"] == round((1 - 0.4) * 0.5 + 0.4 * 1.0, 4)
+    assert second["attempts"] == 2
+    assert second["last_score"] == 1.0
 
 
-def test_update_mastery_clamps_range():
-    record = assess_agent.update_mastery(None, user_id=1, kp_id=1, score=5.0)
-    assert record.mastery == 1.0
+def test_apply_mastery_score_clamps_range(session, student, point):
+    result = assess_agent.apply_mastery_score(
+        session, user_id=int(student.id), kp_id=int(point.id), score=5.0
+    )
+    assert result["after"] == 1.0
 
 
 # ---------------------------------------------------------------------------

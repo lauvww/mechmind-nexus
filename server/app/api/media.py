@@ -13,15 +13,19 @@ from __future__ import annotations
 import hashlib
 import logging
 import mimetypes
+import os
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlmodel import Session, select
+from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.core.security import get_current_user, get_optional_user
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import MediaFile, User, UserRole
 from app.models.user import utcnow
@@ -62,11 +66,58 @@ def media_payload(media: MediaFile) -> dict:
         "size": media.size,
         "uploader_id": media.uploader_id,
         "url": f"/api/media/{media.media_uuid}",
-        "created_at": media.created_at.isoformat() if media.created_at else None,
+        "created_at": iso_utc(media.created_at),
     }
 
 
-def store_media_bytes(
+def _write_blob(data: bytes, filename: str) -> tuple[str, int]:
+    """纯文件操作：计算内容寻址路径并原子落盘（线程池里执行，不碰 Session）。
+
+    路径 ``<sha256 前 2 位>/<sha256 前 32 位><扩展名>``：同内容只落一份，
+    不同记录可共享同一 ``stored_path``。先写临时文件再 ``os.replace``，
+    避免写到一半崩溃后把不完整文件当成已完成。
+    """
+    digest = hashlib.sha256(data).hexdigest()
+    suffix = _safe_suffix(filename)
+    relative = Path(digest[:2]) / f"{digest[:32]}{suffix}"
+    target = settings.upload_path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        temp = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+        try:
+            temp.write_bytes(data)
+            os.replace(temp, target)
+        finally:
+            if temp.exists():
+                temp.unlink()
+    return str(relative), len(data)
+
+
+def _create_media_record(
+    session: Session,
+    *,
+    stored_path: str,
+    size: int,
+    filename: str,
+    mime: str,
+    uploader_id: int,
+) -> MediaFile:
+    """在调用方线程（事件循环）里写 MediaFile，Session 不跨线程。"""
+    media = MediaFile(
+        filename=filename,
+        stored_path=stored_path,
+        mime=mime,
+        size=size,
+        uploader_id=uploader_id,
+        created_at=utcnow(),
+    )
+    session.add(media)
+    session.commit()
+    session.refresh(media)
+    return media
+
+
+async def store_media_bytes(
     session: Session,
     data: bytes,
     *,
@@ -76,29 +127,18 @@ def store_media_bytes(
 ) -> MediaFile:
     """把字节写进内容寻址目录并创建媒体记录（上传与格式转换共用）。
 
-    路径 ``<sha256 前 2 位>/<sha256 前 32 位><扩展名>``：同内容只落一份，
-    不同记录可共享同一 ``stored_path``。
+    哈希与写盘放进线程池，避免大文件阻塞事件循环；DB 插入仍在原线程，
+    Session 不进入线程池。
     """
-    digest = hashlib.sha256(data).hexdigest()
-    suffix = _safe_suffix(filename)
-    relative = Path(digest[:2]) / f"{digest[:32]}{suffix}"
-    target = settings.upload_path / relative
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if not target.exists():
-        target.write_bytes(data)
-
-    media = MediaFile(
+    stored_path, size = await run_in_threadpool(_write_blob, data, filename)
+    return _create_media_record(
+        session,
+        stored_path=stored_path,
+        size=size,
         filename=filename,
-        stored_path=str(relative),
         mime=mime,
-        size=len(data),
         uploader_id=uploader_id,
-        created_at=utcnow(),
     )
-    session.add(media)
-    session.commit()
-    session.refresh(media)
-    return media
 
 
 @router.post("/media", summary="上传文件")
@@ -126,7 +166,7 @@ async def upload_media(
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="文件超过 50MB 限制")
 
-    media = store_media_bytes(
+    media = await store_media_bytes(
         session,
         data,
         filename=raw_name,

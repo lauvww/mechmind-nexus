@@ -478,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"跨语言 {row['cross_lingual']:.0%}"
                 )
 
-        # ---- 3b. 融合参数扫描（α / RRF A-B）-------------------------------
+        # ---- 3b. 融合参数扫描（α）-----------------------------------------
         weight_grid: list[dict] = []
         # 关键：必须在**完整并集**上比较。早期版本用 search_hybrid(top_k=10)
         # 再截前 10 条，等于在已按旧公式排好序的 50 条里重排，结论完全失真
@@ -487,14 +487,13 @@ def main(argv: list[str] | None = None) -> int:
             print("\n融合参数扫描（在完整并集上评估；英文 top5 = 10 条跨语言探针里"
                   "目标英文资料进前 5 的条数）")
 
-            def evaluate(fusion: str, alpha: float, rrf_k: int = 10) -> dict:
+            def evaluate(alpha: float) -> dict:
                 rows_cache = {}
 
                 def run(q: str):
                     if q not in rows_cache:
                         rows_cache[q] = hybrid.search_hybrid(
-                            session, SCOPE, q, top_k=RECALL_WINDOW,
-                            fusion=fusion, alpha=alpha, rrf_k=rrf_k,
+                            session, SCOPE, q, top_k=RECALL_WINDOW, alpha=alpha,
                         ) or []
                     return rows_cache[q]
 
@@ -529,9 +528,7 @@ def main(argv: list[str] | None = None) -> int:
                     a, b = run(left), run(right)
                     same += bool(a and b and a[0].chunk_id == b[0].chunk_id)
                 return {
-                    "fusion": fusion,
                     "alpha": alpha,
-                    "rrf_k": rrf_k,
                     "chapter": round(chapter / len(INSIDE_PROBES), 4),
                     "must": round(must / len(INSIDE_PROBES), 4),
                     "exam": round(exam / len(INSIDE_PROBES), 4),
@@ -543,22 +540,13 @@ def main(argv: list[str] | None = None) -> int:
             # 只扫 7 个点：0.4~0.9 之间的差异在 30 条探针上是 ±1 条的噪声，
             # 加密网格没有信息量，只会让这一步从 3 分钟变成 10 分钟。
             for alpha in (0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0):
-                row = evaluate("score", alpha)
+                row = evaluate(alpha)
                 weight_grid.append(row)
                 print(
                     f"  分数 α={alpha:.1f} | 库外拒 {row['refused']}/30 | 章节 {row['chapter']:.0%}"
                     f" | 必含 {row['must']:.0%} | 试题 {row['exam']:.0%}"
                     f" | 英文top5 {row['cross5']}/10 | 同义 {row['same_pair']}"
                 )
-            for rrf_k in (10,):
-                for alpha in (0.5, 0.6):
-                    row = evaluate("rrf", alpha, rrf_k)
-                    weight_grid.append(row)
-                    print(
-                        f"  RRF K={rrf_k} α={alpha:.1f} | 库外拒 {row['refused']}/30 | 章节 {row['chapter']:.0%}"
-                        f" | 必含 {row['must']:.0%} | 试题 {row['exam']:.0%}"
-                        f" | 英文top5 {row['cross5']}/10 | 同义 {row['same_pair']}"
-                    )
             # 选优规则：先满足库外拒答 >=27 且库内必含 >=100%，再看英文 top5，
             # 最后看试题类 top1（越低越好）。这是标定用的规则，写进报告。
             eligible = [
@@ -569,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
             print("\n  满足「库外拒答≥27/30 且 必含词 100%」的配置，按英文top5 ↑ / 试题类↓ 排序：")
             for row in eligible[:6]:
                 print(
-                    f"    {row['fusion']:5s} α={row['alpha']:.1f} K={row['rrf_k']:2d}"
+                    f"    α={row['alpha']:.1f}"
                     f" | 英文top5 {row['cross5']}/10 试题 {row['exam']:.0%}"
                     f" 章节 {row['chapter']:.0%} 库外 {row['refused']}/30"
                 )

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -30,6 +31,7 @@ import numpy as np
 from sqlalchemy import func
 from sqlmodel import Session, delete, select
 
+from app.core.time import iso_utc
 from app.models import ChunkVector, EmbeddingMeta, KnowledgeChunk
 from app.models.user import utcnow
 from app.services.knowledge import embedding
@@ -118,46 +120,35 @@ def _set_meta(session: Session, key: str, value: str) -> None:
         row = EmbeddingMeta(key=key, value=value)
     else:
         row.value = value
+        row.updated_at = utcnow()
     session.add(row)
 
 
-def _as_scope(scope):
-    """兼容传入 course_uuid 字符串的旧调用（CLI/脚本）。"""
-    if scope is None or not isinstance(scope, str):
-        return scope
-    from app.services.knowledge.scope import for_course
+def _corpus_signature(session: Session, scope: Optional[scope_mod.RetrievalScope] = None) -> str:
+    """内容集合指纹：(chunk_id, content_hash) 逐行的稳定哈希。
 
-    return for_course(scope)
-
-
-def _corpus_signature(session: Session, scope=None) -> str:
-    """内容集合指纹：id + 正文长度 + content_hash 的聚合哈希。
-
-    只用来判断"索引是否可能过期"，不参与检索；用 SQL 侧聚合避免把
-    29k 条正文全读进内存。范围参数只影响"哪些内容算进来"，因此单课
-    与全库各有一个签名。
+    只用来判断"索引是否可能过期"，不参与检索；只读 id 与哈希，不把正文
+    读进内存。范围参数只影响"哪些内容算进来"，因此单课与全库各有一个签名。
     """
-    scope = _as_scope(scope)
-    stmt = select(
-        func.count(KnowledgeChunk.id),
-        func.coalesce(func.sum(KnowledgeChunk.id), 0),
-        func.coalesce(func.sum(func.length(KnowledgeChunk.content)), 0),
-    )
+    stmt = select(KnowledgeChunk.id, KnowledgeChunk.content_hash)
     if scope is not None:
         chunk_ids = scope_mod.visible_chunk_ids(session, scope) or set()
         if not chunk_ids:
-            return f"{scope.cache_key}:0:0:0"
+            return f"{scope.cache_key}:0:"
         stmt = stmt.where(KnowledgeChunk.id.in_(chunk_ids))  # type: ignore[attr-defined]
-    count, id_sum, len_sum = session.exec(stmt).one()
-    return f"{scope.cache_key if scope is not None else 'all'}:{count}:{id_sum}:{len_sum}"
+    rows = sorted((int(row[0]), str(row[1] or "")) for row in session.exec(stmt).all())
+    digest = hashlib.sha256()
+    for chunk_id, content_hash in rows:
+        digest.update(f"{chunk_id}:{content_hash}\n".encode())
+    return f"{scope.cache_key if scope is not None else 'all'}:{len(rows)}:{digest.hexdigest()[:16]}"
 
 
-def is_fresh(session: Session, scope=None) -> bool:
+def is_fresh(session: Session, scope: Optional[scope_mod.RetrievalScope] = None) -> bool:
     """向量索引是否与当前内容集合一致（粗判，不逐条比对文本）。
 
-    ``scope`` 可以是 :class:`RetrievalScope`，也可以是课程 uuid 字符串（兼容脚本）。
+    ``scope`` 只接受 :class:`RetrievalScope` 或 ``None``（全库）；不再兼容
+    课程 uuid 字符串，避免同一个范围在两层用两种表示。
     """
-    scope = _as_scope(scope)
     key = "signature" if scope is None else f"signature:{scope.cache_key}"
     row = session.get(EmbeddingMeta, key)
     if row is None:
@@ -383,7 +374,7 @@ def build_index(
     _set_meta(session, "model", embedding.MODEL_NAME)
     _set_meta(session, "model_version", MODEL_VERSION)
     _set_meta(session, "dim", str(embedding.EMBEDDING_DIM))
-    _set_meta(session, "built_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
+    _set_meta(session, "built_at", iso_utc(utcnow()) or "")
     session.commit()
 
     invalidate_cache()

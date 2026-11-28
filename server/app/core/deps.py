@@ -26,13 +26,18 @@ def get_course_or_404(session: Session, course_uuid: str) -> Course:
     return course
 
 
+def can_view(user: Optional[User], course: Course) -> bool:
+    """布尔版可见性判断（不抛异常），供"多个关联里有一个可见即可"的场景。"""
+    if course.status == CourseStatus.PUBLISHED:
+        return True
+    if user is None:
+        return False
+    return user.role in (UserRole.TEACHER, UserRole.ADMIN) or course.owner_id == user.id
+
+
 def ensure_can_view(user: User, course: Course) -> None:
     """可见性：已发布对所有人开放；草稿仅作者与教师/管理员可见。"""
-    if course.status == CourseStatus.PUBLISHED:
-        return
-    if user.role in (UserRole.TEACHER, UserRole.ADMIN):
-        return
-    if course.owner_id == user.id:
+    if can_view(user, course):
         return
     raise HTTPException(status_code=403, detail="该课程尚未发布")
 
@@ -82,6 +87,7 @@ def get_kp_or_404(
 
 __all__ = [
     "can_edit",
+    "can_view",
     "ensure_can_edit",
     "ensure_can_teach",
     "ensure_can_view",

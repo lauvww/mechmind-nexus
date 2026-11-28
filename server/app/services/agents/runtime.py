@@ -31,6 +31,7 @@ from typing import Any, Optional
 
 from sqlmodel import Session, select
 
+from app.core.time import iso_utc
 from app.models import AgentRun
 from app.models.user import utcnow
 
@@ -154,7 +155,7 @@ class TraceRecorder:
             "agent_type": self.agent_type,
             "summary": summary,
             "elapsed_ms": self.elapsed_ms() if step_ms is None else int(step_ms),
-            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "at": iso_utc(utcnow()),
         }
         if data:
             event["data"] = data

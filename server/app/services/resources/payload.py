@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from app.core.time import iso_utc
 from app.models import LearningResource, User, UserRole
 
 
@@ -51,9 +52,9 @@ def resource_payload(resource: LearningResource, *, viewer: Optional[User] = Non
         "validation_error": resource.validation_error,
         "reviewed_by": resource.reviewed_by,
         "review_note": resource.review_note,
-        "reviewed_at": resource.reviewed_at.isoformat() if resource.reviewed_at else None,
+        "reviewed_at": iso_utc(resource.reviewed_at),
         "agent_run_id": resource.agent_run_id,
-        "created_at": resource.created_at.isoformat() if resource.created_at else None,
+        "created_at": iso_utc(resource.created_at),
     }
 
 

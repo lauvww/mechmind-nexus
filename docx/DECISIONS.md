@@ -108,6 +108,11 @@
   实现渲染与 payload 存在性校验。
 - 删除媒体前同时检查 `MediaFile` 与 `Asset3D` 引用，被引用返回 409；内容寻址下多条记录
   可能共享同一路径，不能只按路径删文件。
+- 掌握度写入用 SQLite 原子 upsert（`ON CONFLICT(user_id,kp_id)`），并发批改不丢 `attempts`；
+  同一用户/课程并发生成路径时，唯一索引冲突回滚重试一次，仍冲突返回 409。
+- 局部更新统一走 `apply_patch`：显式 `null` 写 NOT NULL 列返回 422，可空列才允许清空。
+- API 输出时间统一 `iso_utc()`（naive UTC 补 `Z`）；数据库仍存 naive UTC，trace 与向量
+  `built_at` 也用 UTC 序列化。
 
 ## 8. Server 与 Scripts
 

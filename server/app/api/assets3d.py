@@ -23,7 +23,9 @@ from app.core.deps import (
     ensure_can_view,
     get_course_or_404,
 )
+from app.core.patch import apply_patch
 from app.core.security import get_current_user, get_optional_user
+from app.core.time import iso_utc
 from app.db import get_session
 from app.api.media import media_payload, store_media_bytes
 from app.models import Asset3D, AssetCategory, Course, CourseStatus, KnowledgePoint, MediaFile, User
@@ -105,8 +107,8 @@ def payload(asset: Asset3D, user: Optional[User] = None) -> dict:
         "manifest": asset.manifest or {},
         "hotspots": asset.hotspots or [],
         "status": asset.status,
-        "created_at": asset.created_at.isoformat() if asset.created_at else None,
-        "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
+        "created_at": iso_utc(asset.created_at),
+        "updated_at": iso_utc(asset.updated_at),
     }
 
 
@@ -295,7 +297,7 @@ async def convert_cad(
 
         glb_bytes = (FsPath(tmp) / f"{stats['model_id']}.glb").read_bytes()
 
-    media = store_media_bytes(
+    media = await store_media_bytes(
         session,
         glb_bytes,
         filename=f"{name}.glb",
@@ -403,8 +405,9 @@ def update_asset(
         _validate_category(session, data["category_id"])
     if data.get("glb_path"):
         _validate_glb(session, data["glb_path"], user)
-    for field, value in data.items():
-        setattr(asset, field, value)
+    # kp_id/category_id 是数据库可空列，允许显式 null 清空；name/glb_path/
+    # manifest/hotspots/status 是 NOT NULL，显式 null 统一 422，不落库。
+    apply_patch(asset, data, nullable={"kp_id", "category_id"})
     asset.updated_at = utcnow()
     session.add(asset)
     session.commit()

@@ -28,7 +28,9 @@ logger = logging.getLogger(__name__)
 engine = create_engine(
     settings.database_url,
     echo=False,
-    connect_args={"check_same_thread": False},
+    # SQLite 写锁是库级的；并发批改/路径生成时让驱动等待而不是立刻抛
+    # "database is locked"。10 秒足以覆盖单进程内的短事务。
+    connect_args={"check_same_thread": False, "timeout": 10},
     pool_pre_ping=True,
 )
 
@@ -41,6 +43,7 @@ def _sqlite_pragmas(dbapi_connection, connection_record) -> None:  # noqa: ANN00
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=10000")
     finally:
         cursor.close()
 

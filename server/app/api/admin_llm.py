@@ -18,7 +18,9 @@ from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
+from app.core.patch import apply_patch
 from app.core.security import require_admin
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import LLMProvider, TokenUsage, User
 from app.models.user import utcnow
@@ -91,10 +93,10 @@ def payload(provider: LLMProvider) -> dict:
         "output_price_per_mtok": float(provider.output_price_per_mtok or 0),
         "is_enabled": provider.is_enabled,
         "is_default": provider.is_default,
-        "last_check_at": provider.last_check_at.isoformat() if provider.last_check_at else None,
+        "last_check_at": iso_utc(provider.last_check_at),
         "last_check_ok": provider.last_check_ok,
         "last_check_error": provider.last_check_error,
-        "created_at": provider.created_at.isoformat() if provider.created_at else None,
+        "created_at": iso_utc(provider.created_at),
     }
 
 
@@ -173,8 +175,9 @@ def update_provider(
         data.pop("api_key", None)
     if "base_url" in data:
         data["base_url"] = _checked_base_url(data["base_url"])
-    for field, value in data.items():
-        setattr(provider, field, value)
+    # 供应商的所有可更新列都是 NOT NULL；name/base_url 等显式 null 必须 422，
+    # 不能被 SQLite 的 NOT NULL 约束兜成一个 500 或误报的 409。
+    apply_patch(provider, data)
     provider.updated_at = utcnow()
     session.add(provider)
     try:
@@ -220,7 +223,7 @@ def test_provider(
     return {
         "provider_id": provider.id,
         "ok": ok,
-        "checked_at": provider.last_check_at.isoformat() if provider.last_check_at else None,
+        "checked_at": iso_utc(provider.last_check_at),
         "error": provider.last_check_error,
     }
 

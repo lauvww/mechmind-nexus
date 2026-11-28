@@ -21,8 +21,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlmodel import Session, select
 
-from app.core.deps import can_edit, ensure_can_edit, ensure_can_view, get_course_or_404
+from app.core.deps import (
+    can_edit,
+    can_view,
+    ensure_can_edit,
+    ensure_can_view,
+    get_course_or_404,
+)
 from app.core.security import get_current_user
+from app.core.time import iso_utc
 from app.db import get_session
 from app.models import (
     ChunkKnowledgePoint,
@@ -30,6 +37,7 @@ from app.models import (
     KnowledgeChunk,
     KnowledgePoint,
     User,
+    UserRole,
 )
 from app.models.user import utcnow
 from app.services.knowledge import ingestion, retrieval, scope
@@ -77,7 +85,8 @@ class ChunkUpdate(BaseModel):
     )
     quality_status: Optional[str] = Field(default=None, pattern="^(pending|approved|rejected)$")
     status: Optional[str] = Field(default=None, pattern="^(draft|published|archived)$")
-    kp_ids: Optional[list[int]] = None
+    # 内容不能变成无归属：空列表 422；删除内容走 DELETE 接口。
+    kp_ids: Optional[list[int]] = Field(default=None, min_length=1)
 
 
 def chunk_payload(row: KnowledgeChunk, kp_ids: Optional[list[int]] = None) -> dict:
@@ -91,8 +100,8 @@ def chunk_payload(row: KnowledgeChunk, kp_ids: Optional[list[int]] = None) -> di
         "token_count": row.token_count,
         "char_count": len(row.content or ""),
         "kp_ids": kp_ids or [],
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        "created_at": iso_utc(row.created_at),
+        "updated_at": iso_utc(row.updated_at),
     }
 
 
@@ -165,7 +174,7 @@ def _index_brief(session: Session, index_type: str) -> Optional[dict]:
         "total_count": row.total_count,
         "built_count": row.built_count,
         "failed_count": row.failed_count,
-        "activated_at": row.activated_at.isoformat() if row.activated_at else None,
+        "activated_at": iso_utc(row.activated_at),
     }
 
 
@@ -306,21 +315,30 @@ def get_chunk(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """读取一条知识内容（含正文与全部知识点关联）。"""
+    """读取一条知识内容（含正文与全部知识点关联）。
+
+    没有关联知识点的孤儿内容只有管理员能读（返回 404，不暴露存在性）；
+    有多个关联时，只要其中一门课程对当前用户可见即可——正文本身是共享的。
+    """
     row = session.get(KnowledgeChunk, chunk_id)
     if row is None:
         raise HTTPException(status_code=404, detail="知识内容不存在")
     links = _links_for(session, [chunk_id]).get(chunk_id, [])
-    course_uuid = ""
-    if links:
-        point = session.get(KnowledgePoint, links[0]["kp_id"])
-        if point is not None:
-            from app.models import Course
-
+    if not links:
+        if user.role != UserRole.ADMIN:
+            raise HTTPException(status_code=404, detail="知识内容不存在")
+    else:
+        visible = False
+        for link in links:
+            point = session.get(KnowledgePoint, link["kp_id"])
+            if point is None:
+                continue
             course = session.get(Course, point.course_id)
-            course_uuid = course.course_uuid if course else ""
-    if course_uuid:
-        ensure_can_view(user, get_course_or_404(session, course_uuid))
+            if course is not None and can_view(user, course):
+                visible = True
+                break
+        if not visible:
+            raise HTTPException(status_code=404, detail="知识内容不存在")
     return {**chunk_payload(row, [item["kp_id"] for item in links]), "points": links, "content": row.content}
 
 

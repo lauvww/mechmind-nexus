@@ -24,7 +24,7 @@ BM25 把试题列表排在第 1；而真正的语义近邻即使 BM25 完全没�
 最初判断"RRF 更好"的扫描是**错的**：它在 `search_hybrid` 已经按旧公式
 截断到 50 条之后才重新排序，等于在错误的候选集上比大小。
 在完整并集上重跑后结论反转。**任何融合方式的比较都必须在并集上做**
-（`search_hybrid` 的 `fusion=` 参数就是为此保留的 A/B 开关）。
+（标定脚本保留 α 扫描；生产模块不再保留 RRF 分支）。
 
 加权分数融合的结构性缺陷（也是保位机制存在的原因）
 --------------------------------------------------
@@ -69,12 +69,10 @@ RECALL_K = 50
 #   加权分数 α=0.40 → 库外拒答 27/30、章节 90%、必含词 100%、试题类 top1 23%
 #   RRF K=10 α=0.60 → 库外拒答 25/30、章节 90%、必含词 100%、试题类 top1 27%
 # RRF 在真库上**没有收益**（早期扫描显示有收益，是因为它在被旧公式截断的
-# 50 条里重排序，属于测量错误）。所以保留加权分数融合。
+# 50 条里重排序，属于测量错误）。生产只保留加权分数融合；RRF 对照代码
+# 已从运行时移除，不再留在生产模块里。
 ALPHA = 0.40  # BM25 那一路的权重
 BETA = 0.60  # 向量那一路的权重
-# RRF 参数（仅 A/B 对照用）
-RRF_ALPHA = 0.60
-RRF_K = 10
 
 # 跨语言"保位"：中文查询时，如果语义上最像的外文块没进前 5 名，
 # 就把占第 5 名的那条往后挤一位，把外文块放到第 5 名（**不是第 1 名**）。
@@ -213,15 +211,13 @@ def search_hybrid(
     query: str,
     *,
     top_k: int = retrieval.DEFAULT_TOP_K,
-    fusion: str = "score",
     alpha: Optional[float] = None,
-    rrf_k: Optional[int] = None,
 ) -> Optional[list[retrieval.Candidate]]:
     """两路召回融合。返回 None 表示"本地向量不可用，请退回 BM25"。
 
-    ``fusion`` / ``alpha`` / ``rrf_k`` 只给标定脚本做 A/B 用，生产用默认值
-    （加权分数融合）。注意两种融合都必须能在**完整并集**上排序：早期版本的
-    权重扫描是在已经被截断的 50 条里重排序，结论严重失真（见 _BENCHMARK.md §4）。
+    ``alpha`` 只为标定脚本扫描权重保留，生产用默认 ``ALPHA``。
+    两种融合都必须能在**完整并集**上排序：早期版本的权重扫描是在已经被
+    截断的 50 条里重排序，结论严重失真（见 _BENCHMARK.md §4）。
 
     与纯 BM25 的差异：
     1. BM25 与向量各取 top-50 求并集（不是交集：任一路找到的都要保留）；
@@ -272,14 +268,6 @@ def search_hybrid(
     if not union:
         return []
 
-    # RRF 名次：两路各自从 1 开始排。没被某一路召回的候选，该路名次记为
-    # "无穷大"（用一个大常数代替），而不是像分数融合那样给它 0 分——
-    # 这正是让"中文问、英文资料答"能排上来的原因（英文块的 BM25 分恒为 0）。
-    bm25_rank = {position: rank for rank, position in enumerate(bm25_pool, start=1)}
-    vector_pool = list(position_cosine)
-    vector_rank = {position: rank for rank, position in enumerate(vector_pool, start=1)}
-    missing_rank = 10**6
-
     max_bm25 = max((bm25_scores[position] for position in union), default=0.0) or 1.0
     total_chunks = len(index.chunks)
     query_units = retrieval.content_units(query)
@@ -317,20 +305,8 @@ def search_hybrid(
         bm25_raw = bm25_scores[position]
         bm25_norm = bm25_raw / max_bm25 if max_bm25 > 0 else 0.0
         alpha_used = ALPHA if alpha is None else alpha
-        k_used = RRF_K if rrf_k is None else rrf_k
-        if fusion == "rrf":
-            # RRF：只用名次，不用分数。两路都没召回的不可能进 union，所以两项
-            # 至少有一个是有效名次。
-            fused = (RRF_ALPHA if alpha is None else alpha_used) / (
-                k_used + bm25_rank.get(position, missing_rank)
-            ) + (1.0 - (RRF_ALPHA if alpha is None else alpha_used)) / (
-                k_used + vector_rank.get(position, missing_rank)
-            )
-            display = min(1.0, fused * (k_used + 1))
-        else:
-            fused = alpha_used * bm25_norm + (1.0 - alpha_used) * max(0.0, cosine)
-            # 加权分数融合的 display 直接用 fused（本身就是 0~1）
-            display = min(1.0, max(0.0, fused))
+        fused = alpha_used * bm25_norm + (1.0 - alpha_used) * max(0.0, cosine)
+        display = min(1.0, max(0.0, fused))
 
         weighted, rare_matched, unseen_share = retrieval.weighted_coverage(
             query, chunk_set, index.doc_freq, total_chunks
@@ -448,8 +424,6 @@ __all__ = [
     "CROSS_LINGUAL_SLOTS",
     "CROSS_LINGUAL_WINDOW",
     "RECALL_K",
-    "RRF_ALPHA",
-    "RRF_K",
     "VectorStats",
     "bm25_only",
     "global_unseen_share",
