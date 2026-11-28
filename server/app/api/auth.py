@@ -11,9 +11,10 @@ import logging
 import re
 import threading
 import time
+from collections import OrderedDict
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -41,34 +42,64 @@ router = APIRouter()
 # 登录失败限速（进程内，单机部署足够）
 # ---------------------------------------------------------------------------
 
-_login_failures: dict[str, list[float]] = {}
+_login_failures: "OrderedDict[str, list[float]]" = OrderedDict()
 _login_lock = threading.Lock()
+# 进程内限速表是攻击者可以填充的：必须设上限，否则随机邮箱能把内存打爆。
+_MAX_LOGIN_KEYS = 4096
 
 
-def _assert_login_allowed(email: str) -> None:
-    """窗口内失败次数过多则拒绝，返回 429。"""
-    now = time.time()
+def _prune_locked(key: str, now: float) -> list[float]:
+    """清掉窗口外的失败时间戳；空 key 直接移除。"""
     window = settings.login_lock_seconds
+    stamps = [t for t in _login_failures.get(key, []) if now - t < window]
+    if stamps:
+        _login_failures[key] = stamps
+        _login_failures.move_to_end(key)
+    else:
+        _login_failures.pop(key, None)
+    return stamps
+
+
+def _assert_login_allowed(
+    *keys: str, limit: Optional[int] = None, allow_equal: bool = False
+) -> None:
+    """窗口内失败次数过多则拒绝，返回 429。
+
+    账号与 IP 用不同阈值：账号默认 5 次，IP 默认 30 次。IP 阈值更高是为了
+    避免校园 NAT 下一个人输错密码把整栋楼锁住。
+    """
+    now = time.time()
+    threshold = limit or settings.login_max_failures
     with _login_lock:
-        stamps = [t for t in _login_failures.get(email, []) if now - t < window]
-        _login_failures[email] = stamps
-        if len(stamps) >= settings.login_max_failures:
-            retry = int(window - (now - stamps[0])) + 1
-            raise HTTPException(
-                status_code=429,
-                detail=f"失败次数过多，请 {retry} 秒后再试",
-                headers={"Retry-After": str(retry)},
+        for key in keys:
+            stamps = _prune_locked(key, now)
+            over = len(stamps) > threshold or (
+                len(stamps) == threshold and not allow_equal
             )
+            if over:
+                retry = int(settings.login_lock_seconds - (now - stamps[0])) + 1
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"失败次数过多，请 {retry} 秒后再试",
+                    headers={"Retry-After": str(retry)},
+                )
 
 
-def _record_failure(email: str) -> None:
+def _record_failure(*keys: str) -> None:
+    now = time.time()
     with _login_lock:
-        _login_failures.setdefault(email, []).append(time.time())
+        for key in keys:
+            _login_failures.setdefault(key, []).append(now)
+            _login_failures.move_to_end(key)
+            _prune_locked(key, now)
+        while len(_login_failures) > _MAX_LOGIN_KEYS:
+            _login_failures.popitem(last=False)
 
 
-def _clear_failures(email: str) -> None:
+def _clear_failures(*keys: str) -> None:
     with _login_lock:
-        _login_failures.pop(email, None)
+        for key in keys:
+            _login_failures.pop(key, None)
 
 
 # 固定的假哈希：用户不存在时也跑一次 bcrypt，避免用响应时间枚举账号。
@@ -152,6 +183,12 @@ class ChangePasswordRequest(BaseModel):
     old_password: str
     new_password: str = Field(min_length=8, max_length=128)
 
+    @field_validator("old_password")
+    @classmethod
+    def _check_old_password(cls, value: str) -> str:
+        # 旧密码同样受 bcrypt 72 字节限制；否则超长旧密码的截断前缀也能通过。
+        return _check_password_bytes(value)
+
     @field_validator("new_password")
     @classmethod
     def _check_password(cls, value: str) -> str:
@@ -195,7 +232,9 @@ def user_payload(user: User) -> dict:
 def register(payload: RegisterRequest, session: Session = Depends(get_session)) -> dict:
     """注册新账号并直接返回令牌，省去一次登录。"""
     email = payload.email.strip().lower()
-    exists = session.exec(select(User).where(User.email == email)).first()
+    exists = session.exec(
+        select(User).where(func.lower(User.email) == email)
+    ).first()
     if exists is not None:
         raise HTTPException(status_code=409, detail="该邮箱已注册")
     username = payload.username.strip() or email.split("@")[0]
@@ -225,7 +264,11 @@ def register(payload: RegisterRequest, session: Session = Depends(get_session)) 
 
 
 @router.post("/login", summary="登录")
-def login(payload: LoginRequest, session: Session = Depends(get_session)) -> dict:
+def login(
+    payload: LoginRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> dict:
     """邮箱或用户名 + 密码登录。
 
     三重防护：失败限速（429）、用户不存在时也跑一次 bcrypt（防时序枚举）、
@@ -235,15 +278,18 @@ def login(payload: LoginRequest, session: Session = Depends(get_session)) -> dic
     raw = (payload.identifier or "").strip() or (payload.email or "").strip()
     if not raw:
         raise HTTPException(status_code=422, detail="请输入邮箱或用户名")
-    key = raw.lower()
-    _assert_login_allowed(key)
+    key = f"id:{raw.lower()}"
+    ip = request.client.host if request.client else "unknown"
+    ip_key = f"ip:{ip}"
+    # IP 维度在 bcrypt 之前检查：否则攻击者仍能用无限请求消耗密码哈希 CPU。
+    _assert_login_allowed(ip_key, limit=settings.login_ip_max_failures)
 
     user = None
     if "@" in raw:
-        user = session.exec(select(User).where(func.lower(User.email) == key)).first()
+        user = session.exec(select(User).where(func.lower(User.email) == raw.lower())).first()
     if user is None:
         matches = list(
-            session.exec(select(User).where(func.lower(User.username) == key)).all()
+            session.exec(select(User).where(func.lower(User.username) == raw.lower())).all()
         )
         if len(matches) > 1:
             raise HTTPException(
@@ -251,22 +297,23 @@ def login(payload: LoginRequest, session: Session = Depends(get_session)) -> dic
             )
         user = matches[0] if matches else None
     user_key = f"user:{user.id}" if user is not None else ""
-    if user_key:
-        # 同一账号用邮箱/用户名两个别名尝试时不能各拿一份配额。
-        _assert_login_allowed(user_key)
     if user is None:
         # 让不存在的账号也消耗一次 bcrypt，响应时间与真实账号一致。
         verify_password(payload.password, _DUMMY_HASH)
-        _record_failure(key)
+        _record_failure(key, ip_key)
+        # 账号维度在密码之后才判：正确密码可以穿透锁定，避免知道账号就能把
+        # 管理员永久锁死；错误尝试仍会在阈值后得到 429。
+        _assert_login_allowed(key, allow_equal=True)
         raise HTTPException(status_code=401, detail="账号或密码错误")
     if not verify_password(payload.password, user.password_hash):
-        _record_failure(key)
-        _record_failure(user_key)
+        _record_failure(key, user_key, ip_key)
+        _assert_login_allowed(key, user_key, allow_equal=True)
         raise HTTPException(status_code=401, detail="账号或密码错误")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="账号已被禁用")
     _clear_failures(key)
-    _clear_failures(user_key)
+    if user_key:
+        _clear_failures(user_key)
     return {"access_token": create_access_token(user), "token_type": "bearer", "user": user_payload(user)}
 
 

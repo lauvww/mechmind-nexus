@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import socket
+from functools import lru_cache
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -42,16 +43,22 @@ class SecretDecryptError(RuntimeError):
     """密文无法解密（密钥已轮换或数据损坏）。"""
 
 
-def _fernet() -> Fernet:
-    """由当前部署的 JWT 密钥派生 Fernet 实例。"""
+@lru_cache(maxsize=4)
+def _fernet_for(secret: str) -> Fernet:
+    """按密钥派生 Fernet 实例（派生一次 20 万轮 PBKDF2，必须缓存）。"""
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=_SALT,
         iterations=_ITERATIONS,
     )
-    key = base64.urlsafe_b64encode(kdf.derive(settings.jwt_secret.encode("utf-8")))
+    key = base64.urlsafe_b64encode(kdf.derive(secret.encode("utf-8")))
     return Fernet(key)
+
+
+def _fernet() -> Fernet:
+    """当前部署密钥对应的 Fernet 实例。"""
+    return _fernet_for(settings.jwt_secret)
 
 
 def encrypt_secret(plaintext: str) -> str:

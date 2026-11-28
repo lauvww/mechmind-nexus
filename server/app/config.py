@@ -39,19 +39,47 @@ def _read_or_create_secret() -> str:
     为什么落盘而不是每次随机生成：随机生成会让重启后所有令牌失效，
     也会让已加密的 LLM Provider Key 无法解密。落盘到 ``data/``（已 gitignore）
     既保证不可预测，又保证重启后一致。
+
+    多 worker 同时启动时，``O_EXCL`` 保证只有一个进程能创建文件；输家读取
+    赢家写好的值，不会出现两个进程各用一份密钥。已有文件权限不是 0600 时
+    会被纠正。
     """
-    if _SECRET_FILE.is_file():
-        value = _SECRET_FILE.read_text(encoding="utf-8").strip()
-        if len(value) >= 32:
-            return value
-    value = secrets.token_urlsafe(48)
     _SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _SECRET_FILE.write_text(value + "\n", encoding="utf-8")
-    try:
-        os.chmod(_SECRET_FILE, 0o600)
-    except OSError:  # pragma: no cover - 某些文件系统不支持
-        pass
-    return value
+
+    def _existing() -> str:
+        try:
+            value = _SECRET_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+        try:
+            os.chmod(_SECRET_FILE, 0o600)
+        except OSError:  # pragma: no cover - 某些文件系统不支持
+            pass
+        return value if len(value) >= 32 else ""
+
+    value = _existing()
+    if value:
+        return value
+
+    for _ in range(3):
+        candidate = secrets.token_urlsafe(48)
+        try:
+            fd = os.open(
+                _SECRET_FILE,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+        except FileExistsError:
+            value = _existing()
+            if value:
+                return value
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(candidate + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return candidate
+    raise RuntimeError(f"无法创建 JWT 密钥文件：{_SECRET_FILE}")
 
 
 class Settings(BaseSettings):
@@ -84,8 +112,10 @@ class Settings(BaseSettings):
     # 避免"admin12345"这种公开可猜的默认值直接进生产。
     admin_password: str = ""
 
-    # 登录失败限速：同一邮箱在窗口内的最大失败次数
+    # 登录失败限速：同一账号在窗口内的最大失败次数；IP 阈值更高，
+    # 避免校园/公司 NAT 下一个人输错密码锁住整片网络。
     login_max_failures: int = 5
+    login_ip_max_failures: int = 30
     login_lock_seconds: int = 300
 
     # 是否允许 LLM base_url 指向私网/回环地址（本机跑 Ollama 时需要开启）
@@ -133,6 +163,13 @@ class Settings(BaseSettings):
             secret = _read_or_create_secret()
             logging.getLogger(__name__).info(
                 "未配置 MECHMIND_JWT_SECRET，已使用 %s 中的随机密钥", _SECRET_FILE
+            )
+        # 浏览器规范禁止 ``Access-Control-Allow-Origin: *`` 与 credentials 同时使用；
+        # 配置成通配符时直接拒绝启动，而不是让前端在运行时被浏览器拦下。
+        if "*" in self.cors_origin_list:
+            raise ValueError(
+                "MECHMIND_CORS_ORIGINS 不能包含 '*'：前端使用 Bearer 凭据，"
+                "必须显式列出来源域名"
             )
         self.jwt_secret = secret
         return self

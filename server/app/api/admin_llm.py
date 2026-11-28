@@ -14,6 +14,7 @@ from datetime import timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -147,12 +148,14 @@ def create_provider(
         created_at=utcnow(),
         updated_at=utcnow(),
     )
+    # 默认标记只能有一个：先在同一事务里清掉旧默认并 flush，再插入新行，
+    # 不能先 commit 再清，否则并发创建会留下两个 default。
+    if body.is_default:
+        _clear_other_defaults(session, None)
+        session.flush()
     session.add(provider)
     session.commit()
     session.refresh(provider)
-    if body.is_default:
-        _clear_other_defaults(session, provider.id)
-        session.commit()
     return payload(provider)
 
 
@@ -175,6 +178,10 @@ def update_provider(
         data.pop("api_key", None)
     if "base_url" in data:
         data["base_url"] = _checked_base_url(data["base_url"])
+    # 先把旧默认清掉并 flush，再落 is_default=True；与创建走同一事务语义。
+    if data.get("is_default"):
+        _clear_other_defaults(session, provider.id)
+        session.flush()
     # 供应商的所有可更新列都是 NOT NULL；name/base_url 等显式 null 必须 422，
     # 不能被 SQLite 的 NOT NULL 约束兜成一个 500 或误报的 409。
     apply_patch(provider, data)
@@ -186,9 +193,6 @@ def update_provider(
         session.rollback()
         raise HTTPException(status_code=409, detail="供应商配置冲突，请刷新后重试") from None
     session.refresh(provider)
-    if data.get("is_default"):
-        _clear_other_defaults(session, provider.id)
-        session.commit()
     return payload(provider)
 
 
@@ -234,56 +238,76 @@ def usage_report(
     session: Session = Depends(get_session),
     admin: User = Depends(require_admin),
 ) -> dict:
-    """按天与按模型聚合 token 与成本，并给出总计。"""
+    """按天与按模型聚合 token 与成本，并给出总计。
+
+    聚合在 SQLite 里完成，不再把 365 天的全部行读进 Python 再累加。
+    """
     since = utcnow() - timedelta(days=days)
-    rows = list(
-        session.exec(select(TokenUsage).where(TokenUsage.created_at >= since)).all()
-    )
 
-    by_day: dict[str, dict] = {}
-    by_model: dict[str, dict] = {}
-    total_prompt = total_completion = 0
-    total_cost = 0.0
-    for row in rows:
-        day = row.created_at.strftime("%Y-%m-%d") if row.created_at else "unknown"
-        model = row.model or "unknown"
-        prompt = int(row.prompt_tokens or 0)
-        completion = int(row.completion_tokens or 0)
-        cost = float(row.cost_usd or 0.0)
+    def _day_rows():
+        day_col = func.date(TokenUsage.created_at)
+        return session.exec(
+            select(
+                day_col,
+                func.count(),
+                func.coalesce(func.sum(TokenUsage.prompt_tokens), 0),
+                func.coalesce(func.sum(TokenUsage.completion_tokens), 0),
+                func.coalesce(func.sum(TokenUsage.cost_usd), 0),
+            )
+            .where(TokenUsage.created_at >= since)
+            .group_by(day_col)
+            .order_by(day_col)
+        ).all()
 
-        total_prompt += prompt
-        total_completion += completion
-        total_cost += cost
+    def _model_rows():
+        model_col = func.coalesce(TokenUsage.model, "unknown")
+        return session.exec(
+            select(
+                model_col,
+                func.count(),
+                func.coalesce(func.sum(TokenUsage.prompt_tokens), 0),
+                func.coalesce(func.sum(TokenUsage.completion_tokens), 0),
+                func.coalesce(func.sum(TokenUsage.cost_usd), 0),
+            )
+            .where(TokenUsage.created_at >= since)
+            .group_by(model_col)
+        ).all()
 
-        day_bucket = by_day.setdefault(
-            day,
-            {"date": day, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0, "calls": 0},
-        )
-        day_bucket["prompt_tokens"] += prompt
-        day_bucket["completion_tokens"] += completion
-        day_bucket["cost_usd"] = round(day_bucket["cost_usd"] + cost, 8)
-        day_bucket["calls"] += 1
-
-        model_bucket = by_model.setdefault(
-            model,
-            {"model": model, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0, "calls": 0},
-        )
-        model_bucket["prompt_tokens"] += prompt
-        model_bucket["completion_tokens"] += completion
-        model_bucket["cost_usd"] = round(model_bucket["cost_usd"] + cost, 8)
-        model_bucket["calls"] += 1
-
+    by_day = [
+        {
+            "date": str(day or "unknown"),
+            "calls": int(calls),
+            "prompt_tokens": int(prompt),
+            "completion_tokens": int(completion),
+            "cost_usd": round(float(cost or 0), 8),
+        }
+        for day, calls, prompt, completion, cost in _day_rows()
+    ]
+    by_model = [
+        {
+            "model": str(model or "unknown"),
+            "calls": int(calls),
+            "prompt_tokens": int(prompt),
+            "completion_tokens": int(completion),
+            "cost_usd": round(float(cost or 0), 8),
+        }
+        for model, calls, prompt, completion, cost in _model_rows()
+    ]
+    total_prompt = sum(row["prompt_tokens"] for row in by_model)
+    total_completion = sum(row["completion_tokens"] for row in by_model)
+    total_cost = sum(row["cost_usd"] for row in by_model)
+    total_calls = sum(row["calls"] for row in by_model)
     return {
         "days": days,
         "totals": {
-            "calls": len(rows),
+            "calls": total_calls,
             "prompt_tokens": total_prompt,
             "completion_tokens": total_completion,
             "tokens": total_prompt + total_completion,
             "cost_usd": round(total_cost, 8),
         },
-        "by_day": sorted(by_day.values(), key=lambda item: item["date"]),
-        "by_model": sorted(by_model.values(), key=lambda item: item["cost_usd"], reverse=True),
+        "by_day": by_day,
+        "by_model": sorted(by_model, key=lambda item: item["cost_usd"], reverse=True),
     }
 
 

@@ -305,15 +305,19 @@ def delete_media(
             status_code=409,
             detail="该媒体正被 3D 资产引用，请先在资产中解除引用再删除",
         )
-    others = session.exec(
-        select(MediaFile).where(
-            MediaFile.stored_path == media.stored_path,
-            MediaFile.id != media.id,
-        )
+    # 先提交元数据删除，再删磁盘：反过来一旦 commit 失败，记录会指向一个
+    # 已经不存在的文件（比留下一个孤儿文件更难恢复）。提交后重新查引用，
+    # 期间若有同内容上传创建了新记录，文件不能删。
+    session.delete(media)
+    session.commit()
+    remaining = session.exec(
+        select(MediaFile.id).where(MediaFile.stored_path == media.stored_path)
     ).all()
-    if others:
+    if remaining:
         logger.info(
-            "跳过删除磁盘文件 %s：仍有 %d 条媒体记录引用同一路径", path, len(others)
+            "保留磁盘文件 %s：仍有 %d 条媒体记录引用同一路径",
+            path,
+            len(remaining),
         )
     else:
         try:
@@ -322,8 +326,6 @@ def delete_media(
                 _prune_empty_dirs(path.parent, settings.upload_path)
         except OSError:  # pragma: no cover - 磁盘异常不阻塞元数据清理
             logger.warning("删除文件失败：%s", path, exc_info=True)
-    session.delete(media)
-    session.commit()
     return {"deleted": media_uuid}
 
 

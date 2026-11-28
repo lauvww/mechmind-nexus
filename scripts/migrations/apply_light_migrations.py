@@ -90,6 +90,9 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     12: ("向量 (chunk, model, version) 唯一索引", []),
     13: ("删除已废弃的画像对话表", []),
     14: ("掌握度 (user, kp) 唯一索引（原子 upsert 依赖）", []),
+    15: ("LLM 默认供应商唯一索引", []),
+    16: ("用户邮箱大小写不敏感唯一索引", []),
+    17: ("3D 目录同父级重名唯一索引", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -256,6 +259,53 @@ def _apply_unique_index_migration(conn, version: int, name: str) -> list[str]:
                 "ON mm_mastery_record(user_id, kp_id)"
             )
             changed.append("ix_mm_mastery_user_kp")
+    elif version == 15:
+        duplicates = conn.exec_driver_sql(
+            "SELECT id, name FROM mm_llm_provider WHERE is_default = 1 "
+            "ORDER BY id LIMIT 5"
+        ).fetchall()
+        if len(duplicates) > 1:
+            sample = "，".join(f"id={r[0]} {r[1]!r}" for r in duplicates)
+            raise RuntimeError(f"存在多个默认供应商，请先保留一个：{sample}")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_llm_provider_default "
+            "ON mm_llm_provider(is_default) WHERE is_default = 1"
+        )
+        changed.append("ux_mm_llm_provider_default")
+    elif version == 16:
+        duplicates = conn.exec_driver_sql(
+            "SELECT lower(email), COUNT(*) AS n FROM mm_user "
+            "GROUP BY lower(email) HAVING n > 1 LIMIT 5"
+        ).fetchall()
+        if duplicates:
+            sample = "，".join(f"{r[0]!r}×{r[1]}" for r in duplicates)
+            raise RuntimeError(f"存在大小写不敏感的重名邮箱，无法建立唯一索引：{sample}")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_user_email_lower "
+            "ON mm_user(lower(email))"
+        )
+        changed.append("ux_mm_user_email_lower")
+    elif version == 17:
+        root_dup = conn.exec_driver_sql(
+            "SELECT name, COUNT(*) AS n FROM mm_asset_category "
+            "WHERE parent_id IS NULL GROUP BY name HAVING n > 1 LIMIT 5"
+        ).fetchall()
+        child_dup = conn.exec_driver_sql(
+            "SELECT parent_id, name, COUNT(*) AS n FROM mm_asset_category "
+            "WHERE parent_id IS NOT NULL GROUP BY parent_id, name "
+            "HAVING n > 1 LIMIT 5"
+        ).fetchall()
+        if root_dup or child_dup:
+            raise RuntimeError("3D 目录存在同父级重名，请先清理再迁移")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_asset_category_root "
+            "ON mm_asset_category(name) WHERE parent_id IS NULL"
+        )
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_asset_category_child "
+            "ON mm_asset_category(parent_id, name) WHERE parent_id IS NOT NULL"
+        )
+        changed.append("ux_mm_asset_category_root, ux_mm_asset_category_child")
     _record(conn, version, name)
     return changed
 
@@ -279,7 +329,7 @@ def apply_migrations() -> int:
             with engine.begin() as conn:
                 if version == 9:
                     changed = _apply_index_migration(conn, version, name)
-                elif version in (10, 11, 12, 13, 14):
+                elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:
                     changed = _apply_column_migration(conn, version, name, columns)

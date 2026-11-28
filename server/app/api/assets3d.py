@@ -19,6 +19,7 @@ from sqlmodel import Session, select
 
 from app.core.deps import (
     can_edit,
+    can_view as can_view_course,
     ensure_can_edit,
     ensure_can_view,
     get_course_or_404,
@@ -36,6 +37,34 @@ logger = logging.getLogger(__name__)
 
 # 上传的 CAD 文件上限（STEP 装配体通常几 MB 到几十 MB）
 MAX_CAD_BYTES = 80 * 1024 * 1024
+# 转换产物也是媒体文件，必须受媒体上限约束；80MB CAD 可能生成更大的 GLB。
+MAX_CONVERTED_BYTES = 50 * 1024 * 1024
+
+
+def _courses_by_uuid(session: Session) -> dict[str, Course]:
+    return {row.course_uuid: row for row in session.exec(select(Course)).all()}
+
+
+def _asset_visible(asset: Asset3D, user: Optional[User], courses: dict[str, Course]) -> bool:
+    """批量版 can_view：课程状态从预加载字典取，避免列表 N+1。"""
+    if not asset.course_uuid:
+        return True
+    course = courses.get(asset.course_uuid)
+    return course is not None and can_view_course(user, course)
+
+
+def _catalog_visible(
+    asset: Asset3D, user: Optional[User], courses: dict[str, Course]
+) -> bool:
+    """目录统计只算查看者能看到、且已发布（或自己可编辑的草稿）的资产。"""
+    if not _asset_visible(asset, user, courses):
+        return False
+    if asset.status == "published":
+        return True
+    if asset.course_uuid:
+        course = courses.get(asset.course_uuid)
+        return bool(user and course and can_edit(user, course))
+    return bool(user and (user.role == UserRole.ADMIN or asset.owner_id == user.id))
 
 router = APIRouter()
 
@@ -153,13 +182,22 @@ def _validate_kp(session: Session, kp_id: Optional[int], course_uuid: Optional[s
 
 
 @router.get("/assets3d/categories", summary="3D 资源目录树")
-def list_categories(session: Session = Depends(get_session)) -> dict:
+def list_categories(
+    session: Session = Depends(get_session),
+    user: Optional[User] = Depends(get_optional_user),
+) -> dict:
     """返回全部目录（含没有资产的），前端据此建树。
 
     ``count`` 是**该目录及其所有子目录**的资产数：点顶级目录时能看出总共有几件。
+    统计只算当前查看者可见的资产，学生不能从计数推断未发布模型的数量。
     """
     rows = list(session.exec(select(AssetCategory)).all())
-    assets = list(session.exec(select(Asset3D.category_id)).all())
+    courses = _courses_by_uuid(session)
+    assets = [
+        row.category_id
+        for row in session.exec(select(Asset3D)).all()
+        if _catalog_visible(row, user, courses)
+    ]
     direct: dict[int, int] = {}
     for category_id in assets:
         if category_id is not None:
@@ -170,8 +208,15 @@ def list_categories(session: Session = Depends(get_session)) -> dict:
         if row.parent_id is not None:
             children.setdefault(row.parent_id, []).append(row.id or 0)
 
-    def total(node_id: int) -> int:
-        return direct.get(node_id, 0) + sum(total(child) for child in children.get(node_id, []))
+    def total(node_id: int, seen: Optional[set[int]] = None) -> int:
+        # parent_id 没有外键，旧数据可能形成环；递归时防一下，不能把 API 打挂。
+        seen = set() if seen is None else seen
+        if node_id in seen:
+            return 0
+        seen.add(node_id)
+        return direct.get(node_id, 0) + sum(
+            total(child, seen) for child in children.get(node_id, [])
+        )
 
     categories = [
         {
@@ -234,7 +279,8 @@ def list_assets(
             if row.status == "published" or row.owner_id == user.id
         ]
     # 课程草稿/归档里的 published 资产不能因为资产自身 status 而绕过课程可见性。
-    rows = [row for row in rows if can_view(row, user, session)]
+    courses = _courses_by_uuid(session)
+    rows = [row for row in rows if _asset_visible(row, user, courses)]
     return {"count": len(rows), "assets": [payload(row, user) for row in rows]}
 
 
@@ -296,6 +342,11 @@ async def convert_cad(
             raise HTTPException(status_code=422, detail=f"模型转换失败：{exc}") from exc
 
         glb_bytes = (FsPath(tmp) / f"{stats['model_id']}.glb").read_bytes()
+        if len(glb_bytes) > MAX_CONVERTED_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"转换后的 GLB 超过 {MAX_CONVERTED_BYTES // (1024 * 1024)}MB 限制",
+            )
 
     media = await store_media_bytes(
         session,

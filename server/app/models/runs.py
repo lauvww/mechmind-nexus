@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, JSON, Numeric, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, JSON, Numeric, Text, text
 from sqlmodel import Field, SQLModel
 
 from app.models.user import utcnow
@@ -89,6 +89,15 @@ class LLMProvider(SQLModel, table=True):
     """
 
     __tablename__ = "mm_llm_provider"
+    __table_args__ = (
+        # 默认供应商标记最多只能有一个；并发“设为默认”由数据库兜底。
+        Index(
+            "ux_mm_llm_provider_default",
+            "is_default",
+            unique=True,
+            sqlite_where=text("is_default = 1"),
+        ),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     name: str = Field(default="", max_length=120)

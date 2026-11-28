@@ -43,7 +43,13 @@ def _ensure(
 
 
 def seed_categories(session: Session) -> int:
-    """按 ``CATEGORY_TREE`` 补齐目录（幂等，按 (父, 名) 判重）。返回新建条数。"""
+    """仅在空表时播种初始目录；已有目录是用户数据，不再回填。
+
+    旧实现每次启动都按名字补齐：用户删掉/改名一个默认目录，下次启动又
+    长回来，违背“目录是数据”的约定。
+    """
+    if session.exec(select(AssetCategory.id).limit(1)).first() is not None:
+        return 0
     created = 0
     for top_sort, (top_name, children) in enumerate(CATEGORY_TREE):
         top, is_new = _ensure(session, top_name, None, top_sort)

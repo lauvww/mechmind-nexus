@@ -58,6 +58,12 @@ Index(
     func.lower(User.username),
     unique=True,
 )
+# 邮箱同样大小写不敏感：注册/登录都 lower()，唯一约束必须使用同一表达式。
+Index(
+    "ux_mm_user_email_lower",
+    func.lower(User.email),
+    unique=True,
+)
 
 
 __all__ = ["User", "UserRole", "utcnow"]

@@ -123,7 +123,7 @@ if _DIST_DIR.is_dir():
         任何包含 ``..``、以 ``/`` 开头、或指向 dist 之外的目标一律回 index.html。
         这样即使未来有人改动路径拼接，也无法逃逸出前端目录。
         """
-        if full_path.startswith("api/"):
+        if full_path == "api" or full_path.startswith("api/"):
             return JSONResponse({"detail": "Not Found"}, status_code=404)
 
         relative = Path(full_path)

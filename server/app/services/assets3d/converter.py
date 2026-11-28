@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 TRIANGLE_WARN = 150_000
 # 默认线性网格精度（mm）。0.1mm 对 300mm 级零件足够，三角面数约 3 万。
 DEFAULT_TOLERANCE_MM = 0.1
+# 防止一个巨大 STL 把服务拖死：80MB 文件也可能有数百万三角面/上千连通体。
+MAX_STL_TRIANGLES = 2_000_000
+MAX_STL_BODIES = 1000
+MAX_CAD_PARTS = 2000
 # 法线夹角精度（弧度）
 DEFAULT_ANGULAR_TOLERANCE = 0.35
 
@@ -728,6 +732,10 @@ def convert_file(
     reader = CadReader(deps)
     started = time.time()
     parts, meta = reader.read(path)
+    if len(parts) > MAX_CAD_PARTS:
+        raise RuntimeError(
+            f"零件数 {len(parts)} 超过限制 {MAX_CAD_PARTS}，请先在 CAD 中简化装配体"
+        )
 
     used: set[str] = set()
     for index, part in enumerate(parts, start=1):
@@ -836,9 +844,18 @@ def convert_stl_file(
     if isinstance(mesh, trimesh.Scene):
         mesh = mesh.dump(concatenate=True)
 
+    if len(mesh.faces) > MAX_STL_TRIANGLES:
+        raise RuntimeError(
+            f"STL 三角面数 {len(mesh.faces)} 超过限制 {MAX_STL_TRIANGLES}，请先简化网格"
+        )
+
     # SolidWorks 导出的 STL 每个三角面带独立顶点，先焊接重合顶点才能拆零件
     mesh.merge_vertices()
     bodies = mesh.split(only_watertight=False) or [mesh]
+    if len(bodies) > MAX_STL_BODIES:
+        raise RuntimeError(
+            f"STL 连通体 {len(bodies)} 超过限制 {MAX_STL_BODIES}，请先清理碎面"
+        )
     bodies = sorted(bodies, key=lambda body: -len(body.faces))
 
     used: set[str] = set()
