@@ -18,6 +18,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from app.core.deps import ensure_can_edit, ensure_can_view, get_course_or_404
@@ -62,7 +63,6 @@ class ChunkCreate(BaseModel):
     title: str = Field(default="", max_length=500)
     text: str = Field(min_length=1)
     content_type: str = Field(default="text", pattern="^(text|formula|example|reference)$")
-    auto_index: bool = True
 
 
 class ChunkUpdate(BaseModel):
@@ -138,6 +138,20 @@ def index_status(
 
 
 def _index_brief(session: Session, index_type: str) -> Optional[dict]:
+    if index_type == "bm25":
+        # BM25 是进程内索引，没有“一次构建”的概念：总量即当前内容数，
+        # 不写台账行，避免课程级导入把全库状态覆盖成单门课的数字。
+        total = session.exec(select(func.count()).select_from(KnowledgeChunk)).one()
+        return {
+            "id": None,
+            "model_name": "",
+            "model_version": "",
+            "corpus_revision": f"chunks-{total}",
+            "total_count": total,
+            "built_count": total,
+            "failed_count": 0,
+            "activated_at": None,
+        }
     row = ingestion.current_index(session, index_type)
     if row is None:
         return None
@@ -176,14 +190,6 @@ def rebuild_index(
         note = "本地向量模型不可用，当前只走 BM25"
     else:
         note = "向量索引未重建；如需补齐请运行 python scripts/ops/cli.py index-build --all"
-    ingestion.record_index(
-        session,
-        index_type="bm25",
-        status="ready",
-        total_count=state["chunk_count"],
-        built_count=state["chunk_count"],
-        corpus_revision=f"course:{course.course_uuid}",
-    )
     return {"course_uuid": course.course_uuid, "state": state, "note": note}
 
 
@@ -340,9 +346,8 @@ def _store_chunks(
     title: str,
     text: str,
     content_type: str,
-    auto_index: bool,
 ) -> dict:
-    """校验并写入知识内容（按 content_hash 去重），可选立即建立索引。"""
+    """校验并写入知识内容（按 content_hash 去重）。"""
     if not text.strip():
         raise HTTPException(status_code=422, detail="知识正文不能为空")
     course = get_course_or_404(session, course_uuid)
@@ -357,17 +362,8 @@ def _store_chunks(
         content_type=content_type,
         commit=True,
     )
-    # auto_index 只影响是否登记索引状态：BM25 是进程内索引，内容落库即生效，
-    # 这里清缓存后下一次检索自然重建；向量由独立脚本增量构建。
-    if auto_index:
-        ingestion.record_index(
-            session,
-            index_type="bm25",
-            status="ready",
-            total_count=result["chunks"],
-            built_count=result["chunks"],
-            corpus_revision=f"course:{course.course_uuid}",
-        )
+    # BM25 是进程内索引，内容落库即生效：清缓存后下一次检索自然重建。
+    # 向量由 scripts/ops/cli.py index-build 独立增量构建。
     retrieval.invalidate_cache()
 
     rows = session.exec(
@@ -406,7 +402,6 @@ def create_chunks(
         title=payload.title,
         text=payload.text,
         content_type=payload.content_type,
-        auto_index=payload.auto_index,
     )
 
 
@@ -479,7 +474,6 @@ def upload_chunks(
         title=title or (file.filename or ""),
         text=text,
         content_type=content_type,
-        auto_index=True,
     )
 
 

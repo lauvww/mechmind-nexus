@@ -87,9 +87,12 @@ npm run build      # 产出 web/dist，由 FastAPI 托管
 阈值（`services/knowledge/evidence.py` 的 `THRESHOLDS`）在当前语料上标定，**语料显著
 变化后必须重跑**：
 
+标定脚本会写向量表，**必须指向数据库副本，不能指向生产库**：
+
 ```bash
-.venv/bin/python scripts/ops/cli.py evidence-scan --scan
-.venv/bin/python scripts/ops/cli.py evidence-scan --frozen   # 标定后复跑验证
+cp server/data/mechmind.db /tmp/mechmind_dev.db
+.venv/bin/python scripts/ops/cli.py evidence-scan --db /tmp/mechmind_dev.db --scan
+.venv/bin/python scripts/ops/cli.py evidence-scan --db /tmp/mechmind_dev.db --frozen
 ```
 
 ## 5. 运维注意
