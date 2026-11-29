@@ -231,7 +231,9 @@ function openManage(): void {
             @keydown.space.prevent="openChapter(chapter)"
           >
             <div class="chapter-card-head">
-              <span class="chapter-no">第 {{ chapter.chapter_no }} 章</span>
+              <span class="chapter-no">
+                <template v-if="chapter.group_label">{{ chapter.group_label }} · </template>第 {{ chapter.chapter_no }} 章
+              </span>
               <el-tag size="small" :type="CHAPTER_STATE_TONE[chapter.status]" effect="plain">
                 {{ CHAPTER_STATE_LABEL[chapter.status] }}
               </el-tag>

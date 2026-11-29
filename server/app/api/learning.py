@@ -21,8 +21,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import text
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from app.api.courses import course_payload
@@ -39,17 +39,20 @@ from app.models import (
     KnowledgePointProgress,
     KnowledgePointRelation,
     LearningPath,
-    LearningPathStep,
     LearningResource,
     ProgressStatus,
     User,
     UserRole,
 )
 from app.models.course import PointStatus
-from app.models.user import utcnow
 from app.services.agents import assess as assess_agent
 from app.services.agents import path as path_agent
 from app.services.agents.assess import WEAK_THRESHOLD
+from app.services.agents.progress import (
+    complete_progress,
+    sync_path_steps_completed,
+    touch_progress,
+)
 
 router = APIRouter()
 
@@ -59,6 +62,10 @@ WEAK_MASTERY = WEAK_THRESHOLD
 STRONG_MASTERY = 0.8
 # 学习建议里最多列几章，避免一门 165 章的课程把建议区撑爆
 MAX_REVIEW_SUGGESTIONS = 5
+# 章节详情首屏每个分区返回的条数；剩余正文走分页接口按需加载。
+# 单章正文可达 4 MB+，不能一次性传输（网络与 JSON 解析都会卡首屏）。
+SECTION_PAGE_SIZE = 20
+MAX_SECTION_PAGE_SIZE = 50
 
 # 章节内容分区 → 展示顺序（与 mm_chunk_knowledge_point.relation_type 对应）
 SECTION_ORDER: tuple[str, ...] = ("core", "supplementary", "reference")
@@ -85,6 +92,11 @@ def _ordered_points(session: Session, course: Course) -> list[KnowledgePoint]:
     """课程章级知识点（展示顺序，与课程详情接口一致）。
 
     只取已发布章：草稿/归档章是教师维护态，不进学生学习目录。
+
+    排序：先 ``sort_order``（导入时按教材顺序写入的课程内整体次序），再 ``id``
+    兜底。**不按 ``chapter_no`` 全局排序**：一门课由两本教材合并时（工程力学 =
+    理力 + 材力），两本书的章号都从 1 开始，按章号排会把材力第1章插到理力
+    第1章后面，打乱 ``sort_order`` 已经确定的教材顺序。
     """
     return list(
         session.exec(
@@ -95,8 +107,7 @@ def _ordered_points(session: Session, course: Course) -> list[KnowledgePoint]:
             )
             .order_by(
                 KnowledgePoint.sort_order.asc(),  # type: ignore[attr-defined]
-                KnowledgePoint.chapter_no.asc(),  # type: ignore[attr-defined]
-                KnowledgePoint.code.asc(),  # type: ignore[attr-defined]
+                KnowledgePoint.id.asc(),  # type: ignore[attr-defined]
             )
         ).all()
     )
@@ -169,38 +180,72 @@ def _point_and_course(
     return course, point
 
 
-def _chapter_sections(
-    session: Session, point_id: int
-) -> dict[str, list[dict]]:
-    """按 core / supplementary / reference 分区取本章知识正文。
+def _section_filters(point_id: int, section: str) -> list:
+    """章节正文的可见性 + 分区过滤条件（详情与分页共用同一份口径）。"""
+    return [
+        ChunkKnowledgePoint.kp_id == point_id,
+        # related/extension 不是章节正文分区，显式排除，不静默并进拓展知识
+        ChunkKnowledgePoint.relation_type == section,
+        KnowledgeChunk.status == "published",
+        KnowledgeChunk.quality_status == "approved",
+    ]
 
-    口径与检索一致：只取 ``status='published'`` 且 ``quality_status='approved'``
-    的内容，草稿/驳回内容不进学习视图（教师在「课程资料」页维护）。
-    不返回书籍信息、chunk 归属堆列与数据库内部字段。
+
+def _section_order_by() -> tuple:
+    """章节正文的阅读顺序：导入顺序优先，chunk_id 兜底。
+
+    **不按标题重排**——标题排序会把“（1）”“（2）”跨节拼在一起，
+    破坏教材阅读顺序。
     """
+    return (
+        ChunkKnowledgePoint.order_index.asc(),  # type: ignore[attr-defined]
+        ChunkKnowledgePoint.chunk_id.asc(),  # type: ignore[attr-defined]
+    )
+
+
+def _section_count(session: Session, point_id: int, section: str) -> int:
+    """某一分区的正文条数（只 COUNT，不把正文读进内存）。"""
+    return int(
+        session.exec(
+            select(func.count())
+            .select_from(ChunkKnowledgePoint)
+            .join(KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id)
+            .where(*_section_filters(point_id, section))
+        ).one()
+    )
+
+
+def _section_page(
+    session: Session, point_id: int, section: str, offset: int, limit: int
+) -> list[dict]:
+    """取某一分区的一页正文（SQL 层 LIMIT/OFFSET，不加载整章）。"""
     rows = session.exec(
-        select(ChunkKnowledgePoint, KnowledgeChunk)
-        .join(KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id)
-        .where(
-            ChunkKnowledgePoint.kp_id == point_id,
-            KnowledgeChunk.status == "published",
-            KnowledgeChunk.quality_status == "approved",
-        )
+        select(KnowledgeChunk)
+        .join(ChunkKnowledgePoint, ChunkKnowledgePoint.chunk_id == KnowledgeChunk.id)
+        .where(*_section_filters(point_id, section))
+        .order_by(*_section_order_by())
+        .offset(offset)
+        .limit(limit)
     ).all()
-    sections: dict[str, list[dict]] = {name: [] for name in SECTION_ORDER}
-    for link, chunk in rows:
-        # related/extension 不是章节正文分区，显式忽略，不静默并进拓展知识
-        if link.relation_type not in sections:
-            continue
-        sections[link.relation_type].append(
-            {
-                "title": chunk.title or "未命名内容",
-                "content": chunk.content or "",
-            }
-        )
-    for name in SECTION_ORDER:
-        sections[name].sort(key=lambda item: item["title"])
-    return sections
+    return [
+        {"title": chunk.title or "未命名内容", "content": chunk.content or ""}
+        for chunk in rows
+    ]
+
+
+def _section_summary(session: Session, point_id: int) -> dict[str, dict]:
+    """章节详情的分区摘要：总数 + 首屏若干条，正文不随详情全量返回。
+
+    每个分区各发一条 ``COUNT`` 与一条带 ``LIMIT`` 的查询；单章正文可达 4 MB+
+    （实测机械设计第 2 章 1,384 篇），不能为了取前面 20 条把整章读进来。
+    """
+    return {
+        section: {
+            "total": _section_count(session, point_id, section),
+            "items": _section_page(session, point_id, section, 0, SECTION_PAGE_SIZE),
+        }
+        for section in SECTION_ORDER
+    }
 
 
 def _visible_points(session: Session, points: list[KnowledgePoint], viewer: User) -> set[int]:
@@ -210,7 +255,13 @@ def _visible_points(session: Session, points: list[KnowledgePoint], viewer: User
     course_ids = {int(point.course_id) for point in points}
     courses = session.exec(select(Course).where(Course.id.in_(course_ids))).all()  # type: ignore[attr-defined]
     visible_courses = {int(row.id) for row in courses if row.id is not None and can_view(viewer, row)}
-    return {int(point.id or 0) for point in points if int(point.course_id) in visible_courses}
+    # 草稿/归档章节是教师维护态：即使课程可见，也不能作为前置知识展示给学生。
+    return {
+        int(point.id or 0)
+        for point in points
+        if point.status == PointStatus.PUBLISHED
+        and int(point.course_id) in visible_courses
+    }
 
 
 def _prerequisites_of(
@@ -264,20 +315,27 @@ def _prerequisites_of(
 
 
 def _active_path(session: Session, user_id: int, course_uuid: str) -> Optional[dict]:
-    """当前用户在本课程的当前路径（与 `/paths/current` 同口径：最新一条）。
+    """当前用户在本课程的有效路径。
 
-    路径全部完成后状态是 `completed`，但仍是“当前路径”；概览不能因此
-    说“没有路径”，否则与路径页自相矛盾。
+    优先取 ``status='active'`` 的最新一条；没有 active 时退回最新一条
+    ``completed``（全部学完后仍要显示 100% 的路径）。**不取 archived**：
+    归档路径是历史记录，不能让概览把它的下一步当成当前建议。
     """
+    base = select(LearningPath).where(
+        LearningPath.user_id == user_id,
+        LearningPath.course_uuid == course_uuid,
+    )
     path_row = session.exec(
-        select(LearningPath)
-        .where(
-            LearningPath.user_id == user_id,
-            LearningPath.course_uuid == course_uuid,
-        )
+        base.where(LearningPath.status == "active")
         .order_by(LearningPath.id.desc())  # type: ignore[attr-defined]
         .limit(1)
     ).first()
+    if path_row is None:
+        path_row = session.exec(
+            base.where(LearningPath.status == "completed")
+            .order_by(LearningPath.id.desc())  # type: ignore[attr-defined]
+            .limit(1)
+        ).first()
     if path_row is None:
         return None
     payload = path_agent.load_path_payload(session, path_row)
@@ -380,7 +438,6 @@ def _build_suggestions(
 
 def _review_suggestions(
     points: list[KnowledgePoint],
-    progress_map: dict[int, KnowledgePointProgress],
     mastery_map: dict[int, dict],
 ) -> list[dict]:
     """建议复习列表：只来自真实掌握度/学习记录，没有就返回空列表。"""
@@ -401,148 +458,55 @@ def _review_suggestions(
                 "chapter_no": point.chapter_no if point else 0,
                 "mastery": row["mastery"],
                 "attempts": row.get("attempts", 0),
-                "completed": kp_id in progress_map
-                and progress_map[kp_id].status == ProgressStatus.COMPLETED,
             }
         )
     return result
 
 
+
 # ---------------------------------------------------------------------------
-# 章节进度写入口（学习路径完成步骤时也走这里，保持两处口径一致）
+# 章节正文分页
 # ---------------------------------------------------------------------------
 
 
-_PROGRESS_TOUCH_SQL = text(
-    """
-    INSERT INTO mm_knowledge_point_progress
-        (user_id, knowledge_point_id, status, first_accessed_at, last_accessed_at,
-         completed_at, created_at, updated_at)
-    VALUES
-        (:user_id, :point_id, :in_progress, :now, :now, NULL, :now, :now)
-    ON CONFLICT(user_id, knowledge_point_id) DO UPDATE SET
-        last_accessed_at = excluded.last_accessed_at,
-        updated_at = excluded.updated_at
-    RETURNING id
-    """
+@router.get(
+    "/courses/{course_uuid}/chapters/{knowledge_point_id}/sections/{section}",
+    summary="章节正文分页接口",
 )
+def chapter_sections_page(
+    course_uuid: str,
+    knowledge_point_id: int,
+    section: str,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=SECTION_PAGE_SIZE, ge=1, le=MAX_SECTION_PAGE_SIZE),
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """返回章节正文的分页数据，配合章节详情首屏使用。
 
-_PROGRESS_COMPLETE_SQL = text(
+    ``section`` 必须为 core / supplementary / reference 之一；``offset`` 从
+    首屏之后的位置继续取。返回 ``total``（全部条数）与 ``items``（本页内容），
+    不截断正文，前端按需继续加载。
     """
-    INSERT INTO mm_knowledge_point_progress
-        (user_id, knowledge_point_id, status, first_accessed_at, last_accessed_at,
-         completed_at, created_at, updated_at)
-    VALUES
-        (:user_id, :point_id, :completed, :now, :now, :now, :now, :now)
-    ON CONFLICT(user_id, knowledge_point_id) DO UPDATE SET
-        status = :completed,
-        last_accessed_at = excluded.last_accessed_at,
-        updated_at = excluded.updated_at,
-        completed_at = COALESCE(mm_knowledge_point_progress.completed_at, excluded.completed_at)
-    RETURNING id
-    """
-)
+    if section not in SECTION_ORDER:
+        raise HTTPException(status_code=404, detail="未知分区")
 
-
-def _run_progress_upsert(
-    session: Session, statement, *, user_id: int, point_id: int, commit: bool
-) -> KnowledgePointProgress:
-    """执行章节进度原子 upsert，按需提交并返回 ORM 行。"""
-    now = utcnow()
-    row_id = session.execute(
-        statement,
-        {
-            "user_id": user_id,
-            "point_id": point_id,
-            "in_progress": ProgressStatus.IN_PROGRESS,
-            "completed": ProgressStatus.COMPLETED,
-            "now": now,
-        },
-    ).scalar_one()
-    row = session.get(KnowledgePointProgress, int(row_id))
-    if row is None:  # pragma: no cover - 数据库刚写入，理论上不会发生
-        raise HTTPException(status_code=500, detail="章节进度写入失败")
-    if commit:
-        session.commit()
-    return row
-
-
-def touch_progress(
-    session: Session, *, user_id: int, point_id: int, commit: bool = True
-) -> KnowledgePointProgress:
-    """进入章节：首次建 ``in_progress``，重复进入只更新 ``last_accessed_at``。
-
-    用 ``ON CONFLICT`` 原子写入，并发首次进入不会撞唯一约束；已完成状态
-    只改时间字段，**不打回**。
-    """
-    return _run_progress_upsert(
-        session, _PROGRESS_TOUCH_SQL, user_id=user_id, point_id=point_id, commit=commit
-    )
-
-
-def complete_progress(
-    session: Session, *, user_id: int, point_id: int, commit: bool = True
-) -> KnowledgePointProgress:
-    """明确完成本章：写 ``completed`` 与 ``completed_at``（幂等）。"""
-    return _run_progress_upsert(
-        session, _PROGRESS_COMPLETE_SQL, user_id=user_id, point_id=point_id, commit=commit
-    )
-
-
-def mark_completed_by_path_step(
-    session: Session, *, user_id: int, point_id: int, commit: bool = True
-) -> None:
-    """学习路径里完成某一步时，同步把对应章节标记为已完成。
-
-    这是“既有可靠完成条件”的唯一来源：用户在学习路径中**明确**完成了该
-    知识点的步骤。浏览章节、答错一题都不会触发。
-    """
-    complete_progress(session, user_id=user_id, point_id=point_id, commit=commit)
-
-
-def _sync_path_steps_completed(
-    session: Session, *, user_id: int, point_id: int, commit: bool = True
-) -> None:
-    """章节「完成本章」后，同步把当前 active 路径里对应章节的待学步骤标记完成。
-
-    与 ``mark_completed_by_path_step`` 对称：两个“完成”入口互为镜像，不会
-    出现路径建议指向一个用户早已在本页完成的章节。
-    """
-    now = utcnow()
-    steps = list(
-        session.exec(
-            select(LearningPathStep)
-            .join(LearningPath, LearningPath.id == LearningPathStep.path_id)
-            .where(
-                LearningPath.user_id == user_id,
-                LearningPath.status == "active",
-                LearningPathStep.kp_id == point_id,
-                LearningPathStep.status != "completed",
-            )
-        ).all()
-    )
-    if not steps:
-        return
-    path_ids = {int(step.path_id) for step in steps}
-    for step in steps:
-        step.status = "completed"
-        step.completed_at = step.completed_at or now
-        session.add(step)
-    for path_id in path_ids:
-        pending = session.exec(
-            select(LearningPathStep).where(
-                LearningPathStep.path_id == path_id,
-                LearningPathStep.status != "completed",
-            )
-        ).all()
-        if not pending:
-            path = session.get(LearningPath, path_id)
-            if path is not None and path.status != "completed":
-                path.status = "completed"
-                path.updated_at = now
-                session.add(path)
-    if commit:
-        session.commit()
+    _course, point = _point_and_course(session, course_uuid, knowledge_point_id, user)
+    point_id = int(point.id or 0)
+    total = _section_count(session, point_id, section)
+    items = [
+        {"index": offset + position, **row}
+        for position, row in enumerate(
+            _section_page(session, point_id, section, offset, limit)
+        )
+    ]
+    return {
+        "section": section,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "items": items,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +546,7 @@ def learning_overview(
                 "title": point.title,
                 "description": point.description,
                 "chapter_no": point.chapter_no,
+                "group_label": point.group_label,
                 "status": _chapter_state(row),
                 "mastery": mastery["mastery"] if mastery else None,
             }
@@ -592,8 +557,14 @@ def learning_overview(
     not_started = sum(1 for row in chapters if row["status"] == ProgressStatus.NOT_STARTED)
     total = len(chapters)
     percent = int(completed * 100 / total + 0.5) if total else 0
-    mastered = sum(1 for row in mastery_map.values() if row["mastery"] >= STRONG_MASTERY)
-    weak = sum(1 for row in mastery_map.values() if row["mastery"] < WEAK_MASTERY)
+    # 掌握度统计只算本课程**已发布**章节：草稿/归档章的旧记录不能进「掌握良好 /
+    # 待加强」，否则概览会出现学生看不到的章节在计数。
+    visible_point_ids = set(point_ids)
+    visible_mastery = {
+        kp_id: row for kp_id, row in mastery_map.items() if kp_id in visible_point_ids
+    }
+    mastered = sum(1 for row in visible_mastery.values() if row["mastery"] >= STRONG_MASTERY)
+    weak = sum(1 for row in visible_mastery.values() if row["mastery"] < WEAK_MASTERY)
 
     suggestions = _build_suggestions(points, progress_map, mastery_map, path)
     continue_target = suggestions.get("continue")
@@ -612,13 +583,14 @@ def learning_overview(
             "progress_percent": percent,
             "mastered": mastered,
             "weak": weak,
-            "has_mastery_records": bool(mastery_map),
+            "has_mastery_records": bool(visible_mastery),
         },
         "chapters": chapters,
-        "mastery": [mastery_map[kp_id] for kp_id in sorted(mastery_map)],
+        "mastery": [visible_mastery[kp_id] for kp_id in sorted(visible_mastery)],
         "suggestions": {
             "continue": continue_target,
-            "review": _review_suggestions(points, progress_map, mastery_map),
+            # 复习与统计同口径：只在本课程已发布章节范围内推荐
+            "review": _review_suggestions(points, visible_mastery),
             "prerequisites": prerequisites,
         },
     }
@@ -643,9 +615,14 @@ def chapter_detail(
     progress = progress_map.get(knowledge_point_id)
     mastery = mastery_map.get(knowledge_point_id)
 
-    # 学习资源：课程级（kp_id 为空）+ 本章级，学生只看已审核通过的
+    # 学习资源：课程级（kp_id 为空）+ 本章级，学生只看已审核通过的。
+    # 过滤下推到 SQL：不要为了取本章资源把整门课的历史资源全读进内存。
     statement = select(LearningResource).where(
-        LearningResource.course_uuid == course.course_uuid
+        LearningResource.course_uuid == course.course_uuid,
+        or_(
+            LearningResource.kp_id.is_(None),
+            LearningResource.kp_id == knowledge_point_id,
+        ),
     )
     if user.role == UserRole.STUDENT:
         statement = statement.where(LearningResource.status == "approved")
@@ -659,7 +636,6 @@ def chapter_detail(
             "scope": "chapter" if row.kp_id == knowledge_point_id else "course",
         }
         for row in resources
-        if row.kp_id is None or row.kp_id == knowledge_point_id
     ]
 
     # 三维演示：只有关联了资产才给，前端据此决定是否渲染查看器
@@ -674,7 +650,8 @@ def chapter_detail(
         for row in session.exec(
             select(Asset3D).where(
                 Asset3D.course_uuid == course.course_uuid,
-                Asset3D.kp_id == knowledge_point_id,
+                # 包含课程级（kp_id 为空）和本章级（等于当前知识点）
+                or_(Asset3D.kp_id == knowledge_point_id, Asset3D.kp_id.is_(None)),
                 Asset3D.status == "published",
             )
         ).all()
@@ -706,6 +683,7 @@ def chapter_detail(
             "title": row.title,
         }
 
+    section_summary = _section_summary(session, knowledge_point_id)
     return {
         "course": course_payload(course),
         "chapter": {
@@ -713,11 +691,12 @@ def chapter_detail(
             "title": point.title,
             "description": point.description,
             "chapter_no": point.chapter_no,
+            "group_label": point.group_label,
             "status": _chapter_state(progress),
         },
         "progress": _progress_payload(progress),
         "mastery": mastery,
-        "sections": _chapter_sections(session, knowledge_point_id),
+        "sections": section_summary,
         "section_labels": SECTION_LABELS,
         "section_order": list(SECTION_ORDER),
         "resources": chapter_resources,
@@ -762,16 +741,11 @@ def complete_chapter(
     row = complete_progress(
         session, user_id=int(user.id), point_id=knowledge_point_id, commit=False
     )
-    _sync_path_steps_completed(
+    sync_path_steps_completed(
         session, user_id=int(user.id), point_id=knowledge_point_id, commit=False
     )
     session.commit()
     return {"progress": _progress_payload(row)}
 
 
-__all__ = [
-    "complete_progress",
-    "mark_completed_by_path_step",
-    "router",
-    "touch_progress",
-]
+__all__ = ["router"]

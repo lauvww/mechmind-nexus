@@ -63,7 +63,7 @@ def test_course_unpublish_invalidates_retrieval_cache(
         assert chunk_ids & {row.chunk_id for row in first}
 
         response = client.patch(
-            f"/api/courses/{course.course_uuid}",
+            f"/api/v1/mechmind/courses/{course.course_uuid}",
             json={"status": "draft"},
             headers=teacher_headers,
         )
@@ -73,7 +73,7 @@ def test_course_unpublish_invalidates_retrieval_cache(
         assert not (chunk_ids & {row.chunk_id for row in second})
     finally:
         client.patch(
-            f"/api/courses/{course.course_uuid}",
+            f"/api/v1/mechmind/courses/{course.course_uuid}",
             json={"status": "published"},
             headers=teacher_headers,
         )
@@ -168,7 +168,7 @@ def test_relation_to_other_teacher_draft_is_forbidden(
         session, name="他人草稿课", owner_id=1
     )
     response = client.post(
-        f"/api/knowledge-points/{point.id}/relations",
+        f"/api/v1/mechmind/knowledge-points/{point.id}/relations",
         json={
             "target_kp_id": int(draft_point.id),
             "relation_type": "related",

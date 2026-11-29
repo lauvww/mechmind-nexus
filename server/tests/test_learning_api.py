@@ -150,8 +150,8 @@ def test_chapter_detail_returns_sections_and_neighbors(
     assert body["chapter"]["title"] == point.title
     assert body["chapter"]["status"] == "not_started"
     # 语料挂在第一章上：核心知识分区有正文，且不含数据库堆列字段
-    assert body["sections"]["core"]
-    first = body["sections"]["core"][0]
+    assert body["sections"]["core"]["total"] > 0
+    first = body["sections"]["core"]["items"][0]
     assert first["content"]
     assert set(first) == {"title", "content"}
     # 上一章没有，下一章是 2.1
@@ -356,6 +356,6 @@ def test_deleting_point_cascades_progress(
     _complete(client, student_headers, course.course_uuid, point.id)
     assert session.exec(select(KnowledgePointProgress)).all()
 
-    deleted = client.delete(f"/api/knowledge-points/{point.id}", headers=teacher_headers)
+    deleted = client.delete(f"/api/v1/mechmind/knowledge-points/{point.id}", headers=teacher_headers)
     assert deleted.status_code == 200, deleted.text
     assert session.exec(select(KnowledgePointProgress)).all() == []

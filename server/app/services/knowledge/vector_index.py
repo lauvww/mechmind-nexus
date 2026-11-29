@@ -59,6 +59,9 @@ class _VectorMatrix:
 _cache: dict[str, _VectorMatrix] = {}
 _cache_lock = threading.Lock()
 _version = 0
+# 章节学习会按知识点制造大量 scope（165 章），无界缓存会累积数百 MB；
+# 上限只保留最近使用的 16 个范围。
+_MAX_CACHED_SCOPES = 16
 
 
 def invalidate_cache() -> None:
@@ -67,6 +70,12 @@ def invalidate_cache() -> None:
     with _cache_lock:
         _version += 1
         _cache.clear()
+
+
+def _trim_cache_locked() -> None:
+    """缓存上限内保留最近使用的范围（调用方已持有锁）。"""
+    while len(_cache) > _MAX_CACHED_SCOPES:
+        _cache.pop(next(iter(_cache)))
 
 
 def _to_blob(vec: np.ndarray) -> bytes:
@@ -366,11 +375,18 @@ def build_index(
                 progress(message)
 
     report.seconds = time.time() - started
-    _set_meta(session, "signature", _corpus_signature(session, None))
+    # 单课构建只更新该课的签名，不能把全库 signature 覆盖成单课内容集合，
+    # 否则 is_fresh() 会把“全库已过期”误判为新鲜（P2-1）。
     if course_uuid:
         from app.services.knowledge.scope import for_course
 
-        _set_meta(session, f"signature:course:{course_uuid}", _corpus_signature(session, for_course(course_uuid)))
+        _set_meta(
+            session,
+            f"signature:course:{course_uuid}",
+            _corpus_signature(session, for_course(course_uuid)),
+        )
+    else:
+        _set_meta(session, "signature", _corpus_signature(session, None))
     _set_meta(session, "model", embedding.MODEL_NAME)
     _set_meta(session, "model_version", MODEL_VERSION)
     _set_meta(session, "dim", str(embedding.EMBEDDING_DIM))
@@ -382,17 +398,20 @@ def build_index(
     # embedding 这一行让运维能看出"当前生效的是哪次构建、失败了几条"。
     from app.services.knowledge.ingestion import record_index
 
-    record_index(
-        session,
-        index_type="embedding",
-        status="ready" if not report.failed else "failed",
-        total_count=report.total,
-        built_count=report.encoded,
-        failed_count=len(report.failed),
-        model_name=embedding.MODEL_NAME,
-        model_version=MODEL_VERSION,
-        corpus_revision=f"chunks-{report.total}",
-    )
+    # 台账只记录全库构建的 total；单课增量不写全库台账（否则课程页会显示
+    # 单课条数而不是全库条数，P2-1）。
+    if not course_uuid:
+        record_index(
+            session,
+            index_type="embedding",
+            status="ready" if not report.failed else "failed",
+            total_count=report.total,
+            built_count=report.encoded,
+            failed_count=len(report.failed),
+            model_name=embedding.MODEL_NAME,
+            model_version=MODEL_VERSION,
+            corpus_revision=f"chunks-{report.total}",
+        )
     logger.info("向量索引完成：%s", report.as_dict())
     return report
 
@@ -413,7 +432,7 @@ def delete_vectors(session: Session, chunk_ids: Iterable[int]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _load_matrix(session: Session, scope) -> _VectorMatrix:
+def load_matrix(session: Session, scope) -> _VectorMatrix:
     """加载（或复用）一片范围的向量矩阵。
 
     只取 ``model_name`` / ``model_version`` / ``dimension`` 与当前模型一致的行：
@@ -439,6 +458,7 @@ def _load_matrix(session: Session, scope) -> _VectorMatrix:
         )
         with _cache_lock:
             _cache[key] = snap
+            _trim_cache_locked()
         return snap
 
     # SQLite 变量上限 32766：分批取，避免全库 29k+ 块时 IN 直接失败
@@ -483,6 +503,7 @@ def _load_matrix(session: Session, scope) -> _VectorMatrix:
 
     with _cache_lock:
         _cache[key] = snap
+        _trim_cache_locked()
     return snap
 
 
@@ -505,7 +526,7 @@ def search_vectors(
         from app.services.knowledge.scope import GLOBAL_VISIBLE
 
         scope = GLOBAL_VISIBLE
-    snap = _load_matrix(session, scope)
+    snap = load_matrix(session, scope)
     if snap.chunk_ids.size == 0:
         return []
 
@@ -559,7 +580,7 @@ def matrix_stats(session: Session, scope=None) -> dict:
         from app.services.knowledge.scope import GLOBAL_VISIBLE
 
         scope = GLOBAL_VISIBLE
-    snap = _load_matrix(session, scope)
+    snap = load_matrix(session, scope)
     return {
         "rows": int(snap.chunk_ids.size),
         "dim": snap.dim,
@@ -579,6 +600,7 @@ __all__ = [
     "index_state",
     "invalidate_cache",
     "is_fresh",
+    "load_matrix",
     "matrix_stats",
     "search_text",
     "search_vectors",

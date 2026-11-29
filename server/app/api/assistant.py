@@ -23,7 +23,7 @@ import asyncio
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -56,7 +56,8 @@ class AssistantAskRequest(BaseModel):
     """学习助手提问。
 
     ``course_uuid`` / ``kp_id`` 是**检索加权提示**，不是检索范围：后端仍按
-    全库可见课程检索，只是把当前课程/章节的候选前置。字段可选，缺省即纯全局问答。
+    全库可见课程检索，只把当前课程/章节的候选分数按固定系数放大后重排。
+    字段可选，缺省即纯全局问答。
     """
 
     question: str = Field(min_length=1, max_length=2000)
@@ -84,8 +85,14 @@ def _focus_kp_ids(
     """
     if not course_uuid:
         return set()
-    course = get_course_or_404(session, course_uuid)
-    ensure_can_view(user, course)
+    try:
+        course = get_course_or_404(session, course_uuid)
+        ensure_can_view(user, course)
+    except HTTPException:
+        # 上下文只是提示：课程被删除/转草稿/权限变化后静默降级为全局问答，
+        # 不能因为旧 uuid 让整轮提问失败。
+        logger.debug("助手上下文不可用，降级为全局问答：course_uuid=%s", course_uuid)
+        return set()
     if kp_id is not None:
         point = session.get(KnowledgePoint, kp_id)
         if point is None or point.course_id != course.id:
@@ -144,8 +151,8 @@ async def _events(
                 if value:
                     kp_ids.add(int(value))
         if kp_ids:
-            titles = tutor_agent._kp_titles(session, sorted(kp_ids))  # noqa: SLF001
-            citations = tutor_agent._attach_kp_titles(citations, titles)  # noqa: SLF001
+            titles = tutor_agent.kp_titles(session, sorted(kp_ids))
+            citations = tutor_agent.attach_kp_titles(citations, titles)
 
         # 画像抽取提前启动：与回答生成并发，不占响应时间
         learning_task = asyncio.create_task(
@@ -287,6 +294,7 @@ async def ask_stream(
 @router.post("/assistant/ask", summary="学习助手答疑（非流式）")
 def ask(
     body: AssistantAskRequest,
+    background: BackgroundTasks,
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
@@ -318,8 +326,8 @@ def ask(
                 if value:
                     kp_ids.add(int(value))
         if kp_ids:
-            titles = tutor_agent._kp_titles(session, sorted(kp_ids))  # noqa: SLF001
-            citations = tutor_agent._attach_kp_titles(citations, titles)  # noqa: SLF001
+            titles = tutor_agent.kp_titles(session, sorted(kp_ids))
+            citations = tutor_agent.attach_kp_titles(citations, titles)
 
         timer = StepTimer()
         ctx.trace.emit_sync("llm_call", "生成回答", run_id=ctx.run_id)
@@ -348,23 +356,17 @@ def ask(
             citations=citations,
             trace=ctx.trace.events,
         )
-        # 非流式没有"事件流"可用，抽取在这里同步做完：
-        # 调用方拿到响应时画像已经是最新，与流式路径的契约一致。
-        record = profile_agent.learn_from_question(int(user.id), body.question)
+        # 非流式没有事件流可用：画像抽取放到响应之后的后台任务里，
+        # 不把 LLM 延迟叠加到调用方（与流式路径“不阻塞回答”一致）。
+        background.add_task(profile_agent.learn_from_question, int(user.id), body.question)
         return {
             "answer": answer,
             "degraded": degraded,
             "citations": citations,
             "run_id": ctx.run_id,
             "trace": ctx.trace.events,
-            "profile": (
-                {
-                    "dimensions": record.dimensions,
-                    "confidence": record.confidence,
-                }
-                if record is not None
-                else None
-            ),
+            "profile": None,
+            "profile_pending": True,
         }
     except Exception as exc:  # pragma: no cover
         logger.exception("学习助手执行失败")

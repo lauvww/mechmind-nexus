@@ -229,7 +229,7 @@ def test_has_evidence_accepts_short_domain_question(session: Session, corpus: di
 
 def test_weighted_coverage_penalises_unseen_terms(session: Session, corpus: dict):
     """查询里的未登录词（语料中不存在的词）会拉低加权覆盖率。"""
-    index = retrieval._load_index(session, scope.for_course(corpus["course"].course_uuid))
+    index = retrieval.load_index(session, scope.for_course(corpus["course"].course_uuid))
     plain = retrieval.weighted_coverage("关节", {"关节"}, index.doc_freq, len(index.chunks))
     noisy = retrieval.weighted_coverage(
         "关节量子纠缠", {"关节"}, index.doc_freq, len(index.chunks)

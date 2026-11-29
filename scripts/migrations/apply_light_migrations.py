@@ -94,6 +94,10 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     16: ("用户邮箱大小写不敏感唯一索引", []),
     17: ("3D 目录同父级重名唯一索引", []),
     18: ("章节学习进度表 mm_knowledge_point_progress", []),
+    19: ("知识内容在知识点内的教材顺序 order_index", []),
+    20: ("课程负责人回填（owner_id 为空的课程归管理员）", []),
+    21: ("知识点教材分组标签 group_label", []),
+    22: ("删除已废弃的内容块表 mm_content_block", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -134,6 +138,130 @@ def _record(conn, version: int, name: str) -> None:
         f"INSERT INTO {MIGRATION_TABLE}(version, name, applied_at) VALUES (?,?,?)",
         (version, name, _now()),
     )
+
+
+KEEP_PROFILE_MESSAGES = False
+PURGE_CONTENT_BLOCKS = False
+
+
+def _export_table(conn, table: str) -> None:
+    """DROP 前把旧表导出为 JSON 快照（默认 /tmp/opencode/mm_migration_backups）。
+
+    审计 P0-1：v13 直接 DROP 旧画像对话表，没有备份。导出是兜底，
+    不是恢复路径；需要保留数据时用 --keep-profile-messages 跳过删除。
+    """
+    import json
+    import os
+
+    rows = conn.exec_driver_sql(f"SELECT * FROM {table}").fetchall()
+    if not rows:
+        return
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = Path(os.environ.get("MECHMIND_MIGRATION_BACKUP_DIR", "/tmp/opencode/mm_migration_backups"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / f"{table}_{stamp}.json"
+    columns = [str(item[0]) for item in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()]
+    payload = [dict(zip(columns, [str(value) if value is not None else None for value in row])) for row in rows]
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[INFO] 已导出 {table} → {target}（{len(rows)} 行）", file=sys.stderr)
+
+
+def _apply_order_index_migration(conn, version: int, name: str) -> list[str]:
+    """P1-3：给内容关联补教材顺序列并按 chunk_id 回填。"""
+    names = _table_columns(conn, "mm_chunk_knowledge_point")
+    if names is None:
+        raise RuntimeError("表 mm_chunk_knowledge_point 不存在，请先启动应用完成建表")
+    changed: list[str] = []
+    if "order_index" not in names:
+        conn.exec_driver_sql(
+            "ALTER TABLE mm_chunk_knowledge_point ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0"
+        )
+        changed.append("mm_chunk_knowledge_point.order_index")
+    # 回填：历史数据没有显式顺序，chunk_id 自增顺序就是导入顺序
+    backfilled = conn.exec_driver_sql(
+        "UPDATE mm_chunk_knowledge_point SET order_index = chunk_id "
+        "WHERE order_index = 0 OR order_index IS NULL"
+    ).rowcount
+    if backfilled:
+        changed.append(f"backfill order_index={backfilled}")
+    # 旧库已有同名两列索引 (kp_id, relation_type)：IF NOT EXISTS 会直接跳过，
+    # 索引永远停在两列。必须先比对列，不一致就重建。
+    if _index_columns(conn, "mm_chunk_knowledge_point", "ix_mm_chunk_kp_kp") != [
+        "kp_id",
+        "relation_type",
+        "order_index",
+    ]:
+        conn.exec_driver_sql("DROP INDEX IF EXISTS ix_mm_chunk_kp_kp")
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_mm_chunk_kp_kp "
+            "ON mm_chunk_knowledge_point(kp_id, relation_type, order_index)"
+        )
+        changed.append("ix_mm_chunk_kp_kp(kp_id, relation_type, order_index)")
+    _record(conn, version, name)
+    return changed
+
+
+def _apply_owner_backfill_migration(conn, version: int, name: str) -> list[str]:
+    """P1-7：把 owner_id 为空的课程回填给管理员。"""
+    if _table_columns(conn, "mm_course") is None:
+        raise RuntimeError("表 mm_course 不存在，请先启动应用完成建表")
+    admin = conn.exec_driver_sql(
+        "SELECT id FROM mm_user WHERE role='admin' ORDER BY id LIMIT 1"
+    ).fetchone()
+    if admin is None:
+        raise RuntimeError("没有管理员账号，无法回填课程负责人；请先创建管理员")
+    cur = conn.exec_driver_sql(
+        "UPDATE mm_course SET owner_id=? WHERE owner_id IS NULL", (int(admin[0]),)
+    )
+    changed = [f"owner_id<={admin[0]} ×{cur.rowcount}"] if cur.rowcount else []
+    _record(conn, version, name)
+    return changed
+
+
+def _apply_group_label_migration(conn, version: int, name: str) -> list[str]:
+    """P2-24：工程力学两本教材共用一门课，用 group_label 区分重复章号。"""
+    names = _table_columns(conn, "mm_knowledge_point")
+    if names is None:
+        raise RuntimeError("表 mm_knowledge_point 不存在，请先启动应用完成建表")
+    changed: list[str] = []
+    if "group_label" not in names:
+        conn.exec_driver_sql(
+            "ALTER TABLE mm_knowledge_point ADD COLUMN group_label VARCHAR(64) NOT NULL DEFAULT ''"
+        )
+        changed.append("mm_knowledge_point.group_label")
+    updates = (
+        ("理论力学", "%（理力）%"),
+        ("材料力学", "%（材力）%"),
+    )
+    for label, pattern in updates:
+        cur = conn.exec_driver_sql(
+            "UPDATE mm_knowledge_point SET group_label=? "
+            "WHERE (group_label IS NULL OR group_label='') AND title LIKE ?",
+            (label, pattern),
+        )
+        if cur.rowcount:
+            changed.append(f"{label} ×{cur.rowcount}")
+    _record(conn, version, name)
+    return changed
+
+
+def _apply_content_block_drop_migration(conn, version: int, name: str) -> list[str]:
+    """P2-15：删除已无调用方的内容块表；非空时必须显式确认。"""
+    names = _table_columns(conn, "mm_content_block")
+    if names is None:
+        _record(conn, version, name)
+        return []
+    count = int(conn.exec_driver_sql("SELECT COUNT(*) FROM mm_content_block").fetchone()[0])
+    if count and not PURGE_CONTENT_BLOCKS:
+        raise RuntimeError(
+            f"mm_content_block 仍有 {count} 行数据；确认可丢弃后加 "
+            "--purge-content-blocks 重跑，或先备份该表"
+        )
+    if count:
+        _export_table(conn, "mm_content_block")
+    conn.exec_driver_sql("DROP TABLE mm_content_block")
+    _record(conn, version, name)
+    return [f"drop mm_content_block（{count} 行）"]
 
 
 def _apply_column_migration(conn, version: int, name: str, columns: list[tuple[str, str, str]]) -> list[str]:
@@ -215,6 +343,19 @@ def _apply_unique_index_migration(conn, version: int, name: str) -> list[str]:
         )
         changed.append("ux_mm_path_active")
     elif version == 11:
+        # pre-v7 旧库补列后 content_hash 全是空串：先按正文回填，再建唯一索引。
+        # 不回填会让任何内容 >=2 条的旧库稳定失败在 v11（审计 P1-6）。
+        from app.models.knowledge import content_hash as compute_hash
+
+        rows = conn.exec_driver_sql(
+            "SELECT id, content FROM mm_knowledge_chunk "
+            "WHERE content_hash IS NULL OR content_hash = ''"
+        ).fetchall()
+        for chunk_id, content in rows:
+            conn.exec_driver_sql(
+                "UPDATE mm_knowledge_chunk SET content_hash=? WHERE id=?",
+                (compute_hash(content or ""), int(chunk_id)),
+            )
         duplicates = conn.exec_driver_sql(
             "SELECT content_hash, COUNT(*) AS n FROM mm_knowledge_chunk "
             "GROUP BY content_hash HAVING n > 1 LIMIT 5"
@@ -240,8 +381,16 @@ def _apply_unique_index_migration(conn, version: int, name: str) -> list[str]:
             "SELECT name FROM sqlite_master WHERE type='table' AND name='mm_profile_message'"
         ).fetchone()
         if table is not None:
-            conn.exec_driver_sql("DROP TABLE mm_profile_message")
-            changed.append("drop mm_profile_message")
+            if KEEP_PROFILE_MESSAGES:
+                print(
+                    "[SKIP] v13 保留 mm_profile_message（--keep-profile-messages）；"
+                    "后续仍可重新执行本脚本删除。",
+                    file=sys.stderr,
+                )
+            else:
+                _export_table(conn, "mm_profile_message")
+                conn.exec_driver_sql("DROP TABLE mm_profile_message")
+                changed.append("export+drop mm_profile_message")
     elif version == 14:
         # 掌握度用 INSERT ... ON CONFLICT(user_id, kp_id) 原子更新；旧库若没有
         # 唯一索引，upsert 会直接报 "ON CONFLICT clause does not match"。
@@ -394,6 +543,14 @@ def apply_migrations() -> int:
                     changed = _apply_index_migration(conn, version, name)
                 elif version == 18:
                     changed = _apply_progress_table_migration(conn, version, name)
+                elif version == 19:
+                    changed = _apply_order_index_migration(conn, version, name)
+                elif version == 20:
+                    changed = _apply_owner_backfill_migration(conn, version, name)
+                elif version == 21:
+                    changed = _apply_group_label_migration(conn, version, name)
+                elif version == 22:
+                    changed = _apply_content_block_drop_migration(conn, version, name)
                 elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:
@@ -427,7 +584,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SQLite 结构迁移（版本化）")
     parser.add_argument("--db", default=None, help="覆盖 MECHMIND_DB_PATH（默认读 server/.env）")
     parser.add_argument("--status", action="store_true", help="只查看版本状态")
+    parser.add_argument(
+        "--keep-profile-messages",
+        action="store_true",
+        help="v13 保留旧画像对话表（不导出、不删除）",
+    )
+    parser.add_argument(
+        "--purge-content-blocks",
+        action="store_true",
+        help="v22 确认丢弃 mm_content_block 中的历史数据",
+    )
     args = parser.parse_args(argv)
+
+    global KEEP_PROFILE_MESSAGES, PURGE_CONTENT_BLOCKS
+    KEEP_PROFILE_MESSAGES = bool(args.keep_profile_messages)
+    PURGE_CONTENT_BLOCKS = bool(args.purge_content_blocks)
 
     if args.db:
         import os

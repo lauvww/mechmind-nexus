@@ -36,8 +36,8 @@ echo
 echo "=========== 3. 当前生效供应商 ==========="
 curl -s "$BASE/api/v1/mechmind/admin/llm/status" -H "$H" | J '"  configured=",d["configured"],"| source=",d["source"],"| url=",d["base_url"]'
 
-CU=$(curl -s "$BASE/api/courses" -H "$H" | J 'd["courses"][0]["course_uuid"]')
-KP=$(curl -s "$BASE/api/courses/$CU/knowledge-points" -H "$H" | J 'd["points"][0]["id"]')
+CU=$(curl -s "$BASE/api/v1/mechmind/courses" -H "$H" | J 'd["courses"][0]["course_uuid"]')
+KP=$(curl -s "$BASE/api/v1/mechmind/courses/$CU/knowledge-points" -H "$H" | J 'd["points"][0]["id"]')
 echo "  course=$CU kp=$KP"
 
 echo

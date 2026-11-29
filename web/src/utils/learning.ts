@@ -1,13 +1,12 @@
 /**
  * 学习中心共享口径：章节状态、掌握度百分比、薄弱/掌握良好阈值。
  *
- * 阈值与后端 `server/app/api/learning.py` 的 `WEAK_MASTERY / STRONG_MASTERY`
- * 保持一致；前端不再各写一套 0.6 / 0.8。
+ * 阈值与后端 `server/app/api/learning.py` 的 `WEAK_MASTERY` 保持一致；
+ * 前端不再各写一套 0.6 / 0.8，也不再导出未使用的 STRONG_MASTERY。
  */
 import type { ChapterState } from '@/api/types'
 
 export const WEAK_MASTERY = 0.6
-export const STRONG_MASTERY = 0.8
 
 export const CHAPTER_STATE_LABEL: Record<ChapterState, string> = {
   not_started: '待学习',

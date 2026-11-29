@@ -48,13 +48,16 @@ TUTOR_SYSTEM_PROMPT = (
     "7. 表达控制：使用中文，紧扣问题，避免重复和无关扩展，单次回答不超过500字，最后用一句话总结核心结论。"
 )
 
+# 当前课程/章节上下文对检索分数的加权系数（不是范围过滤）
+FOCUS_SCORE_BOOST = 1.15
+
 # LLM 完全不可用时的兜底文案（有资料则改为原文摘录）
 LLM_UNAVAILABLE_ANSWER = (
     "讲解服务暂时不可用，请稍后再试。如果急着查，可以在课程资料页用关键词搜一下原文。"
 )
 
 
-def _kp_titles(session: Session, kp_ids: list[int]) -> dict[int, str]:
+def kp_titles(session: Session, kp_ids: list[int]) -> dict[int, str]:
     """取知识点标题，用于引用里标注来源。"""
     if not kp_ids:
         return {}
@@ -64,7 +67,7 @@ def _kp_titles(session: Session, kp_ids: list[int]) -> dict[int, str]:
     return {int(row.id): f"{row.code} {row.title}".strip() for row in rows if row.id is not None}
 
 
-def _attach_kp_titles(citations: list[dict], titles: dict[int, str]) -> list[dict]:
+def attach_kp_titles(citations: list[dict], titles: dict[int, str]) -> list[dict]:
     """把知识点标题补进引用条目。
 
     一段内容可关联多个知识点：``kp_title`` 保留主归属，``kp_titles`` 列出全部，
@@ -101,16 +104,29 @@ def prepare_context(
       本轮没有课程资料，由模型用通用知识回答。
 
     ``focus_kp_ids`` 只是**检索加权提示**：仍走同一个全库 scope，不缩小范围。
-    做法是放大候选池，把命中当前课程/章节的候选稳定前置，再截回 ``top_k``；
+    做法是放大候选池，对命中当前课程/章节的候选做小幅分数加权（1.15 倍），
+    再全局按分数排序截回 ``top_k``。跨课程但分数更高的证据不会被硬截断；
     没有命中就完全保持原检索顺序。
     """
     focus = {int(kp_id) for kp_id in (focus_kp_ids or set())}
     pool_size = max(top_k, top_k * 3) if focus else top_k
     candidates = retrieval.search(session, scope, question, top_k=pool_size)
     if focus:
-        focused = [c for c in candidates if focus.intersection(c.kp_ids)]
-        rest = [c for c in candidates if not focus.intersection(c.kp_ids)]
-        candidates = (focused + rest)[:top_k]
+        # 加权而非整段前置：focus 命中只提升分数，跨课程强匹配仍可留在 top_k。
+        boosted = [
+            (
+                candidate.score * FOCUS_SCORE_BOOST
+                if focus.intersection(candidate.kp_ids)
+                else candidate.score
+            )
+            for candidate in candidates
+        ]
+        candidates = [
+            candidate
+            for _, candidate in sorted(
+                zip(boosted, candidates), key=lambda pair: pair[0], reverse=True
+            )
+        ][:top_k]
     else:
         candidates = candidates[:top_k]
     if not retrieval.has_evidence(candidates):
@@ -243,5 +259,7 @@ __all__ = [
     "degraded_answer",
     "extract_citation_indexes",
     "extractive_answer",
+    "kp_titles",
+    "attach_kp_titles",
     "prepare_context",
 ]

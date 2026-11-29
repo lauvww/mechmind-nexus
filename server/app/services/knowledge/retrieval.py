@@ -93,6 +93,9 @@ _STOP_BIGRAMS = {
     "时间", "时候", "问题", "方法", "情况", "过程", "意思", "区别", "工作",
 }
 
+# 公开别名：检索与融合是两个模块，融合层不应直接引用私有符号
+STOP_BIGRAMS = _STOP_BIGRAMS
+
 
 @dataclass(slots=True)
 class Candidate:
@@ -239,6 +242,8 @@ _cache: dict[str, _CachedIndex] = {}
 _cache_lock = threading.Lock()
 # 全局版本号：任何写入分块的地方都会自增，从而让所有缓存失效
 _global_version = 0
+# 章节学习会按知识点制造大量 scope；无界缓存会累积数百 MB，保留最近 16 个
+_MAX_CACHED_SCOPES = 16
 
 
 def invalidate_cache() -> None:
@@ -249,7 +254,7 @@ def invalidate_cache() -> None:
         _cache.clear()
 
 
-def _load_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
+def load_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
     """加载（或复用）索引。范围由 :class:`RetrievalScope` 显式描述。
 
     可见集合一律由 :func:`app.services.knowledge.scope.scope_links` 给出：内容本身没有
@@ -326,10 +331,12 @@ def _load_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
     )
     with _cache_lock:
         _cache[key] = index
+        while len(_cache) > _MAX_CACHED_SCOPES:
+            _cache.pop(next(iter(_cache)))
     return index
 
 
-def _is_significant(term: str) -> bool:
+def is_significant(term: str) -> bool:
     """显著词项：中文二元组或英文/数字整词（长度 ≥2），单字不算。"""
     return len(term) >= 2
 
@@ -434,7 +441,7 @@ def weighted_coverage(
     return coverage, rare_matched, round(unseen_share, 4)
 
 
-def _is_numeric_query(units: list[str]) -> bool:
+def is_numeric_query(units: list[str]) -> bool:
     """整条查询只有数字/符号（如「3.14」「2024」）——不构成可回答的问题。"""
     return bool(units) and all(unit.isdigit() for unit in units)
 
@@ -474,7 +481,7 @@ def search(
         return []
     # 纯数字查询（「3.14」「2024」）不构成可回答的问题：
     # 旧逻辑会命中任意含该数字的分块并给出 coverage=1.0 的"有依据"。
-    if _is_numeric_query(content_units(query)):
+    if is_numeric_query(content_units(query)):
         return []
 
     if use_vector and not settings.embedding_enabled:
@@ -505,10 +512,10 @@ def _search_bm25(
     query_terms = tokenize(query)
     if not query_terms:
         return []
-    if _is_numeric_query(content_units(query)):
+    if is_numeric_query(content_units(query)):
         return []
 
-    index = _load_index(session, scope)
+    index = load_index(session, scope)
     if not index.chunks:
         return []
 
@@ -524,7 +531,7 @@ def _search_bm25(
     significant_query = {
         term
         for term in query_set
-        if _is_significant(term) and term not in _STOP_BIGRAMS
+        if is_significant(term) and term not in _STOP_BIGRAMS
     }
     total_chunks = len(index.chunks)
     # 短查询要求更高的加权覆盖率：单元越少，"蒙对一半"越容易
@@ -744,6 +751,10 @@ __all__ = [
     "content_units",
     "index_status",
     "invalidate_cache",
+    "load_index",
+    "is_numeric_query",
+    "STOP_BIGRAMS",
+    "is_significant",
     "search",
     "tokenize",
 ]

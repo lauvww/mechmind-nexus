@@ -1,12 +1,15 @@
-"""课程域接口：课程 / 章级知识点 / 内容块。
+"""课程域接口：课程 / 章级知识点。
 
 权限模型：
 - 读取：已发布课程对全部登录用户开放；草稿只对作者与教师/管理员开放；
 - 写入：教师及以上，且教师只能改自己创建的课程（管理员不限）；
-- 内容块与知识点继承课程的编辑权限。
+- 知识点继承课程的编辑权限。
 
 结构（2026-11-27 重构后）：课程直接包含章级知识点，没有独立的章节接口；
 课程详情页的目录就是知识点列表（按 ``chapter_no`` / ``sort_order`` 排序）。
+
+路由前缀：所有课程接口挂在 ``/api/v1/mechmind/courses``（与学习中心同前缀），
+不再同时暴露 ``/api/courses``。
 """
 
 from __future__ import annotations
@@ -32,10 +35,9 @@ from app.core.time import iso_utc
 from app.db import get_session
 from app.models import (
     Asset3D,
-    BlockType,
     ChunkKnowledgePoint,
-    ContentBlock,
     Course,
+    KnowledgeChunk,
     CourseStatus,
     KnowledgePoint,
     KnowledgePointRelation,
@@ -94,6 +96,12 @@ class CourseUpdate(BaseModel):
     status: Optional[str] = Field(default=None, pattern="^(draft|published|archived)$")
 
 
+class CourseOwnerUpdate(BaseModel):
+    """管理员转移课程归属。"""
+
+    owner_id: int = Field(ge=1, description="新负责人（教师或管理员）")
+
+
 class KnowledgePointCreate(BaseModel):
     """创建章级知识点。"""
 
@@ -102,6 +110,7 @@ class KnowledgePointCreate(BaseModel):
     description: str = ""
     chapter_no: int = 0
     sort_order: int = 0
+    group_label: str = Field(default="", max_length=64)
     status: str = Field(default=PointStatus.PUBLISHED, pattern="^(draft|published|archived)$")
 
 
@@ -113,6 +122,7 @@ class KnowledgePointUpdate(BaseModel):
     description: Optional[str] = None
     chapter_no: Optional[int] = None
     sort_order: Optional[int] = None
+    group_label: Optional[str] = None
     status: Optional[str] = Field(default=None, pattern="^(draft|published|archived)$")
 
 
@@ -122,27 +132,6 @@ class PointRelationCreate(BaseModel):
     target_kp_id: int
     relation_type: str = Field(default="related", pattern="^(prerequisite|related|extension)$")
     weight: float = Field(default=1.0, ge=0.0, le=10.0)
-
-
-class BlockCreate(BaseModel):
-    """创建内容块。"""
-
-    kp_id: Optional[int] = None
-    block_type: str = Field(default=BlockType.MARKDOWN, pattern="^markdown$")
-    title: str = ""
-    payload: dict = Field(default_factory=dict)
-    order_index: Optional[int] = None
-    origin: str = "manual"
-    visible: bool = True
-
-
-class BlockUpdate(BaseModel):
-    """更新内容块。"""
-
-    title: Optional[str] = None
-    payload: Optional[dict] = None
-    order_index: Optional[int] = None
-    visible: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------
@@ -175,25 +164,10 @@ def point_payload(point: KnowledgePoint) -> dict:
         "description": point.description,
         "chapter_no": point.chapter_no,
         "sort_order": point.sort_order,
+        "group_label": point.group_label,
         "status": point.status,
         "created_at": iso_utc(point.created_at),
         "updated_at": iso_utc(point.updated_at),
-    }
-
-
-def block_payload(block: ContentBlock) -> dict:
-    """内容块的对外结构（payload 原样返回）。"""
-    return {
-        "id": block.id,
-        "course_uuid": block.course_uuid,
-        "kp_id": block.kp_id,
-        "block_type": block.block_type,
-        "title": block.title,
-        "payload": block.payload or {},
-        "order_index": block.order_index,
-        "origin": block.origin,
-        "visible": block.visible,
-        "created_at": iso_utc(block.created_at),
     }
 
 
@@ -277,19 +251,14 @@ def get_course(
     else:
         ensure_can_view(user, course)
 
-    points = list(
-        session.exec(
-            select(KnowledgePoint)
-            .where(KnowledgePoint.course_id == course.id)
-            .order_by(
-                KnowledgePoint.sort_order.asc(),  # type: ignore[attr-defined]
-                KnowledgePoint.chapter_no.asc(),  # type: ignore[attr-defined]
-                KnowledgePoint.code.asc(),  # type: ignore[attr-defined]
-            )
-        ).all()
+    points = _course_points(session, course, user)
+    # 每章内容数只统计当前用户可见内容（学生看不到草稿/待审内容）
+    visible_only = not can_edit(user, course)
+    counts = _chunk_counts(
+        session,
+        [int(row.id) for row in points if row.id is not None],
+        visible_only=visible_only,
     )
-    # 每章内容数：详情页直接显示"本章有多少条知识内容"，不必再发一次请求
-    counts = _chunk_counts(session, [int(row.id) for row in points if row.id is not None])
     return {
         "course": course_payload(course),
         "knowledge_points": [
@@ -299,15 +268,47 @@ def get_course(
     }
 
 
-def _chunk_counts(session: Session, kp_ids: list[int]) -> dict[int, int]:
-    """知识点 → 关联知识内容条数。"""
+def _course_points(
+    session: Session, course: Course, viewer: Optional[User]
+) -> list[KnowledgePoint]:
+    """课程章节：编辑者看全部，学生/匿名只看已发布。
+
+    学习目录与课程详情必须同口径；否则学生能在详情里看到教师草稿章节的
+    标题与描述（P2-14）。排序与学习中心一致：``sort_order`` 优先（导入时
+    按教材顺序写入），不按 ``chapter_no`` 全局排——一门课合并两本教材时
+    （工程力学 = 理力 + 材力）两本书章号都从 1 开始，按章号排会打乱教材顺序。
+    """
+    statement = select(KnowledgePoint).where(KnowledgePoint.course_id == course.id)
+    if not can_edit(viewer, course):
+        statement = statement.where(KnowledgePoint.status == PointStatus.PUBLISHED)
+    return list(
+        session.exec(
+            statement.order_by(
+                KnowledgePoint.sort_order.asc(),  # type: ignore[attr-defined]
+                KnowledgePoint.id.asc(),  # type: ignore[attr-defined]
+            )
+        ).all()
+    )
+
+
+def _chunk_counts(
+    session: Session, kp_ids: list[int], *, visible_only: bool = False
+) -> dict[int, int]:
+    """知识点 → 关联知识内容条数（可选只统计 published+approved）。"""
     if not kp_ids:
         return {}
-    rows = session.exec(
+    statement = (
         select(ChunkKnowledgePoint.kp_id, func.count())
         .where(ChunkKnowledgePoint.kp_id.in_(kp_ids))  # type: ignore[attr-defined]
-        .group_by(ChunkKnowledgePoint.kp_id)
-    ).all()
+    )
+    if visible_only:
+        statement = statement.join(
+            KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id
+        ).where(
+            KnowledgeChunk.status == "published",
+            KnowledgeChunk.quality_status == "approved",
+        )
+    rows = session.exec(statement.group_by(ChunkKnowledgePoint.kp_id)).all()
     return {int(kp_id): int(count) for kp_id, count in rows}
 
 
@@ -336,6 +337,34 @@ def update_course(
     return course_payload(course)
 
 
+@router.patch("/courses/{course_uuid}/owner", summary="转移课程负责人（管理员）")
+def transfer_course_owner(
+    course_uuid: str,
+    payload: CourseOwnerUpdate,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """把课程转给指定教师/管理员；只有管理员可以调用。
+
+    课程 owner 为空会让课程永久只能由管理员维护（审计 P1-7）；导入脚本
+    已保证新课程必有 owner，这里提供事后补救入口。
+    """
+    if user.role != UserRole.ADMIN:
+        raise HTTPException(status_code=403, detail="只有管理员可以转移课程归属")
+    course = get_course_or_404(session, course_uuid)
+    target = session.get(User, payload.owner_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="目标用户不存在")
+    if target.role not in (UserRole.TEACHER, UserRole.ADMIN):
+        raise HTTPException(status_code=422, detail="课程负责人必须是教师或管理员")
+    course.owner_id = int(target.id)
+    course.updated_at = utcnow()
+    session.add(course)
+    session.commit()
+    session.refresh(course)
+    return course_payload(course)
+
+
 @router.delete("/courses/{course_uuid}", summary="删除课程")
 def delete_course(
     course_uuid: str,
@@ -344,7 +373,7 @@ def delete_course(
 ) -> dict:
     """删除课程及其全部关联数据，在同一个事务内提交。
 
-    顺序：作答 → 路径步骤 → 路径 → 题目 → 资源 → 内容块 → 3D 资产 →
+    顺序：作答 → 路径步骤 → 路径 → 题目 → 资源 → 3D 资产 →
     知识点（含内容关联与知识点关系）→ 课程。
 
     知识内容本身**不随课程删除**：一段内容可能被别的课程通过多对多关联复用，
@@ -401,8 +430,6 @@ def delete_course(
     for row in resource_rows:
         session.delete(row)
     for row in session.exec(select(Asset3D).where(Asset3D.course_uuid == uuid)).all():
-        session.delete(row)
-    for row in session.exec(select(ContentBlock).where(ContentBlock.course_uuid == uuid)).all():
         session.delete(row)
     if point_ids:
         # 内容关联与知识点关系都是外键 CASCADE，这里显式删一遍便于统计与跨库一致。
@@ -467,18 +494,12 @@ def list_points(
     else:
         ensure_can_view(user, course)
 
-    points = list(
-        session.exec(
-            select(KnowledgePoint)
-            .where(KnowledgePoint.course_id == course.id)
-            .order_by(
-                KnowledgePoint.sort_order.asc(),  # type: ignore[attr-defined]
-                KnowledgePoint.chapter_no.asc(),  # type: ignore[attr-defined]
-                KnowledgePoint.code.asc(),  # type: ignore[attr-defined]
-            )
-        ).all()
+    points = _course_points(session, course, user)
+    counts = _chunk_counts(
+        session,
+        [int(row.id) for row in points if row.id is not None],
+        visible_only=not can_edit(user, course),
     )
-    counts = _chunk_counts(session, [int(row.id) for row in points if row.id is not None])
     payload = []
     for row in points:
         item = point_payload(row)
@@ -522,6 +543,7 @@ def create_point(
         description=payload.description,
         chapter_no=payload.chapter_no,
         sort_order=order,
+        group_label=payload.group_label,
         status=payload.status,
     )
     session.add(point)
@@ -548,7 +570,7 @@ def update_point(
 
     data = _update_fields(
         payload,
-        ("code", "title", "description", "chapter_no", "sort_order", "status"),
+        ("code", "title", "description", "chapter_no", "sort_order", "group_label", "status"),
     )
     if "code" in data and data["code"] != point.code:
         duplicate = session.exec(
@@ -773,118 +795,6 @@ def delete_point_relation(
     session.commit()
     invalidate_retrieval()
     return {"deleted": relation_id}
-
-
-# ---------------------------------------------------------------------------
-# 内容块
-# ---------------------------------------------------------------------------
-
-
-@router.get("/courses/{course_uuid}/blocks", summary="内容块列表")
-def list_blocks(
-    course_uuid: str,
-    kp_id: Optional[int] = Query(default=None),
-    session: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_optional_user),
-) -> dict:
-    """按课程（可选知识点）列出内容块。"""
-    course = get_course_or_404(session, course_uuid)
-    if user is None:
-        if course.status != CourseStatus.PUBLISHED:
-            raise HTTPException(status_code=404, detail="课程不存在")
-    else:
-        ensure_can_view(user, course)
-    statement = select(ContentBlock).where(ContentBlock.course_uuid == course_uuid)
-    if kp_id is not None:
-        statement = statement.where(ContentBlock.kp_id == kp_id)
-    rows = list(
-        session.exec(
-            statement.order_by(ContentBlock.order_index.asc(), ContentBlock.id.asc())
-        ).all()
-    )
-    if not can_edit(user, course):
-        rows = [row for row in rows if row.visible]
-    return {"count": len(rows), "blocks": [block_payload(row) for row in rows]}
-
-
-@router.post("/courses/{course_uuid}/blocks", summary="创建内容块")
-def create_block(
-    course_uuid: str,
-    payload: BlockCreate,
-    session: Session = Depends(get_session),
-    user: User = Depends(get_current_user),
-) -> dict:
-    """在课程下创建内容块（知识点可选）。"""
-    course = get_course_or_404(session, course_uuid)
-    ensure_can_edit(user, course)
-    # 知识点必须属于本课程：否则 A 课程的内容块会挂到 B 课程的知识点上。
-    if payload.kp_id is not None:
-        point = session.get(KnowledgePoint, payload.kp_id)
-        if point is None or point.course_id != course.id:
-            raise HTTPException(status_code=422, detail="知识点不存在或不属于该课程")
-    order = payload.order_index
-    if order is None:
-        existing = list(
-            session.exec(
-                select(ContentBlock.order_index).where(ContentBlock.course_uuid == course_uuid)
-            ).all()
-        )
-        order = max((int(row) for row in existing), default=0) + 1
-    block = ContentBlock(
-        course_uuid=course_uuid,
-        kp_id=payload.kp_id,
-        block_type=payload.block_type,
-        title=payload.title,
-        payload=payload.payload,
-        order_index=order,
-        origin=payload.origin,
-        visible=payload.visible,
-    )
-    session.add(block)
-    session.commit()
-    session.refresh(block)
-    return block_payload(block)
-
-
-@router.patch("/blocks/{block_id}", summary="更新内容块")
-def update_block(
-    block_id: int,
-    payload: BlockUpdate,
-    session: Session = Depends(get_session),
-    user: User = Depends(get_current_user),
-) -> dict:
-    """更新内容块标题/内容/顺序/可见性。"""
-    block = session.get(ContentBlock, block_id)
-    if block is None:
-        raise HTTPException(status_code=404, detail="内容块不存在")
-    course = get_course_or_404(session, block.course_uuid)
-    ensure_can_edit(user, course)
-    for field, value in _update_fields(
-        payload, ("title", "payload", "order_index", "visible")
-    ).items():
-        setattr(block, field, value)
-    block.updated_at = utcnow()
-    session.add(block)
-    session.commit()
-    session.refresh(block)
-    return block_payload(block)
-
-
-@router.delete("/blocks/{block_id}", summary="删除内容块")
-def delete_block(
-    block_id: int,
-    session: Session = Depends(get_session),
-    user: User = Depends(get_current_user),
-) -> dict:
-    """删除内容块。"""
-    block = session.get(ContentBlock, block_id)
-    if block is None:
-        raise HTTPException(status_code=404, detail="内容块不存在")
-    course = get_course_or_404(session, block.course_uuid)
-    ensure_can_edit(user, course)
-    session.delete(block)
-    session.commit()
-    return {"deleted": block_id}
 
 
 __all__ = ["router"]

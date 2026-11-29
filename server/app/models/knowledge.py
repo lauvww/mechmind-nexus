@@ -101,12 +101,16 @@ class ChunkKnowledgePoint(SQLModel, table=True):
     ``relation_type=core`` 表示这段内容是该知识点的主干；``supplementary`` /
     ``reference`` 用于辅助资料跨课程复用。一条内容原则上只有一个 core 归属，
     但数据库只保证 (chunk_id, kp_id) 唯一，业务层的 core 唯一由迁移与写入逻辑保证。
+
+    ``order_index`` 是**在该知识点内的教材阅读顺序**（导入时按正文先后写入）。
+    早期版本没有这一列，读取只能按标题排序，会把“（1）”“（2）”跨节拼在一起；
+    现在读取一律 ``ORDER BY order_index, chunk_id``，不再按标题重排。
     """
 
     __tablename__ = "mm_chunk_knowledge_point"
     __table_args__ = (
         UniqueConstraint("chunk_id", "kp_id", name="ux_mm_chunk_kp"),
-        Index("ix_mm_chunk_kp_kp", "kp_id", "relation_type"),
+        Index("ix_mm_chunk_kp_kp", "kp_id", "relation_type", "order_index"),
         Index("ix_mm_chunk_kp_review", "review_status"),
     )
 
@@ -125,6 +129,8 @@ class ChunkKnowledgePoint(SQLModel, table=True):
     relation_type: str = Field(default="core", max_length=16)
     # pending | approved | rejected
     review_status: str = Field(default="approved", max_length=16)
+    # 知识点内的教材顺序：导入时按正文先后写入，0 表示历史数据待回填
+    order_index: int = Field(default=0)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime, nullable=False)
     )

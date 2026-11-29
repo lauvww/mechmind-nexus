@@ -560,7 +560,7 @@ def test_delete_course_removes_orphan_quiz_items(
 
     course_id = int(course.id)
     orphan_item_id = int(orphan_item.id)
-    response = client.delete(f"/api/courses/{course.course_uuid}", headers=teacher_headers)
+    response = client.delete(f"/api/v1/mechmind/courses/{course.course_uuid}", headers=teacher_headers)
     assert response.status_code == 200, response.text
     session.expire_all()
     assert session.get(Course, course_id) is None
@@ -581,7 +581,7 @@ def test_iso_utc_naive_and_aware():
 
 
 def test_api_datetimes_end_with_z(client: TestClient, student_headers, course, point):
-    response = client.get(f"/api/courses/{course.course_uuid}", headers=student_headers)
+    response = client.get(f"/api/v1/mechmind/courses/{course.course_uuid}", headers=student_headers)
     assert response.status_code == 200
     course_payload = response.json()["course"]
     assert course_payload["created_at"].endswith("Z")

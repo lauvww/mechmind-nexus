@@ -36,6 +36,21 @@ cd server && ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 .venv/bin/python scripts/migrations/apply_light_migrations.py
 ```
 
+迁移的破坏性步骤与开关：
+
+- **v13 删除旧画像对话表 `mm_profile_message`**：执行即丢弃。脚本会先把
+  非空表导出到 `$MECHMIND_MIGRATION_BACKUP_DIR`（默认
+  `/tmp/opencode/mm_migration_backups`）；若需要保留，加
+  `--keep-profile-messages` 跳过删除。文档不承诺恢复：该表是学习助手合并后
+  的废弃数据。
+- **v22 删除 `mm_content_block`**：表为空直接删；非空时必须显式加
+  `--purge-content-blocks` 才会导出并删除，否则迁移明确失败。
+- **v19 回填 `order_index`**（章节正文教材顺序）、**v20 回填课程 owner**
+  （空 owner 归管理员）、**v21 回填 `group_label`**（工程力学理力/材力）
+  都是幂等数据回填，可重复执行。
+- **pre-v7 旧库**：v11 建 `content_hash` 唯一索引前会先按正文回填哈希；
+  若仍有重复，先合并/删除重复正文再重跑。
+
 全新数据库无需此步：`create_all` 会按模型建表并创建用户名唯一索引。
 
 前端：

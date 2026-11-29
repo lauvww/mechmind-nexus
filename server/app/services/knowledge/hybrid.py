@@ -136,7 +136,7 @@ def vector_scores(
     单课范围只用那门课的矩阵。
     """
     try:
-        snap = vector_index._load_matrix(session, scope)  # noqa: SLF001
+        snap = vector_index.load_matrix(session, scope)
     except Exception as exc:  # noqa: BLE001 - 读索引失败也不能让检索挂掉
         logger.warning("读取向量矩阵失败，退回 BM25：%s", exc)
         return None
@@ -233,10 +233,10 @@ def search_hybrid(
     query_terms = retrieval.tokenize(query)
     if not query_terms:
         return []
-    if retrieval._is_numeric_query(retrieval.content_units(query)):  # noqa: SLF001
+    if retrieval.is_numeric_query(retrieval.content_units(query)):
         return []
 
-    index = retrieval._load_index(session, scope)  # noqa: SLF001
+    index = retrieval.load_index(session, scope)
     if not index.chunks:
         return []
 
@@ -280,7 +280,7 @@ def search_hybrid(
     significant_query = {
         term
         for term in query_set
-        if retrieval._is_significant(term) and term not in retrieval._STOP_BIGRAMS  # noqa: SLF001
+        if retrieval.is_significant(term) and term not in retrieval.STOP_BIGRAMS
     }
     # 整库视角的两个信号，与候选无关，只算一次
     unseen_global = global_unseen_share(index, query)

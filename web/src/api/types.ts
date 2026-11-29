@@ -37,6 +37,8 @@ export interface KnowledgePoint {
   status: 'draft' | 'published' | 'archived'
   /** 该知识点关联的知识内容条数（列表接口返回，详情接口可能缺省）。 */
   chunk_count?: number
+  /** 教材分组（工程力学合并理力/材力时区分重复章号）。 */
+  group_label: string
   created_at?: string | null
   updated_at?: string | null
 }
@@ -59,6 +61,8 @@ export interface ChapterCard {
   title: string
   description: string
   chapter_no: number
+  /** 教材分组（工程力学理力/材力），空字符串表示没有分组。 */
+  group_label: string
   status: ChapterState
   mastery: number | null
 }
@@ -76,7 +80,9 @@ export interface ContinueTarget {
 export interface ReviewSuggestion {
   kp_id: number
   title: string
+  chapter_no: number
   mastery: number
+  attempts: number
 }
 
 export interface PrerequisiteReminder {
@@ -111,6 +117,20 @@ export interface LearningOverview {
 export interface ChapterSectionItem {
   title: string
   content: string
+}
+
+/** 章节正文分区摘要：总数 + 首屏若干条；剩余走分页接口。 */
+export interface ChapterSectionSummary {
+  total: number
+  items: ChapterSectionItem[]
+}
+
+export interface ChapterSectionPage {
+  section: string
+  total: number
+  offset: number
+  limit: number
+  items: Array<ChapterSectionItem & { index: number }>
 }
 
 export interface ChapterResourceItem {
@@ -148,11 +168,12 @@ export interface ChapterDetail {
     title: string
     description: string
     chapter_no: number
+    group_label: string
     status: ChapterState
   }
   progress: ChapterProgress | null
   mastery: MasteryRow | null
-  sections: Record<string, ChapterSectionItem[]>
+  sections: Record<string, ChapterSectionSummary>
   section_labels: Record<string, string>
   section_order: string[]
   resources: ChapterResourceItem[]

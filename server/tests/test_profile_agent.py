@@ -131,7 +131,10 @@ def test_merge_keeps_old_values(session: Session, student, monkeypatch: pytest.M
     )
     assert second is not None
     assert second.dimensions["goal"] == "备战工业机器人技能大赛", "旧目标必须保留"
-    assert second.dimensions["weaknesses"] == ["液压缸密封选型"], "新薄弱点要进来"
+    assert second.dimensions["weaknesses"] == [
+        "减速器选型",
+        "液压缸密封选型",
+    ], "列表维度做并集，旧薄弱点不能丢"
     assert second.revision == 2
 
 

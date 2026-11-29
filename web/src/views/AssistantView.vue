@@ -54,6 +54,8 @@ const route = useRoute()
  * 退化成单课问答。拿不到上下文（课程不存在/无权限）时静默降级为全局问答。
  */
 interface AssistantContext {
+  courseUuid: string
+  kpId: number | null
   courseName: string
   chapterLabel: string
 }
@@ -69,6 +71,9 @@ async function loadContext(): Promise<void> {
     const overview = await learningApi.getLearningOverview(courseUuid)
     const chapter = kpId > 0 ? overview.chapters.find((row) => row.kp_id === kpId) : undefined
     context.value = {
+      // 只保存校验通过的 uuid/kp，提问时不再读 route.query 的旧值
+      courseUuid,
+      kpId: chapter ? kpId : null,
       courseName: overview.course.name,
       chapterLabel: chapter ? `第 ${chapter.chapter_no} 章 · ${chapter.title}` : '',
     }
@@ -203,8 +208,8 @@ async function ask(): Promise<void> {
   try {
     abortController?.abort()
     abortController = new AbortController()
-    const contextCourseUuid = String(route.query.course_uuid ?? '')
-    const contextKpId = Number(route.query.kp_id)
+    const contextCourseUuid = context.value?.courseUuid ?? ''
+    const contextKpId = context.value?.kpId ?? 0
     await mech.askAssistantStream(
       text,
       (event) => {

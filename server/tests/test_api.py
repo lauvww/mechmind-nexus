@@ -126,13 +126,13 @@ def test_change_password_flow(client: TestClient, student):
 
 
 def test_student_cannot_create_course(client: TestClient, student_headers):
-    response = client.post("/api/courses", json={"name": "学生建的课"}, headers=student_headers)
+    response = client.post("/api/v1/mechmind/courses", json={"name": "学生建的课"}, headers=student_headers)
     assert response.status_code == 403
 
 
 def test_teacher_can_create_course(client: TestClient, teacher_headers):
     response = client.post(
-        "/api/courses", json={"name": "教师课程", "status": "published"}, headers=teacher_headers
+        "/api/v1/mechmind/courses", json={"name": "教师课程", "status": "published"}, headers=teacher_headers
     )
     assert response.status_code == 200
     assert response.json()["owner_id"]
@@ -140,7 +140,7 @@ def test_teacher_can_create_course(client: TestClient, teacher_headers):
 
 def test_teacher_cannot_edit_others_course(client: TestClient, teacher_headers, other_course):
     response = client.patch(
-        f"/api/courses/{other_course.course_uuid}",
+        f"/api/v1/mechmind/courses/{other_course.course_uuid}",
         json={"name": "偷偷改名"},
         headers=teacher_headers,
     )
@@ -149,7 +149,7 @@ def test_teacher_cannot_edit_others_course(client: TestClient, teacher_headers, 
 
 def test_admin_can_edit_any_course(client: TestClient, admin_headers, other_course):
     response = client.patch(
-        f"/api/courses/{other_course.course_uuid}",
+        f"/api/v1/mechmind/courses/{other_course.course_uuid}",
         json={"name": "管理员改名"},
         headers=admin_headers,
     )
@@ -163,10 +163,10 @@ def test_draft_course_hidden_from_student(client: TestClient, session: Session, 
     session.commit()
     session.refresh(course)
 
-    response = client.get(f"/api/courses/{course.course_uuid}", headers=student_headers)
+    response = client.get(f"/api/v1/mechmind/courses/{course.course_uuid}", headers=student_headers)
     assert response.status_code == 403
     # 列表里也不应出现
-    listing = client.get("/api/courses", headers=student_headers).json()
+    listing = client.get("/api/v1/mechmind/courses", headers=student_headers).json()
     assert all(row["course_uuid"] != course.course_uuid for row in listing["courses"])
 
 
@@ -174,7 +174,7 @@ def test_course_detail_returns_points_without_blocks(
     client: TestClient, session: Session, teacher_headers, course, point
 ):
     """课程详情直接返回章级知识点（没有独立章节层），不再返回内容块。"""
-    detail = client.get(f"/api/courses/{course.course_uuid}", headers=teacher_headers).json()
+    detail = client.get(f"/api/v1/mechmind/courses/{course.course_uuid}", headers=teacher_headers).json()
     assert detail["course"]["course_uuid"] == course.course_uuid
     assert detail["knowledge_points"]
     assert "content_blocks" not in detail
@@ -184,7 +184,7 @@ def test_course_detail_returns_points_without_blocks(
 def test_point_update_and_delete(client: TestClient, teacher_headers, course):
     """知识点的创建、改名与删除（章级，无父子关系）。"""
     created = client.post(
-        f"/api/courses/{course.course_uuid}/knowledge-points",
+        f"/api/v1/mechmind/courses/{course.course_uuid}/knowledge-points",
         json={"code": "7.1", "title": "章内知识点", "chapter_no": 7},
         headers=teacher_headers,
     )
@@ -194,7 +194,7 @@ def test_point_update_and_delete(client: TestClient, teacher_headers, course):
     assert "parent_code" not in created.json()
 
     patched = client.patch(
-        f"/api/knowledge-points/{point_id}",
+        f"/api/v1/mechmind/knowledge-points/{point_id}",
         json={"title": "改名后的知识点", "chapter_no": 8},
         headers=teacher_headers,
     )
@@ -202,7 +202,7 @@ def test_point_update_and_delete(client: TestClient, teacher_headers, course):
     assert patched.json()["title"] == "改名后的知识点"
     assert patched.json()["chapter_no"] == 8
 
-    deleted = client.delete(f"/api/knowledge-points/{point_id}", headers=teacher_headers)
+    deleted = client.delete(f"/api/v1/mechmind/knowledge-points/{point_id}", headers=teacher_headers)
     assert deleted.status_code == 200
 
 
@@ -210,7 +210,7 @@ def test_duplicate_knowledge_code_rejected(
     client: TestClient, teacher_headers, course, point
 ):
     response = client.post(
-        f"/api/courses/{course.course_uuid}/knowledge-points",
+        f"/api/v1/mechmind/courses/{course.course_uuid}/knowledge-points",
         json={"code": point.code, "title": "重复编码"},
         headers=teacher_headers,
     )
@@ -220,7 +220,7 @@ def test_duplicate_knowledge_code_rejected(
 def test_point_relation_create_and_delete(client: TestClient, teacher_headers, course, point, second_point):
     """知识点关联：可跨章建立，重复创建返回 409，删除后消失。"""
     created = client.post(
-        f"/api/knowledge-points/{point.id}/relations",
+        f"/api/v1/mechmind/knowledge-points/{point.id}/relations",
         json={"target_kp_id": second_point.id, "relation_type": "related"},
         headers=teacher_headers,
     )
@@ -228,27 +228,27 @@ def test_point_relation_create_and_delete(client: TestClient, teacher_headers, c
     relation_id = created.json()["id"]
 
     duplicate = client.post(
-        f"/api/knowledge-points/{point.id}/relations",
+        f"/api/v1/mechmind/knowledge-points/{point.id}/relations",
         json={"target_kp_id": second_point.id, "relation_type": "related"},
         headers=teacher_headers,
     )
     assert duplicate.status_code == 409
 
     listing = client.get(
-        f"/api/knowledge-points/{point.id}/relations", headers=teacher_headers
+        f"/api/v1/mechmind/knowledge-points/{point.id}/relations", headers=teacher_headers
     ).json()
     assert listing["count"] == 1
     assert listing["relations"][0]["other_kp_id"] == second_point.id
 
     removed = client.delete(
-        f"/api/knowledge-point-relations/{relation_id}", headers=teacher_headers
+        f"/api/v1/mechmind/knowledge-point-relations/{relation_id}", headers=teacher_headers
     )
     assert removed.status_code == 200
 
 
 def test_point_relation_rejects_self(client: TestClient, teacher_headers, point):
     response = client.post(
-        f"/api/knowledge-points/{point.id}/relations",
+        f"/api/v1/mechmind/knowledge-points/{point.id}/relations",
         json={"target_kp_id": point.id, "relation_type": "related"},
         headers=teacher_headers,
     )
@@ -968,13 +968,13 @@ def test_cannot_disable_last_active_admin(client: TestClient, admin_headers):
 def test_patch_rejects_null_for_required_columns(client: TestClient, teacher_headers, course):
     """显式 null 不能写进 NOT NULL 列（旧行为是直接 500）。"""
     response = client.patch(
-        f"/api/courses/{course.course_uuid}", json={"name": None}, headers=teacher_headers
+        f"/api/v1/mechmind/courses/{course.course_uuid}", json={"name": None}, headers=teacher_headers
     )
     assert response.status_code == 422
 
     assert (
         client.post(
-            f"/api/courses/{course.course_uuid}/knowledge-points",
+            f"/api/v1/mechmind/courses/{course.course_uuid}/knowledge-points",
             json={"code": "x9", "title": "临时知识点", "chapter_no": None},
             headers=teacher_headers,
         ).status_code
@@ -1105,7 +1105,7 @@ def test_optional_endpoints_reject_stale_token(
     session.refresh(draft)
 
     # 有效令牌：作者能看到自己的草稿
-    ok = client.get(f"/api/courses/{draft.course_uuid}", headers=teacher_headers)
+    ok = client.get(f"/api/v1/mechmind/courses/{draft.course_uuid}", headers=teacher_headers)
     assert ok.status_code == 200
 
     teacher.token_version = (teacher.token_version or 0) + 1
@@ -1114,8 +1114,8 @@ def test_optional_endpoints_reject_stale_token(
 
     # 旧令牌：/auth/me 必须 401，可选接口也不能把草稿当成已登录用户返回
     assert client.get("/api/auth/me", headers=teacher_headers).status_code == 401
-    stale = client.get(f"/api/courses/{draft.course_uuid}", headers=teacher_headers)
-    assert stale.status_code in (403, 404)
+    stale = client.get(f"/api/v1/mechmind/courses/{draft.course_uuid}", headers=teacher_headers)
+    assert stale.status_code in (401, 403, 404)
 
 
 def test_teacher_sees_own_drafts_in_global_asset_list(

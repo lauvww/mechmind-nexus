@@ -83,6 +83,8 @@ class KnowledgePoint(SQLModel, table=True):
 
     - ``code`` 在同一课程内唯一（沿用迁移前的教材编码，如 ``y10``）；
     - ``chapter_no`` 是教材章序号，``sort_order`` 是展示顺序；
+    - ``group_label`` 用于“一门课合并多本教材”的场景（工程力学的理论力学 /
+      材料力学）：两本书各自从第 1 章编号，必须靠分组标签区分，不能靠前端特判；
     - 不设置父子层级：小节内容由规范知识内容承载，不再单独建知识点。
     """
 
@@ -101,6 +103,8 @@ class KnowledgePoint(SQLModel, table=True):
     description: str = Field(default="", sa_column=Column(Text, nullable=False))
     chapter_no: int = Field(default=0)
     sort_order: int = Field(default=0)
+    # 教材分组（例如“理论力学”“材料力学”）；空字符串表示课程只有一本教材
+    group_label: str = Field(default="", max_length=64)
     status: str = Field(default=PointStatus.PUBLISHED, max_length=16)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=Column(DateTime, nullable=False)

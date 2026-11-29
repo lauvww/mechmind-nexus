@@ -87,6 +87,25 @@
   前置知识只查 `mm_knowledge_point_relation` 的 `prerequisite`，不臆造关系。
 - **章节正文按关联分区**：core / supplementary / reference，与检索同一套
   `published + approved` 口径；不显示书名、文件名，前端不渲染 chunk id 与数据库堆列。
+- **章节正文分页**：详情接口只返回 `section_summary`（总数 + 首屏 20 条），
+  剩余正文走 `GET /courses/{uuid}/chapters/{kp}/sections/{section}`；顺序由
+  `mm_chunk_knowledge_point.order_index` 决定（导入顺序），不按标题重排，
+  不截断正文。前端按**实际已取到的条数**算剩余，不按批次计数——否则首屏 20
+  条、计数从 30 起算时，21–25 篇的分区会被误判成"没有剩余"而丢正文。
+- **章节目录顺序**：只有 `sort_order` 优先、`id` 兜底，**不按 `chapter_no` 全局排**。
+  一门课合并两本教材时（工程力学 = 理力 + 材力）两本书章号都从 1 开始，按章号排
+  会把材力第1章插到理力第1章后面；章节号前的分组标签（`group_label`）只是显示用。
+- **进度写入是原子 upsert**：`services/agents/progress.py` 用单条
+  `INSERT ... ON CONFLICT DO UPDATE`，不先查后插。双击/双标签页并发首触时
+  先查后插必现唯一约束异常。
+- **课程接口单挂载**：课程/知识点接口只挂在 `/api/v1/mechmind/courses`，
+  `/api` 只保留认证与媒体；旧 `/api/courses` 不再转发。
+- **课程归属**：新课程 owner 必填（导入脚本写管理员）；管理员可通过
+  `PATCH /courses/{uuid}/owner` 转移，8 门历史空 owner 由迁移 v20 回填。
+- **教材分组**：一门课合并多本教材时用 `group_label`（理论力学/材料力学）
+  区分重复章号，前端目录显示分组标签，不靠特判。
+- **内容块表已删除**：`/courses/{uuid}/blocks` 与 `ContentBlock` 无调用方，
+  v22 删除表；需要重新引入时必须同时实现渲染与 payload 校验。
 
 ## 5. 3D
 

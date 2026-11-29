@@ -24,28 +24,28 @@ curl -s "$BASE/api/auth/me" -H "$H" | J 'd["email"], d["role"]'
 
 echo
 echo "=========== 2. 建课程 ==========="
-CU=$(curl -s -X POST "$BASE/api/courses" -H "$H" -H 'Content-Type: application/json' \
+CU=$(curl -s -X POST "$BASE/api/v1/mechmind/courses" -H "$H" -H 'Content-Type: application/json' \
   -d '{"title":"机械原理与机器人技术","description":"机械臂结构、关节驱动与控制系统","status":"published"}' | J 'd["course_uuid"]')
 echo "course_uuid = $CU"
 
 echo
 echo "=========== 3. 建 2 章 ==========="
-CH1=$(curl -s -X POST "$BASE/api/courses/$CU/chapters" -H "$H" -H 'Content-Type: application/json' \
+CH1=$(curl -s -X POST "$BASE/api/v1/mechmind/courses/$CU/chapters" -H "$H" -H 'Content-Type: application/json' \
   -d '{"title":"第一章 机械臂结构","description":"基座、连杆、关节与末端执行器"}' | J 'd["id"]')
-CH2=$(curl -s -X POST "$BASE/api/courses/$CU/chapters" -H "$H" -H 'Content-Type: application/json' \
+CH2=$(curl -s -X POST "$BASE/api/v1/mechmind/courses/$CU/chapters" -H "$H" -H 'Content-Type: application/json' \
   -d '{"title":"第二章 关节驱动与控制","description":"伺服电机、减速器与闭环控制"}' | J 'd["id"]')
 echo "chapter ids = $CH1, $CH2"
 
 echo
 echo "=========== 4. 建 3 个知识点 ==========="
-KP1=$(curl -s -X POST "$BASE/api/courses/$CU/knowledge-points" -H "$H" -H 'Content-Type: application/json' \
+KP1=$(curl -s -X POST "$BASE/api/v1/mechmind/courses/$CU/knowledge-points" -H "$H" -H 'Content-Type: application/json' \
   -d "{\"chapter_id\":$CH1,\"code\":\"1.1\",\"title\":\"机械臂的组成\",\"objectives\":[\"说出机械臂四个组成部分\"],\"difficulty\":\"easy\",\"keywords\":[\"机械臂\",\"基座\",\"连杆\",\"关节\",\"末端执行器\"],\"order_index\":1}" | J 'd["id"]')
-KP2=$(curl -s -X POST "$BASE/api/courses/$CU/knowledge-points" -H "$H" -H 'Content-Type: application/json' \
+KP2=$(curl -s -X POST "$BASE/api/v1/mechmind/courses/$CU/knowledge-points" -H "$H" -H 'Content-Type: application/json' \
   -d "{\"chapter_id\":$CH1,\"code\":\"1.2\",\"parent_code\":\"1.1\",\"title\":\"末端执行器与工作空间\",\"objectives\":[\"说明末端执行器类型\"],\"difficulty\":\"medium\",\"keywords\":[\"末端执行器\",\"工作空间\",\"自由度\"],\"order_index\":2}" | J 'd["id"]')
-KP3=$(curl -s -X POST "$BASE/api/courses/$CU/knowledge-points" -H "$H" -H 'Content-Type: application/json' \
+KP3=$(curl -s -X POST "$BASE/api/v1/mechmind/courses/$CU/knowledge-points" -H "$H" -H 'Content-Type: application/json' \
   -d "{\"chapter_id\":$CH2,\"code\":\"2.1\",\"title\":\"伺服电机与闭环控制\",\"objectives\":[\"说明伺服电机工作原理\"],\"difficulty\":\"hard\",\"keywords\":[\"伺服电机\",\"编码器\",\"减速器\",\"闭环\"],\"order_index\":3}" | J 'd["id"]')
 echo "knowledge point ids = $KP1, $KP2, $KP3"
-curl -s "$BASE/api/courses/$CU/knowledge-points" -H "$H" | J '"count=",d["count"],"tree codes=",[n["code"] for n in d["tree"]]'
+curl -s "$BASE/api/v1/mechmind/courses/$CU/knowledge-points" -H "$H" | J '"count=",d["count"],"tree codes=",[n["code"] for n in d["tree"]]'
 
 echo
 echo "=========== 5. 上传 2 段知识文本（自动索引）==========="

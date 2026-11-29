@@ -25,6 +25,7 @@ import logging
 from typing import Optional
 
 from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.db import engine
@@ -92,9 +93,16 @@ def _digest(text: str) -> str:
 
 
 def _has_signal(parsed: dict) -> bool:
-    """模型是否真的抽到了信息：六维全空且置信度全 0 视为没有。"""
+    """模型是否真的抽到了**可靠**信息：非空且对应置信度 > 0。
+
+    文件头承诺“六维全空且 confidence 全 0 视为没有增量”；只检查文本非空会
+    让“有文字但置信度 0”的模型输出也落库，违背“没有可靠信息就不写库”。
+    """
+    confidence = parsed.get("confidence") or {}
     for dim in PROFILE_DIMENSIONS:
         value = parsed.get(dim)
+        if float(confidence.get(dim, 0.0) or 0.0) <= 0:
+            continue
         if isinstance(value, list) and any(str(item).strip() for item in value):
             return True
         if isinstance(value, str) and value.strip():
@@ -103,7 +111,7 @@ def _has_signal(parsed: dict) -> bool:
 
 
 def merge_dimensions(old: dict, new: dict) -> dict:
-    """合并新旧画像：新值为空时保留旧值（只补不覆盖）。"""
+    """合并新旧画像：标量只补不覆盖，列表维度做并集去重。"""
     defaults = {
         dim: ([] if dim in ("weaknesses", "interests") else "")
         for dim in PROFILE_DIMENSIONS
@@ -113,7 +121,13 @@ def merge_dimensions(old: dict, new: dict) -> dict:
         value = new.get(dim)
         if isinstance(value, list):
             if value:
-                merged[dim] = value
+                # 列表维度是“学生说过的薄弱/兴趣”：新旧取并集，
+                # 不能后一句把前一句整段覆盖掉。
+                previous = merged.get(dim) or []
+                merged[dim] = list(dict.fromkeys(
+                    [str(item) for item in previous if str(item).strip()]
+                    + [str(item) for item in value if str(item).strip()]
+                ))
         elif isinstance(value, str):
             if value.strip():
                 merged[dim] = value.strip()
@@ -214,9 +228,14 @@ def persist_increment(
                 session.commit()
                 session.refresh(record)
                 return record
-            except Exception:  # noqa: BLE001 - 并发插入撞唯一索引，重试即可
+            except IntegrityError:
+                # 只有唯一约束冲突（并发首次插入）才重试；其他错误直接暴露。
                 session.rollback()
                 continue
+            except Exception:
+                session.rollback()
+                logger.warning("画像首次写入失败（不重试）", exc_info=True)
+                return None
 
         if existing.last_evidence_hash == evidence_hash:
             return None  # 同一句话已经处理过

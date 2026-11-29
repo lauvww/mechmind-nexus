@@ -202,7 +202,10 @@ def test_meta_rows_written(session: Session, course):
     _seed(session, course)
     vector_index.build_index(session, course.course_uuid)
     keys = {row.key for row in session.exec(select(EmbeddingMeta)).all()}
-    assert {"signature", "model", "dim", "built_at"} <= keys
+    # 单课构建只写课程签名，不覆盖全库 signature（P2-1）
+    assert {"model", "dim", "built_at"} <= keys
+    assert f"signature:course:{course.course_uuid}" in keys
+    assert "signature" not in keys
     built_at = session.get(EmbeddingMeta, "built_at")
     assert built_at is not None and built_at.value.endswith("Z")
 

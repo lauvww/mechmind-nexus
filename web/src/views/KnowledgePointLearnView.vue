@@ -72,25 +72,51 @@ const sectionKeys = computed<string[]>(() => detail.value?.section_order ?? [])
 /**
  * 正文分批渲染：一章最多上千篇知识内容（实测机械设计第2章 1384 篇），
  * 一次全渲染会把浏览器卡死。分批只为**渲染节奏**：每篇都完整出现，
- * 不截断、不省略，点「显示更多」继续。
+ * 不截断、不省略，点「显示更多」或滚到底继续。
+ *
+ * 已加载条数以**实际拿到的条数**为准（首屏由详情接口给 20 条，之后每批
+ * 30 条）。早期版本用"分批计数"当已加载量，服务端首屏 20 条而计数从 30
+ * 起算，21–25 篇的分区会被算成"没有剩余"，正文直接丢掉。
  */
 const PAGE_SIZE = 30
-const limits = reactive<Record<string, number>>({})
+/** 从分页接口继续加载的正文（首屏之外），按分区缓存在前端。 */
+const extraItems = reactive<Record<string, ChapterSectionItem[]>>({})
+const loadingSection = reactive<Record<string, boolean>>({})
 
 function sectionItems(key: string): ChapterSectionItem[] {
-  return detail.value?.sections?.[key] ?? []
+  const summary = detail.value?.sections?.[key]
+  return [...(summary?.items ?? []), ...(extraItems[key] ?? [])]
 }
 
-function visibleItems(key: string): ChapterSectionItem[] {
-  return sectionItems(key).slice(0, limits[key] ?? PAGE_SIZE)
+function totalCount(key: string): number {
+  return detail.value?.sections?.[key]?.total ?? 0
 }
 
 function remainingCount(key: string): number {
-  return Math.max(0, sectionItems(key).length - (limits[key] ?? PAGE_SIZE))
+  return Math.max(0, totalCount(key) - sectionItems(key).length)
 }
 
-function showMore(key: string): void {
-  limits[key] = (limits[key] ?? PAGE_SIZE) + PAGE_SIZE
+async function showMore(key: string): Promise<void> {
+  const loaded = sectionItems(key).length
+  if (loadingSection[key]) return
+  if (loaded >= totalCount(key)) return
+  loadingSection[key] = true
+  try {
+    const page = await learningApi.getChapterSection(
+      courseUuid.value,
+      knowledgePointId.value,
+      key,
+      loaded,
+      PAGE_SIZE,
+    )
+    const fetched = page.items.map(({ title, content }) => ({ title, content }))
+    if (!fetched.length) return
+    extraItems[key] = [...(extraItems[key] ?? []), ...fetched]
+  } catch {
+    // 分页失败时保留已加载正文；具体原因由 http 拦截器提示
+  } finally {
+    loadingSection[key] = false
+  }
 }
 
 /**
@@ -220,7 +246,9 @@ const RESOURCE_TONE: Record<string, string> = {
       <header class="chapter-head">
         <div class="chapter-head-main">
           <div class="chapter-head-tags">
-            <span class="chapter-no">第 {{ detail.chapter.chapter_no }} 章</span>
+            <span class="chapter-no">
+              <template v-if="detail.chapter.group_label">{{ detail.chapter.group_label }} · </template>第 {{ detail.chapter.chapter_no }} 章
+            </span>
             <el-tag
               size="small"
               :type="chapterStateTone(detail.chapter.status)"
@@ -269,11 +297,11 @@ const RESOURCE_TONE: Record<string, string> = {
         <div class="section-head">
           <h3>{{ detail.section_labels?.[key] ?? key }}</h3>
           <span class="mm-muted">
-            共 {{ sectionItems(key).length }} 篇<span v-if="visibleItems(key).length < sectionItems(key).length">，已显示 {{ visibleItems(key).length }} 篇</span>
+            共 {{ totalCount(key) }} 篇<span v-if="remainingCount(key) > 0">，已显示 {{ sectionItems(key).length }} 篇</span>
           </span>
         </div>
         <el-empty v-if="!sectionItems(key).length" :description="sectionEmptyText(key)" :image-size="60" />
-        <article v-for="(item, index) in visibleItems(key)" :key="`${key}-${index}`" class="doc">
+        <article v-for="(item, index) in sectionItems(key)" :key="`${key}-${index}`" class="doc">
           <h4 v-if="item.title" class="doc-title">{{ item.title }}</h4>
           <MarkdownView
             v-for="(segment, index) in splitContentSegments(item.content)"

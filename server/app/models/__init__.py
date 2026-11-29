@@ -5,7 +5,7 @@
 """
 
 from app.models.asset_category import AssetCategory
-from app.models.content import BlockType, ContentBlock, MediaFile
+from app.models.content import MediaFile
 from app.models.course import Course, CourseStatus, KnowledgePoint, PointStatus, new_uuid
 from app.models.knowledge import (
     CHUNK_STATUSES,
@@ -50,8 +50,6 @@ __all__ = [
     "KnowledgePoint",
     "PointStatus",
     "new_uuid",
-    "ContentBlock",
-    "BlockType",
     "MediaFile",
     # 知识库
     "KnowledgeChunk",

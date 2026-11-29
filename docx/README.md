@@ -137,6 +137,8 @@ AI 辅导 / 练习评测 / 个性化课程学习中心（学习首页、章节�
 - 课程学习中心：学习首页 `/courses/:uuid`、章节工作区
   `/courses/:uuid/chapters/:kpId`、课程维护 `/courses/:uuid/manage`；
   章节进度落 `mm_knowledge_point_progress`（唯一约束 user_id + knowledge_point_id），
-  迁移版本 v18；掌握度复用 `mm_mastery_record` 的 EMA，不另设算法。
+  迁移版本 v22；掌握度复用 `mm_mastery_record` 的 EMA，不另设算法。
+  章节详情按 `order_index` 排序并只返回首屏摘要，正文走分页接口按需加载。
+  课程由两本教材合并时用 `group_label` 区分重复章号（工程力学：理论力学/材料力学）。
 
 细节见 `DECISIONS.md`（决策）、`DEPLOY.md`（部署）、`知识库与RAG语料.md`（语料）。

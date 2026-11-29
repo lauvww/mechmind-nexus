@@ -213,6 +213,7 @@ def _link_chunk(
     kp_ids: Iterable[int],
     relation_type: str,
     review_status: str = "approved",
+    order_index: int = 0,
 ) -> int:
     """给内容补知识点关联（已存在则跳过），返回新增条数。"""
     existing = {
@@ -231,6 +232,7 @@ def _link_chunk(
                 kp_id=kp_id,
                 relation_type=relation_type,
                 review_status=review_status,
+                order_index=order_index,
                 created_at=utcnow(),
             )
         )
@@ -298,7 +300,9 @@ def create_chunk(
     quality_status: str = "approved",
     status: str = "published",
     relation_type: str = "core",
+    order_index: int = 0,
     commit: bool = True,
+    invalidate: bool = True,
 ) -> tuple[KnowledgeChunk, bool]:
     """写入一段规范知识内容（按 ``content_hash`` 去重）。
 
@@ -317,6 +321,7 @@ def create_chunk(
             chunk_id=int(existing.id or 0),
             kp_ids=kp_ids,
             relation_type=relation_type,
+            order_index=order_index or int(existing.id or 0),
         )
         if commit:
             session.commit()
@@ -341,12 +346,14 @@ def create_chunk(
         chunk_id=int(row.id or 0),
         kp_ids=kp_ids,
         relation_type=relation_type,
+        order_index=order_index or int(row.id or 0),
     )
     if commit:
         session.commit()
         session.refresh(row)
-    # 新增内容必须让检索缓存失效，否则同一进程里的下一次检索看不到它
-    invalidate_retrieval()
+    # 单条写入要立即可检索；批量导入传 invalidate=False，结束后统一失效一次。
+    if invalidate:
+        invalidate_retrieval()
     return row, True
 
 
@@ -380,6 +387,27 @@ def import_text(
         raise ValueError("知识点必须同属一门课程，且全部存在")
 
     pieces = split_text(text)
+    # 去重前先检查命中内容是否可见：draft / pending / rejected 的旧内容不能
+    # 被静默复用（学生会看不到），必须让上传者先处理旧记录。
+    digests = {compute_content_hash(piece) for piece in pieces}
+    if digests:
+        invisible = session.exec(
+            select(KnowledgeChunk.id, KnowledgeChunk.status, KnowledgeChunk.quality_status).where(
+                KnowledgeChunk.content_hash.in_(digests)  # type: ignore[attr-defined]
+            )
+        ).all()
+        blocked = [
+            int(row[0])
+            for row in invisible
+            if str(row[1]) != "published" or str(row[2]) != "approved"
+        ]
+        if blocked:
+            raise ValueError(
+                "相同正文已存在于待审/草稿/驳回内容（内容 "
+                + "、".join(f"#{chunk_id}" for chunk_id in blocked[:5])
+                + "），请先发布或删除这些内容后再上传"
+            )
+
     created_count = 0
     reused_count = 0
     chunk_ids: list[int] = []
@@ -391,7 +419,9 @@ def import_text(
             kp_ids=point_ids,
             content_type=content_type,
             relation_type="core",
+            order_index=index,
             commit=False,
+            invalidate=False,
         )
         chunk_ids.append(int(chunk.id or 0))
         if created:
@@ -491,7 +521,7 @@ def record_index(
     model_version: str = "",
     corpus_revision: str = "",
 ) -> KnowledgeIndex:
-    """登记一次索引构建结果，并把同类旧记录标记为非当前（不删除历史）。"""
+    """登记一次索引构建结果（只 INSERT 新行，保留历史，不修改旧行）。"""
     row = KnowledgeIndex(
         index_type=index_type,
         model_name=model_name,

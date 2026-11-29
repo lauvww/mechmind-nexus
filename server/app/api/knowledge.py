@@ -18,7 +18,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from sqlmodel import Session, select
 
 from app.core.deps import (
@@ -33,6 +33,7 @@ from app.core.time import iso_utc
 from app.db import get_session
 from app.models import (
     ChunkKnowledgePoint,
+    ChunkVector,
     Course,
     KnowledgeChunk,
     KnowledgePoint,
@@ -85,6 +86,10 @@ class ChunkUpdate(BaseModel):
     )
     quality_status: Optional[str] = Field(default=None, pattern="^(pending|approved|rejected)$")
     status: Optional[str] = Field(default=None, pattern="^(draft|published|archived)$")
+    # core | supplementary | reference：改挂知识点时明确归属，缺省保留原 core
+    relation_type: Optional[str] = Field(
+        default=None, pattern="^(core|supplementary|reference)$"
+    )
     # 内容不能变成无归属：空列表 422；删除内容走 DELETE 接口。
     kp_ids: Optional[list[int]] = Field(default=None, min_length=1)
 
@@ -178,16 +183,16 @@ def _index_brief(session: Session, index_type: str) -> Optional[dict]:
     }
 
 
-@router.post("/knowledge/index", summary="重建课程索引（BM25 缓存 + 状态登记）")
+@router.post("/knowledge/index", summary="刷新课程检索缓存")
 def rebuild_index(
     course_uuid: str = Query(...),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """让课程的知识内容重新参与检索，并登记一次索引状态。
+    """让课程的知识内容重新参与检索（只清 BM25 + 向量矩阵缓存）。
 
-    BM25 是进程内索引，重建 = 失效缓存后按当前范围重新加载；
-    向量索引由 ``python scripts/ops/cli.py index-build`` 增量构建（内容不变则跳过）。
+    不写索引台账：BM25 是进程内索引，没有“一次构建”的版本；向量索引由
+    ``python scripts/ops/cli.py index-build`` 独立增量构建，台账由那条命令维护。
     """
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
@@ -200,7 +205,7 @@ def rebuild_index(
     if not embedding.available():
         note = "本地向量模型不可用，当前只走 BM25"
     else:
-        note = "向量索引未重建；如需补齐请运行 python scripts/ops/cli.py index-build --all"
+        note = "仅刷新了检索缓存；向量索引未重建，如需补齐请运行 python scripts/ops/cli.py index-build --all"
     return {"course_uuid": course.course_uuid, "state": state, "note": note}
 
 
@@ -223,7 +228,13 @@ def list_chunks(
         chunk_ids = [
             int(row)
             for row in session.exec(
-                select(ChunkKnowledgePoint.chunk_id).where(ChunkKnowledgePoint.kp_id == kp_id)
+                select(ChunkKnowledgePoint.chunk_id)
+                .join(KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id)
+                .where(
+                    ChunkKnowledgePoint.kp_id == kp_id,
+                    KnowledgeChunk.status == "published",
+                    KnowledgeChunk.quality_status == "approved",
+                )
             ).all()
         ]
     else:
@@ -373,15 +384,19 @@ def _store_chunks(
     course = get_course_or_404(session, course_uuid)
     valid_ids = _validate_kp_ids(session, int(course.id), kp_ids)
 
-    result = ingestion.import_text(
-        session,
-        course_uuid=course.course_uuid,
-        text=text,
-        kp_ids=valid_ids,
-        title=title,
-        content_type=content_type,
-        commit=True,
-    )
+    try:
+        result = ingestion.import_text(
+            session,
+            course_uuid=course.course_uuid,
+            text=text,
+            kp_ids=valid_ids,
+            title=title,
+            content_type=content_type,
+            commit=True,
+        )
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     # BM25 是进程内索引，内容落库即生效：清缓存后下一次检索自然重建。
     # 向量由 scripts/ops/cli.py index-build 独立增量构建；这里一并清掉
     # 向量矩阵缓存，避免旧矩阵与新内容混用。
@@ -508,7 +523,12 @@ def update_chunk(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """更新正文/类型/状态，或改挂知识点。改正文会让向量按 content_hash 失效。"""
+    """更新正文/类型/状态，或改挂知识点。
+
+    只改正文不会自动重建向量：BM25 即时生效，语义检索仍是旧向量，
+    需要运行 ``python scripts/ops/cli.py index-build``。响应里的
+    ``reindex_required`` 提示前端/运维。
+    """
     row = session.get(KnowledgeChunk, chunk_id)
     if row is None:
         raise HTTPException(status_code=404, detail="知识内容不存在")
@@ -557,22 +577,65 @@ def update_chunk(
                 select(ChunkKnowledgePoint).where(ChunkKnowledgePoint.chunk_id == chunk_id)
             ).all()
         }
-        for kp_id in wanted:
-            if kp_id not in existing:
-                session.add(
-                    ChunkKnowledgePoint(
-                        chunk_id=chunk_id,
-                        kp_id=kp_id,
-                        relation_type="supplementary",
-                        review_status="approved",
-                    )
+        # 改挂时不能把 core 降级：显式 relation_type 优先；否则若旧 core
+        # 仍在新集合里就保持 core，若旧 core 被移除则自动把第一个新关联补为 core。
+        requested = data.get("relation_type")
+        old_core_ids = {
+            int(link.kp_id)
+            for link in session.exec(
+                select(ChunkKnowledgePoint).where(
+                    ChunkKnowledgePoint.chunk_id == chunk_id,
+                    ChunkKnowledgePoint.relation_type == "core",
                 )
+            ).all()
+        }
+        kept_core = old_core_ids & wanted
+        # 新关联的阅读顺序：接在该知识点已有正文之后，而不是复用 chunk_id。
+        # order_index 表示"在此知识点内的教材顺序"，改挂进来的内容属于后补材料。
+        next_order: dict[int, int] = {}
+        for kp_id in wanted - existing:
+            current_max = session.exec(
+                select(func.max(ChunkKnowledgePoint.order_index)).where(
+                    ChunkKnowledgePoint.kp_id == kp_id
+                )
+            ).one()
+            next_order[kp_id] = int(current_max or 0) + 1
+        for kp_id in wanted:
+            if kp_id in existing:
+                if requested and kp_id in kept_core:
+                    for link in session.exec(
+                        select(ChunkKnowledgePoint).where(
+                            ChunkKnowledgePoint.chunk_id == chunk_id,
+                            ChunkKnowledgePoint.kp_id == kp_id,
+                        )
+                    ).all():
+                        link.relation_type = requested
+                continue
+            if requested:
+                relation_type = requested
+            elif kept_core:
+                relation_type = "supplementary"
+            else:
+                relation_type = "core"
+                kept_core.add(kp_id)
+            session.add(
+                ChunkKnowledgePoint(
+                    chunk_id=chunk_id,
+                    kp_id=kp_id,
+                    relation_type=relation_type,
+                    review_status="approved",
+                    order_index=next_order.get(kp_id, chunk_id),
+                )
+            )
     session.add(row)
     session.commit()
     session.refresh(row)
     invalidate_retrieval()
     fresh_links = _links_for(session, [chunk_id]).get(chunk_id, [])
-    return chunk_payload(row, [item["kp_id"] for item in fresh_links])
+    return {
+        **chunk_payload(row, [item["kp_id"] for item in fresh_links]),
+        "reindex_required": True,
+    }
 
 
 def _ensure_can_edit_links(
@@ -642,9 +705,11 @@ def delete_chunk(
     links = _links_for(session, [chunk_id]).get(chunk_id, [])
     _ensure_can_edit_links(session, links, user)
 
-    from app.services.knowledge import vector_index
-
-    vector_index.delete_vectors(session, [chunk_id])
+    # 向量与正文同一事务：先删向量再删正文，任一步失败整体回滚，
+    # 不会出现“正文还在、向量已删”的半状态。
+    session.exec(
+        delete(ChunkVector).where(ChunkVector.chunk_id == chunk_id)  # type: ignore[attr-defined]
+    )
     session.delete(row)
     session.commit()
     invalidate_retrieval()

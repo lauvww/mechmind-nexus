@@ -17,10 +17,11 @@ from app.core.deps import ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
 from app.core.time import iso_utc
 from app.db import get_session
-from app.api.learning import mark_completed_by_path_step
 from app.models import Course, KnowledgePoint, LearningPath, LearningPathStep, User
+from app.models.course import PointStatus
 from app.models.user import utcnow
 from app.services.agents import path as path_agent
+from app.services.agents.progress import mark_completed_by_path_step
 
 router = APIRouter()
 
@@ -103,21 +104,45 @@ def complete_step(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """把某一步标记为完成；仅允许路径所属用户操作。"""
+    """把某一步标记为完成；仅允许路径所属用户操作，且路径必须是 active。"""
     step = session.get(LearningPathStep, step_id)
     if step is None:
         raise HTTPException(status_code=404, detail="路径步骤不存在")
     path = session.get(LearningPath, step.path_id)
     if path is None or path.user_id != user.id:
         raise HTTPException(status_code=403, detail="只能操作自己的学习路径")
+    # 归档/已完成的路径是历史记录：不能再被“完成”复活，也不能借此写章节完成态。
+    if path.status != "active":
+        raise HTTPException(status_code=409, detail="该学习路径已结束，不能继续完成步骤")
 
-    # 章节进度是学习态写的唯一入口：路径步骤完成前先校验课程可见性，
-    # 课程转草稿后不能继续借路径步骤写章节完成态。
+    # 章节进度是学习态写的唯一入口：路径步骤完成前先校验课程可见性与章节发布态，
+    # 课程转草稿或章节下架后不能继续借路径步骤写章节完成态。
     point = session.get(KnowledgePoint, step.kp_id)
     course = session.get(Course, point.course_id) if point is not None else None
     if point is None or course is None:
         raise HTTPException(status_code=404, detail="路径步骤对应的章节不存在")
+    if point.status != PointStatus.PUBLISHED:
+        raise HTTPException(status_code=404, detail="路径步骤对应的章节已下架")
     ensure_can_view(user, course)
+
+    # 重复完成是幂等的：不覆盖首次完成时间，也不重复写章节进度。
+    if step.status == "completed":
+        pending_count = len(
+            [
+                row
+                for row in session.exec(
+                    select(LearningPathStep).where(LearningPathStep.path_id == path.id)
+                ).all()
+                if row.status != "completed"
+            ]
+        )
+        return {
+            "step_id": step.id,
+            "status": step.status,
+            "completed_at": iso_utc(step.completed_at),
+            "path_status": path.status,
+            "pending_steps": pending_count,
+        }
 
     step.status = "completed"
     step.completed_at = utcnow()
