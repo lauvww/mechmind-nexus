@@ -9,7 +9,7 @@
  *    左侧卡片展示助手已经了解到的信息，并随对话实时刷新。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import * as learningApi from '@/api/learning'
@@ -46,12 +46,11 @@ const profile = ref<Profile | null>(null)
 const profileOpen = ref(true)
 
 const route = useRoute()
-const router = useRouter()
 
 /**
  * 课程/章节上下文（从课程学习页「询问 AI 助教」带过来）。
  *
- * 只影响提问建议与界面提示：**检索范围始终是全部已发布课程**，不把助手
+ * 只作为检索加权与提问建议：**检索范围始终是全部已发布课程**，不把助手
  * 退化成单课问答。拿不到上下文（课程不存在/无权限）时静默降级为全局问答。
  */
 interface AssistantContext {
@@ -76,14 +75,6 @@ async function loadContext(): Promise<void> {
   } catch {
     context.value = null
   }
-}
-
-function clearContext(): void {
-  context.value = null
-  const query = { ...route.query }
-  delete query.course_uuid
-  delete query.kp_id
-  void router.replace({ name: 'assistant', query })
 }
 
 let abortController: AbortController | null = null
@@ -339,16 +330,6 @@ const visibleSamples = computed(() => {
       </aside>
 
       <div class="chat">
-        <div v-if="context" class="ctx-bar">
-          <el-icon><Notebook /></el-icon>
-          <span class="ctx-text">
-            当前上下文：{{ context.courseName
-            }}<template v-if="context.chapterLabel"> · {{ context.chapterLabel }}</template>
-          </span>
-          <span class="mm-muted">检索范围仍是全部已发布课程</span>
-          <el-button text size="small" @click="clearContext">清除</el-button>
-        </div>
-
         <div ref="scrollRef" class="thread">
           <div v-if="!turns.length" class="welcome">
             <div class="welcome-avatar">AI</div>
@@ -545,26 +526,6 @@ const visibleSamples = computed(() => {
   flex: 1;
   overflow-y: auto;
   padding: 18px 20px 8px;
-}
-
-.ctx-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 8px 20px;
-  background: #eef4ff;
-  border-bottom: 1px solid #dbe6fb;
-  font-size: 12.5px;
-  color: #2b4d8f;
-}
-
-.ctx-bar .ctx-text {
-  font-weight: 500;
-}
-
-.ctx-bar .el-button {
-  margin-left: auto;
 }
 
 .welcome {
