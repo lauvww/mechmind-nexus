@@ -81,7 +81,7 @@ npm run build      # 产出 web/dist，由 FastAPI 托管
 .venv/bin/python scripts/ops/cli.py index-status
 ```
 
-当前 12,663 条内容。本机实测空载约 20 块/秒，与 MinerU 等重任务并发时约 3 块/秒，
+当前 21,523 条内容。本机实测空载约 20 块/秒，与 MinerU 等重任务并发时约 3 块/秒，
 全量重建约 10–70 分钟。`mm_chunk_vector` 为空时检索退回 BM25，日志有 `向量检索不可用`。
 
 阈值（`services/knowledge/evidence.py` 的 `THRESHOLDS`）在当前语料上标定，**语料显著

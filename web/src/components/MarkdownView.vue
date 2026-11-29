@@ -2,7 +2,8 @@
 /**
  * Markdown 渲染组件（薄壳）：解析与安全规则在 `utils/markdown.ts`。
  *
- * - `html: false`：LLM / OCR 文本中的标签一律转义，绝不执行；
+ * - 知识库离线转换带来的 `<table>` 等结构标签会被渲染，再经 DOMPurify 白名单
+ *   净化；script / iframe / 远程 img 一律剥掉；
  * - 外链新窗口 + `noopener noreferrer`；
  * - `$...$` / `$$...$$` 数学公式由标准 `@mdit/plugin-katex` 渲染；
  * - 远程图片不自动加载，渲染成可点的外链入口（离线演示不挂破图）。

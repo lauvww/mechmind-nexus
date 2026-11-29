@@ -39,7 +39,7 @@ cd web && npm install && npm run dev   # :5173
 |---|---|
 | 后端 | 251 项测试通过 |
 | 前端 | `vue-tsc --noUnusedLocals --noUnusedParameters` 零错误，`vite build` 通过 |
-| 知识库 | 12 门课程 / 155 个章级知识点 / 12,663 条规范知识内容 |
+| 知识库 | 13 门课程 / 165 个章级知识点 / 21,523 条规范知识内容 |
 | 检索 | BM25 ∪ 本地 Granite 向量，向量索引按需重建 |
 | 3D | 6 个机构资产（5 个 GLB + 1 个参数化图元） |
 | 浏览器验收 | 真实 Chromium 手工验收；仓库不含前端 E2E 测试 |

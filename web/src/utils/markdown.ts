@@ -1,12 +1,15 @@
 /**
  * Markdown 渲染器（共享单例）。
  *
- * 安全红线：`html: false` —— LLM / OCR 文本里的一切标签都按纯文本转义，
- * 绝不当 HTML 执行。外链统一 `target="_blank" rel="noopener noreferrer"`。
+ * 知识库正文来自离线转换的 Markdown / 纯文本，可能带 MinerU 抽出的 `<table>`
+ * 等结构标签。渲染分两步，既不丢表格，也不把用户文本当可信 HTML 执行：
+ *
+ * 1. Markdown 打开 `html: true`，让这些结构标签进入渲染结果；
+ * 2. 输出再过一遍 DOMPurify 白名单/黑名单，剥掉 script / iframe / img 等危险
+ *    或会外联的节点。外链仍统一 `target="_blank" rel="noopener noreferrer"`。
  *
  * 数学公式走标准 `@mdit/plugin-katex`：`$...$` 行内、`$$...$$` 块级，
  * 解析与渲染完全交给插件和 KaTeX，不再维护自定义的美元符扫描器。
- * 公式里的 `_`、`\`、`*` 由数学规则接管，不会被 Markdown 语法吃掉。
  *
  * 单独抽成 `.ts` 是为了能在 Node 里直接跑安全回归测试（见报告）。
  */
@@ -29,6 +32,7 @@ import java from 'highlight.js/lib/languages/java'
 import 'highlight.js/styles/github.css'
 import { katex } from '@mdit/plugin-katex'
 import 'katex/dist/katex.min.css'
+import DOMPurify from 'dompurify'
 
 hljs.registerLanguage('javascript', javascript)
 hljs.registerLanguage('js', javascript)
@@ -48,6 +52,41 @@ hljs.registerLanguage('cpp', cpp)
 hljs.registerLanguage('c', cpp)
 hljs.registerLanguage('java', java)
 
+/**
+ * DOMPurify 配置：目标是「保留知识库里的表格与排版，禁掉一切会执行或外联的节点」。
+ *
+ * - `ADD_TAGS/ATTR`：显式放行 MinerU 常输出的表格结构与 colspan 等属性；
+ * - `FORBID_TAGS`：禁掉 script / iframe / form / img 等。img 一并禁掉是为了延续
+ *   「远程图片不自动加载」的既有策略（下方 image 规则已把远程图渲染成链接）。
+ */
+const SANITIZE_CONFIG = {
+  ADD_TAGS: ['table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption', 'col', 'colgroup'],
+  ADD_ATTR: ['colspan', 'rowspan', 'align', 'valign', 'width', 'height'],
+  FORBID_TAGS: [
+    'style',
+    'script',
+    'iframe',
+    'object',
+    'embed',
+    'form',
+    'input',
+    'button',
+    'select',
+    'textarea',
+    'option',
+    'link',
+    'meta',
+    'base',
+    'img',
+    'image',
+    'audio',
+    'video',
+    'source',
+    'track',
+  ],
+  FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href'],
+}
+
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"]/g, (ch) => {
     const map: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }
@@ -56,7 +95,7 @@ function escapeHtml(text: string): string {
 }
 
 export const markdown: MarkdownItInstance = new MarkdownIt({
-  html: false,
+  html: true,
   linkify: true,
   breaks: true,
   typographer: false,
@@ -128,5 +167,5 @@ markdown.renderer.rules.table_close = (tokens, idx, options, env, self) =>
   `${defaultTableClose(tokens, idx, options, env, self)}</div>`
 
 export function renderMarkdown(content: string | null | undefined): string {
-  return markdown.render(content ?? '')
+  return DOMPurify.sanitize(markdown.render(content ?? ''), SANITIZE_CONFIG)
 }
