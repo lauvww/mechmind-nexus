@@ -9,8 +9,10 @@
  *    左侧卡片展示助手已经了解到的信息，并随对话实时刷新。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
+import * as learningApi from '@/api/learning'
 import type { Profile } from '@/api/types'
 import { SseRequestError } from '@/api/http'
 import MarkdownView from '@/components/MarkdownView.vue'
@@ -43,11 +45,52 @@ const composing = ref(false)
 const profile = ref<Profile | null>(null)
 const profileOpen = ref(true)
 
+const route = useRoute()
+const router = useRouter()
+
+/**
+ * 课程/章节上下文（从课程学习页「询问 AI 助教」带过来）。
+ *
+ * 只影响提问建议与界面提示：**检索范围始终是全部已发布课程**，不把助手
+ * 退化成单课问答。拿不到上下文（课程不存在/无权限）时静默降级为全局问答。
+ */
+interface AssistantContext {
+  courseName: string
+  chapterLabel: string
+}
+const context = ref<AssistantContext | null>(null)
+
+async function loadContext(): Promise<void> {
+  const courseUuid = String(route.query.course_uuid ?? '')
+  const kpId = Number(route.query.kp_id)
+  if (!courseUuid) return
+  try {
+    // 上下文只是界面提示：用不带正文的学习概览拿课程名与章节标题，
+    // 不要为一行字下载整章知识正文。
+    const overview = await learningApi.getLearningOverview(courseUuid)
+    const chapter = kpId > 0 ? overview.chapters.find((row) => row.kp_id === kpId) : undefined
+    context.value = {
+      courseName: overview.course.name,
+      chapterLabel: chapter ? `第 ${chapter.chapter_no} 章 · ${chapter.title}` : '',
+    }
+  } catch {
+    context.value = null
+  }
+}
+
+function clearContext(): void {
+  context.value = null
+  const query = { ...route.query }
+  delete query.course_uuid
+  delete query.kp_id
+  void router.replace({ name: 'assistant', query })
+}
+
 let abortController: AbortController | null = null
 let componentUnmounted = false
 
 onMounted(async () => {
-  await Promise.all([loadProfile(), loadHistory()])
+  await Promise.all([loadProfile(), loadHistory(), loadContext()])
 })
 
 onBeforeUnmount(() => {
@@ -169,7 +212,11 @@ async function ask(): Promise<void> {
   try {
     abortController?.abort()
     abortController = new AbortController()
-    await mech.askAssistantStream(text, (event) => {
+    const contextCourseUuid = String(route.query.course_uuid ?? '')
+    const contextKpId = Number(route.query.kp_id)
+    await mech.askAssistantStream(
+      text,
+      (event) => {
       if (event.event === 'reasoning') {
         turn.reasoning += (event.data as { text: string }).text
         void scrollThinking()
@@ -200,7 +247,15 @@ async function ask(): Promise<void> {
         turn.streaming = false
       }
       void scrollToBottom()
-    }, abortController.signal)
+    },
+    abortController.signal,
+    contextCourseUuid
+      ? {
+          course_uuid: contextCourseUuid,
+          kp_id: contextKpId > 0 ? contextKpId : undefined,
+        }
+      : undefined,
+  )
   } catch (error) {
     if (componentUnmounted) return
     if (error instanceof SseRequestError) {
@@ -229,6 +284,15 @@ const samples = [
   '轴的疲劳强度怎么计算？',
   '滑动轴承的最小油膜厚度怎么确定？',
 ]
+
+/** 带上下文时，把针对当前章节的提问放在最前面。 */
+const visibleSamples = computed(() => {
+  if (!context.value) return samples
+  const target = context.value.chapterLabel
+    ? `《${context.value.courseName}》${context.value.chapterLabel}`
+    : `《${context.value.courseName}》`
+  return [`请讲解${target}的重点内容与常见考点`, ...samples]
+})
 </script>
 
 <template>
@@ -275,6 +339,16 @@ const samples = [
       </aside>
 
       <div class="chat">
+        <div v-if="context" class="ctx-bar">
+          <el-icon><Notebook /></el-icon>
+          <span class="ctx-text">
+            当前上下文：{{ context.courseName
+            }}<template v-if="context.chapterLabel"> · {{ context.chapterLabel }}</template>
+          </span>
+          <span class="mm-muted">检索范围仍是全部已发布课程</span>
+          <el-button text size="small" @click="clearContext">清除</el-button>
+        </div>
+
         <div ref="scrollRef" class="thread">
           <div v-if="!turns.length" class="welcome">
             <div class="welcome-avatar">AI</div>
@@ -284,7 +358,7 @@ const samples = [
             </p>
             <div class="samples">
               <el-button
-                v-for="(sample, index) in samples"
+                v-for="(sample, index) in visibleSamples"
                 :key="index"
                 text
                 size="small"
@@ -471,6 +545,26 @@ const samples = [
   flex: 1;
   overflow-y: auto;
   padding: 18px 20px 8px;
+}
+
+.ctx-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 20px;
+  background: #eef4ff;
+  border-bottom: 1px solid #dbe6fb;
+  font-size: 12.5px;
+  color: #2b4d8f;
+}
+
+.ctx-bar .ctx-text {
+  font-weight: 500;
+}
+
+.ctx-bar .el-button {
+  margin-left: auto;
 }
 
 .welcome {

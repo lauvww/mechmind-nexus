@@ -14,6 +14,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useCourseStore } from '@/stores/course'
 import Asset3DViewer from '@/components/Asset3DViewer.vue'
 import AssemblyManifestEditor from '@/components/AssemblyManifestEditor.vue'
+import { mediaUrl } from '@/utils/media'
 import type { Asset3D, AssetCategory, Hotspot } from '@/api/types'
 
 const auth = useAuthStore()
@@ -145,18 +146,6 @@ function onTreeNodeClick(node: AssetTreeNode): void {
 
 const active = ref<Asset3D | null>(null)
 const glbNodeNames = ref<string[]>([])
-
-/**
- * glb_path 支持两种形态：本系统上传得到的 media UUID，或外部 URL。
- * 早期一律拼成 /api/media/<值>，外部地址会变成 /api/media/https://... 必然 404。
- */
-function glbUrl(value: string | null | undefined): string {
-  if (!value) return ''
-  if (/^https?:\/\//i.test(value)) return value
-  if (/^(blob:|data:)/i.test(value)) return value
-  if (value.startsWith('/')) return value
-  return `/api/media/${value}`
-}
 
 const dialog = ref(false)
 const editingId = ref<number | null>(null)
@@ -440,7 +429,7 @@ watch(
       <div class="viewer-wrap">
         <template v-if="active">
           <Asset3DViewer
-            :glb-path="glbUrl(active.glb_path)"
+            :glb-path="mediaUrl(active.glb_path)"
             :manifest="active.manifest"
             :hotspots="active.hotspots"
             :title="active.name"

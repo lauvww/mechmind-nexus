@@ -16,6 +16,7 @@ from app.api import (
     auth,
     courses,
     knowledge,
+    learning,
     media,
     paths,
     resources,
@@ -31,7 +32,7 @@ base_router.include_router(media.router, tags=["media"])
 
 # 机理智枢业务路由：统一要求登录
 mechmind_router = APIRouter(dependencies=[Depends(get_current_user)])
-for module in (knowledge, assistant, resources, paths, assess, assets3d, admin_llm, runs):
+for module in (knowledge, learning, assistant, resources, paths, assess, assets3d, admin_llm, runs):
     mechmind_router.include_router(module.router)
 
 __all__ = ["base_router", "mechmind_router"]

@@ -142,8 +142,18 @@ export async function askAssistantStream(
   question: string,
   onEvent: (event: SseEvent) => void,
   signal?: AbortSignal,
+  context?: { course_uuid?: string; kp_id?: number },
 ): Promise<void> {
-  await postSse('/v1/mechmind/assistant/ask/stream', { question }, onEvent, signal)
+  await postSse(
+    '/v1/mechmind/assistant/ask/stream',
+    {
+      question,
+      course_uuid: context?.course_uuid,
+      kp_id: context?.kp_id,
+    },
+    onEvent,
+    signal,
+  )
 }
 
 export async function assistantHistory(

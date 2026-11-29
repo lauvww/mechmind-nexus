@@ -17,7 +17,8 @@ from app.core.deps import ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
 from app.core.time import iso_utc
 from app.db import get_session
-from app.models import LearningPath, LearningPathStep, User
+from app.api.learning import mark_completed_by_path_step
+from app.models import Course, KnowledgePoint, LearningPath, LearningPathStep, User
 from app.models.user import utcnow
 from app.services.agents import path as path_agent
 
@@ -110,6 +111,14 @@ def complete_step(
     if path is None or path.user_id != user.id:
         raise HTTPException(status_code=403, detail="只能操作自己的学习路径")
 
+    # 章节进度是学习态写的唯一入口：路径步骤完成前先校验课程可见性，
+    # 课程转草稿后不能继续借路径步骤写章节完成态。
+    point = session.get(KnowledgePoint, step.kp_id)
+    course = session.get(Course, point.course_id) if point is not None else None
+    if point is None or course is None:
+        raise HTTPException(status_code=404, detail="路径步骤对应的章节不存在")
+    ensure_can_view(user, course)
+
     step.status = "completed"
     step.completed_at = utcnow()
     session.add(step)
@@ -127,6 +136,10 @@ def complete_step(
         path.updated_at = utcnow()
         session.add(path)
 
+    # 章节进度与路径步骤同一个事务提交，避免“步骤完成、章节没标记”。
+    mark_completed_by_path_step(
+        session, user_id=path.user_id, point_id=step.kp_id, commit=False
+    )
     session.commit()
     session.refresh(step)
     return {

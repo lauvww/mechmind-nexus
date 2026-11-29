@@ -23,6 +23,10 @@ from app.models.knowledge import (
     content_hash,
 )
 from app.models.profile import PROFILE_DIMENSIONS, LearningProfile
+from app.models.progress import (
+    KnowledgePointProgress,
+    ProgressStatus,
+)
 from app.models.resources import (
     RESOURCE_TYPES,
     Asset3D,
@@ -68,6 +72,9 @@ __all__ = [
     # 画像
     "LearningProfile",
     "PROFILE_DIMENSIONS",
+    # 章节学习进度
+    "KnowledgePointProgress",
+    "ProgressStatus",
     # 运行与 LLM
     "AgentRun",
     "TokenUsage",

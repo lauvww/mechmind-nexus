@@ -263,13 +263,13 @@ def create_course(
     return course_payload(course)
 
 
-@router.get("/courses/{course_uuid}", summary="课程详情（含知识点与内容块）")
+@router.get("/courses/{course_uuid}", summary="课程详情（含知识点）")
 def get_course(
     course_uuid: str,
     session: Session = Depends(get_session),
     user: Optional[User] = Depends(get_optional_user),
 ) -> dict:
-    """一次性返回课程、知识点（即章节目录）与内容块，前端少发几个请求。"""
+    """一次性返回课程与知识点（即章节目录），前端少发几个请求。"""
     course = get_course_or_404(session, course_uuid)
     if user is None:
         if course.status != CourseStatus.PUBLISHED:
@@ -288,17 +288,6 @@ def get_course(
             )
         ).all()
     )
-    blocks = list(
-        session.exec(
-            select(ContentBlock)
-            .where(ContentBlock.course_uuid == course_uuid)
-            .order_by(ContentBlock.order_index.asc(), ContentBlock.id.asc())
-        ).all()
-    )
-    # visible=false 是教师暂存/隐藏的内容（草稿试题、内部说明）；
-    # 只有编辑者能看到，学生与匿名访客必须过滤掉。
-    if not can_edit(user, course):
-        blocks = [row for row in blocks if row.visible]
     # 每章内容数：详情页直接显示"本章有多少条知识内容"，不必再发一次请求
     counts = _chunk_counts(session, [int(row.id) for row in points if row.id is not None])
     return {
@@ -307,7 +296,6 @@ def get_course(
             {**point_payload(row), "chunk_count": counts.get(int(row.id or 0), 0)}
             for row in points
         ],
-        "content_blocks": [block_payload(row) for row in blocks],
     }
 
 
@@ -592,7 +580,7 @@ def delete_point(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """删除知识点：内容关联、知识点关系、掌握度随外键级联清理。
+    """删除知识点：内容关联、知识点关系、掌握度与章节进度随外键级联清理。
 
     知识内容本身保留（可能仍被其它知识点引用）；没有任何关联的内容由
     独立清理脚本回收，避免误删跨课程复用的正文。

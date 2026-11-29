@@ -90,8 +90,9 @@ def prepare_context(
     question: str,
     scope: RetrievalScope = GLOBAL_VISIBLE,
     top_k: int = 5,
+    focus_kp_ids: Optional[set[int]] = None,
 ) -> dict:
-    """检索课程资料并判断"够不够格当依据"（不做能不能答的判断）。
+    """检索课程资料并判断“够不够格当依据”（不做能不能答的判断）。
 
     返回 ``{"candidates", "citations", "context", "grounded"}``：
 
@@ -99,9 +100,19 @@ def prepare_context(
     - ``grounded=False``：候选不够格（或没有），参考资料留空，提示词告知模型
       本轮没有课程资料，由模型用通用知识回答。
 
-    ``candidates`` 在两种情况下都原样返回，供调用方在 LLM 不可用时做原文摘录。
+    ``focus_kp_ids`` 只是**检索加权提示**：仍走同一个全库 scope，不缩小范围。
+    做法是放大候选池，把命中当前课程/章节的候选稳定前置，再截回 ``top_k``；
+    没有命中就完全保持原检索顺序。
     """
-    candidates = retrieval.search(session, scope, question, top_k=top_k)
+    focus = {int(kp_id) for kp_id in (focus_kp_ids or set())}
+    pool_size = max(top_k, top_k * 3) if focus else top_k
+    candidates = retrieval.search(session, scope, question, top_k=pool_size)
+    if focus:
+        focused = [c for c in candidates if focus.intersection(c.kp_ids)]
+        rest = [c for c in candidates if not focus.intersection(c.kp_ids)]
+        candidates = (focused + rest)[:top_k]
+    else:
+        candidates = candidates[:top_k]
     if not retrieval.has_evidence(candidates):
         return {
             "candidates": candidates,

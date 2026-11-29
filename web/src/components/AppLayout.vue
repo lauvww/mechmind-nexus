@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 主布局：左侧导航 + 顶栏 + 内容区。
- * 课程内的二级导航在 CourseDetailView 里，这里只放全局入口。
+ * 课程内的导航（学习资源/学习路径/练习测评/课程维护）在课程页里，这里只放全局入口。
  */
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'

@@ -5,15 +5,33 @@
  * 学生看不到答案（后端不下发），提交后才拿到逐题解析。
  */
 import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { useCourseStore } from '@/stores/course'
 import type { MasteryRow, QuizItemView, Resource } from '@/api/types'
 
 const route = useRoute()
+const router = useRouter()
 const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
+
+/**
+ * 章节筛选：从章节学习页带 `?kp_id=` 进来时，只列出本章的测验，
+ * 不混入其他课程/章节的题目（后端按 kp_id 精确过滤）。
+ */
+const kpFilter = computed<number | null>(() => {
+  const raw = route.query.kp_id
+  const value = Number(raw)
+  return raw !== undefined && Number.isFinite(value) && value > 0 ? value : null
+})
+
+/** 章节筛选时的标题提示（课程名 + 章节名从课程详情里取，不发额外请求）。 */
+const kpFilterTitle = computed(() => {
+  if (kpFilter.value === null) return ''
+  const point = store.current?.knowledge_points.find((row) => row.id === kpFilter.value)
+  return point ? point.title : '本章测验'
+})
 
 const quizzes = ref<Resource[]>([])
 const mastery = ref<MasteryRow[]>([])
@@ -50,13 +68,27 @@ async function refresh(): Promise<void> {
   loadError.value = ''
   try {
     const [list, rows] = await Promise.all([
-      mech.listResources({ course_uuid: courseUuid.value, resource_type: 'quiz', status: 'approved' }),
+      mech.listResources({
+        course_uuid: courseUuid.value,
+        resource_type: 'quiz',
+        status: 'approved',
+        kp_id: kpFilter.value ?? undefined,
+      }),
       mech.getMastery(courseUuid.value),
     ])
     // 学生只能取到 approved；教师能看到 draft，但只有 approved 适合作答
     quizzes.value = list.filter((row) => row.status === 'approved')
     mastery.value = rows
     attempts.value = await mech.listAttempts(courseUuid.value)
+    // 从章节学习页带 kp_id 进来：直接打开本章第一份测验，省一步点击。
+    // 自动开测失败只退化为“不自动打开”，不把整个测验列表拖进 catch。
+    if (kpFilter.value !== null && quizzes.value.length && !selected.value) {
+      try {
+        await choose(quizzes.value[0])
+      } catch {
+        selected.value = null
+      }
+    }
   } catch (error) {
     loadError.value = error instanceof Error ? error.message : '加载失败'
   } finally {
@@ -125,6 +157,12 @@ function detailFor(itemId: number): Record<string, any> | undefined {
   return result.value?.details.find((row) => row.quiz_item_id === itemId)
 }
 
+/** 取消章节筛选：路由变化会重建本页并重新加载，不在这里重复 refresh。 */
+function clearKpFilter(): void {
+  selected.value = null
+  void router.replace({ name: 'assess', params: { courseUuid: courseUuid.value } })
+}
+
 const scoreText = computed(() => {
   if (!result.value) return ''
   const total = result.value.total || 1
@@ -140,6 +178,21 @@ const scoreText = computed(() => {
         <div class="mm-muted sub">提交后自动批改，并根据答题情况更新知识点掌握度</div>
       </div>
     </div>
+
+    <el-alert
+      v-if="kpFilter !== null && store.current?.course.name"
+      class="kp-filter"
+      type="info"
+      :closable="false"
+      show-icon
+    >
+      <template #title>
+        <span>
+          正在练习《{{ store.current?.course.name ?? '' }}》的「{{ kpFilterTitle }}」，只显示本章测验
+        </span>
+      </template>
+      <el-button size="small" text @click="clearKpFilter">查看本课程全部测验</el-button>
+    </el-alert>
 
     <div class="layout">
       <div class="left">
@@ -400,6 +453,10 @@ const scoreText = computed(() => {
 .mastery-meta {
   font-size: 11px;
   margin-top: 2px;
+}
+
+.kp-filter {
+  margin-bottom: 16px;
 }
 
 .quiz-header {

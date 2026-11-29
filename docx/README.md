@@ -37,7 +37,7 @@
         │ REST + SSE
 后端 server/（FastAPI 单体）
   api/       auth · courses · knowledge · assistant · resources · paths
-             assess · assets3d · media · admin_llm · runs
+             assess · assets3d · media · admin_llm · runs · learning
   services/  knowledge · agents · llm · assets3d · resources
   core/      security · deps · sse
         │
@@ -69,10 +69,10 @@ mechmind-nexus/
 ├── server/
 │   ├── app/
 │   │   ├── main.py / config.py / db.py
-│   │   ├── models/       user · course · knowledge · content · resources
+│   │   ├── models/       user · course · knowledge · content · resources · progress
 │   │   │                 runs · profile · vector · asset_category
 │   │   ├── api/          auth · courses · knowledge · assistant · resources · paths
-│   │   │                 assess · assets3d · media · admin_llm · runs
+│   │   │                 assess · assets3d · media · admin_llm · runs · learning
 │   │   ├── services/     knowledge/ agents/ llm/ assets3d/ resources/
 │   │   └── core/         security · deps · sse
 │   ├── data/             SQLite 与上传目录（git 忽略）
@@ -92,7 +92,8 @@ GLB 与节点名用语义名（热点/运动挂节点名，不用索引号）。
 
 已实现：三角色账户 / 课程与章级知识点 / 知识库导入与检索 / 五类 Agent 与 SSE 轨迹 /
 对话式画像 / 讲解文档 / 思维导图 / 题库 / 拓展阅读 / 交互式 3D 动画 / 学习路径 /
-AI 辅导 / 练习评测 / 教师端（资源审核、知识库、3D 资产）/ 管理端（LLM、用量、用户）/
+AI 辅导 / 练习评测 / 个性化课程学习中心（学习首页、章节工作区、章节进度、掌握度、
+智能续学建议）/ 教师端（资源审核、知识库、3D 资产、课程维护）/ 管理端（LLM、用量、用户）/
 防幻觉与内容安全 / 降级模式 / 测试套件。
 
 暂不排期：短视频讲解合成、浏览器端 STEP 解析、移动端适配。
@@ -128,9 +129,14 @@ AI 辅导 / 练习评测 / 教师端（资源审核、知识库、3D 资产）/ 
 
 ## 10. 当前状态
 
-- 后端：认证、课程、知识库、五类 Agent、评测、3D 资产、管理端全部可跑；`pytest` **251 passed**。
+- 后端：认证、课程、知识库、五类 Agent、评测、3D 资产、课程学习中心、管理端全部可跑；
+  `pytest` **306 passed**。
 - 前端：`vue-tsc --noUnusedLocals --noUnusedParameters` 零错误，`vite build` 通过。
 - 知识库：13 门课 / 165 知识点 / 21,523 条内容 / 22,500 条关联；向量索引按需重建。
 - 3D：6 个机构资产（5 个 GLB + 1 个参数化图元），全部在真实 Chromium 验收。
+- 课程学习中心：学习首页 `/courses/:uuid`、章节工作区
+  `/courses/:uuid/chapters/:kpId`、课程维护 `/courses/:uuid/manage`；
+  章节进度落 `mm_knowledge_point_progress`（唯一约束 user_id + knowledge_point_id），
+  迁移版本 v18；掌握度复用 `mm_mastery_record` 的 EMA，不另设算法。
 
 细节见 `DECISIONS.md`（决策）、`DEPLOY.md`（部署）、`知识库与RAG语料.md`（语料）。

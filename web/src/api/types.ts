@@ -41,22 +41,125 @@ export interface KnowledgePoint {
   updated_at?: string | null
 }
 
-export interface ContentBlock {
-  id: number
-  course_uuid: string
-  kp_id: number | null
-  block_type: 'markdown'
-  title: string
-  payload: Record<string, unknown>
-  order_index: number
-  origin: string
-  visible: boolean
-}
-
 export interface CourseDetail {
   course: Course
   knowledge_points: KnowledgePoint[]
-  content_blocks: ContentBlock[]
+}
+
+/** 章节学习状态：没有进度记录就是 not_started（不落库）。 */
+export type ChapterState = 'not_started' | 'in_progress' | 'completed'
+
+export interface ChapterProgress {
+  status: 'in_progress' | 'completed'
+}
+
+/** 章级知识点在学习中心目录里的形态：只含教学字段，不含编码/chunk 数/数据库 id 堆列。 */
+export interface ChapterCard {
+  kp_id: number
+  title: string
+  description: string
+  chapter_no: number
+  status: ChapterState
+  mastery: number | null
+}
+
+/** 继续学习的来源：续学 / 学习路径 / 薄弱复习 / 第一章 / 全部完成推荐复习。 */
+export type ContinueKind = 'resume' | 'path' | 'weak' | 'first' | 'all_done'
+
+export interface ContinueTarget {
+  kind: ContinueKind
+  kp_id: number
+  title: string
+  reason: string
+}
+
+export interface ReviewSuggestion {
+  kp_id: number
+  title: string
+  mastery: number
+}
+
+export interface PrerequisiteReminder {
+  kp_id: number
+  course_name: string
+  title: string
+  status: ChapterState
+}
+
+export interface LearningOverview {
+  course: Course
+  summary: {
+    total_chapters: number
+    completed: number
+    in_progress: number
+    not_started: number
+    progress_percent: number
+    mastered: number
+    weak: number
+    has_mastery_records: boolean
+  }
+  chapters: ChapterCard[]
+  mastery: MasteryRow[]
+  suggestions: {
+    continue: ContinueTarget | null
+    review: ReviewSuggestion[]
+    prerequisites: PrerequisiteReminder[]
+  }
+}
+
+/** 章节正文的一条知识内容（不含书籍信息、chunk id 堆列）。 */
+export interface ChapterSectionItem {
+  title: string
+  content: string
+}
+
+export interface ChapterResourceItem {
+  id: number
+  title: string
+  resource_type: string
+  degraded: boolean
+  scope: 'course' | 'chapter'
+}
+
+export interface ChapterQuizItem {
+  id: number
+  title: string
+  question_count: number
+  degraded: boolean
+}
+
+export interface ChapterAssetItem {
+  id: number
+  name: string
+  glb_path: string
+  manifest: Record<string, unknown>
+  hotspots: Hotspot[]
+}
+
+export interface ChapterNeighbor {
+  id: number
+  title: string
+}
+
+export interface ChapterDetail {
+  course: Course
+  chapter: {
+    id: number
+    title: string
+    description: string
+    chapter_no: number
+    status: ChapterState
+  }
+  progress: ChapterProgress | null
+  mastery: MasteryRow | null
+  sections: Record<string, ChapterSectionItem[]>
+  section_labels: Record<string, string>
+  section_order: string[]
+  resources: ChapterResourceItem[]
+  assets3d: ChapterAssetItem[]
+  quizzes: ChapterQuizItem[]
+  prerequisites: PrerequisiteReminder[]
+  neighbors: { previous: ChapterNeighbor | null; next: ChapterNeighbor | null }
 }
 
 export interface Citation {

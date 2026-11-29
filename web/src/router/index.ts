@@ -22,10 +22,25 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '课程' },
       },
       {
+        // 课程学习首页：学生视角的学习中心。维护能力在 /manage，两个入口分开。
         path: 'courses/:courseUuid',
         name: 'course-detail',
         component: () => import('@/views/CourseDetailView.vue'),
-        meta: { title: '课程详情' },
+        meta: { title: '课程学习' },
+      },
+      {
+        // 课程维护：仅课程负责人/管理员（守卫 + 后端 ensure_can_edit 双重校验）。
+        path: 'courses/:courseUuid/manage',
+        name: 'course-manage',
+        component: () => import('@/views/CourseManageView.vue'),
+        meta: { title: '课程维护', teacher: true },
+      },
+      {
+        // 章节学习工作区：课程下的章级知识点学习页。
+        path: 'courses/:courseUuid/chapters/:knowledgePointId',
+        name: 'chapter-learn',
+        component: () => import('@/views/KnowledgePointLearnView.vue'),
+        meta: { title: '章节学习' },
       },
       {
         path: 'courses/:courseUuid/knowledge',

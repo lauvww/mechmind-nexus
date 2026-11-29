@@ -1,6 +1,6 @@
-/** 课程 / 章级知识点 / 内容块接口。 */
+/** 课程 / 章级知识点接口。 */
 import { http } from './http'
-import type { ContentBlock, Course, CourseDetail, KnowledgePoint } from './types'
+import type { Course, CourseDetail, KnowledgePoint } from './types'
 
 export async function listCourses(params?: {
   status?: string
@@ -67,37 +67,4 @@ export async function updateKnowledgePoint(
 
 export async function deleteKnowledgePoint(pointId: number): Promise<void> {
   await http.delete(`/knowledge-points/${pointId}`)
-}
-
-export async function listBlocks(courseUuid: string, kpId?: number): Promise<ContentBlock[]> {
-  const { data } = await http.get<{ blocks: ContentBlock[] }>(`/courses/${courseUuid}/blocks`, {
-    params: kpId ? { kp_id: kpId } : undefined,
-  })
-  return data.blocks
-}
-
-export async function createBlock(
-  courseUuid: string,
-  payload: {
-    kp_id?: number | null
-    block_type: string
-    title?: string
-    payload?: Record<string, unknown>
-    order_index?: number
-  },
-): Promise<ContentBlock> {
-  const { data } = await http.post<ContentBlock>(`/courses/${courseUuid}/blocks`, payload)
-  return data
-}
-
-export async function updateBlock(
-  blockId: number,
-  payload: Partial<Pick<ContentBlock, 'title' | 'payload' | 'order_index' | 'visible'>>,
-): Promise<ContentBlock> {
-  const { data } = await http.patch<ContentBlock>(`/blocks/${blockId}`, payload)
-  return data
-}
-
-export async function deleteBlock(blockId: number): Promise<void> {
-  await http.delete(`/blocks/${blockId}`)
 }

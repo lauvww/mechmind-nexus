@@ -28,11 +28,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
+from app.core.deps import ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
 from app.core.sse import SSE_HEADERS, sse_stream
 from app.core.time import iso_utc
 from app.db import get_session
-from app.models import AgentRun, User
+from app.models import AgentRun, KnowledgePoint, User
+from app.models.course import PointStatus
 from app.models.profile import PROFILE_DIMENSIONS
 from app.services.agents import profile as profile_agent
 from app.services.agents import tutor as tutor_agent
@@ -51,9 +53,15 @@ PROFILE_EVENT_TIMEOUT_SECONDS = 8.0
 
 
 class AssistantAskRequest(BaseModel):
-    """学习助手提问。"""
+    """学习助手提问。
+
+    ``course_uuid`` / ``kp_id`` 是**检索加权提示**，不是检索范围：后端仍按
+    全库可见课程检索，只是把当前课程/章节的候选前置。字段可选，缺省即纯全局问答。
+    """
 
     question: str = Field(min_length=1, max_length=2000)
+    course_uuid: Optional[str] = Field(default=None, max_length=64)
+    kp_id: Optional[int] = Field(default=None, ge=1)
 
 
 def _profile_hint(session: Session, user_id: int) -> str:
@@ -65,11 +73,40 @@ def _profile_hint(session: Session, user_id: int) -> str:
 
 
 
+
+def _focus_kp_ids(
+    session: Session, user: User, course_uuid: Optional[str], kp_id: Optional[int]
+) -> set[int]:
+    """把可选的课程/章节上下文转成检索加权知识点集合。
+
+    课程不可见或章节不属于该课程时返回空集合：上下文只是提示，不能借此
+    枚举草稿课程，也不能把检索范围缩小成单课。
+    """
+    if not course_uuid:
+        return set()
+    course = get_course_or_404(session, course_uuid)
+    ensure_can_view(user, course)
+    if kp_id is not None:
+        point = session.get(KnowledgePoint, kp_id)
+        if point is None or point.course_id != course.id:
+            return set()
+        if point.status != PointStatus.PUBLISHED:
+            return set()
+        return {int(point.id)}
+    rows = session.exec(
+        select(KnowledgePoint).where(
+            KnowledgePoint.course_id == course.id,
+            KnowledgePoint.status == PointStatus.PUBLISHED,
+        )
+    ).all()
+    return {int(row.id) for row in rows if row.id is not None}
+
 async def _events(
     session: Session,
     *,
     user_id: int,
     question: str,
+    focus_kp_ids: Optional[set[int]] = None,
 ):
     """SSE 事件流：检索 → 回答 → 引用 → （后台画像）→ done。"""
     ctx = begin(
@@ -89,7 +126,7 @@ async def _events(
     try:
         timer = StepTimer()
         prepared = tutor_agent.prepare_context(
-            session, question=question, scope=GLOBAL_VISIBLE
+            session, question=question, scope=GLOBAL_VISIBLE, focus_kp_ids=focus_kp_ids
         )
         ctx.trace.emit_sync(
             "retrieval",
@@ -235,7 +272,12 @@ async def ask_stream(
     """
     return StreamingResponse(
         sse_stream(
-            _events(session, user_id=int(user.id), question=body.question)
+            _events(
+                session,
+                user_id=int(user.id),
+                question=body.question,
+                focus_kp_ids=_focus_kp_ids(session, user, body.course_uuid, body.kp_id),
+            )
         ),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
@@ -258,7 +300,10 @@ def ask(
     try:
         timer = StepTimer()
         prepared = tutor_agent.prepare_context(
-            session, question=body.question, scope=GLOBAL_VISIBLE
+            session,
+            question=body.question,
+            scope=GLOBAL_VISIBLE,
+            focus_kp_ids=_focus_kp_ids(session, user, body.course_uuid, body.kp_id),
         )
         ctx.trace.emit_sync(
             "retrieval",

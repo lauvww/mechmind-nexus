@@ -71,6 +71,23 @@
 - 运行记录有终态保护：`cancelled` 不覆盖已写入的 `succeeded/degraded/failed/refused`；
   进程启动时把遗留的 `running` 统一收尾为 `failed`（单进程部署，不存在仍在执行的线程）。
 
+## 4.1 课程学习中心
+
+- **课程页一分为三**：学习首页 `/courses/:uuid`、章节工作区
+  `/courses/:uuid/chapters/:kpId`、课程维护 `/courses/:uuid/manage`。学习视图不显示
+  知识点编码、chunk 数、数据库 id、发布状态与编辑删除；维护能力仅课程负责人/管理员，
+  后端仍逐请求校验。
+- **章节进度单独建表** `mm_knowledge_point_progress`，唯一约束 `(user_id, knowledge_point_id)`。
+  `not_started` 只是“无记录”的展示口径，不落库；首次进入写 `in_progress`，重复进入只更新
+  `last_accessed_at`，`completed` 只能由「完成本章」或完成学习路径中对应步骤写入，永不打回。
+- **进度与掌握度分开**：课程进度按真实章节记录计算；掌握度继续复用 `mm_mastery_record`
+  的 EMA，没有记录显示“暂无掌握度记录”，不默认 0，不因阅读完成认为掌握。
+- **学习建议只用真实数据**：续学按“最近未完成 → 当前学习路径下一步 → 薄弱章节 →
+  第一个未开始 → 全部完成推荐复习”；复习只来自 `attempts > 0` 且掌握度低于既有阈值；
+  前置知识只查 `mm_knowledge_point_relation` 的 `prerequisite`，不臆造关系。
+- **章节正文按关联分区**：core / supplementary / reference，与检索同一套
+  `published + approved` 口径；不显示书名、文件名，前端不渲染 chunk id 与数据库堆列。
+
 ## 5. 3D
 
 - **管线**：CAD（STEP/IGES/STL）→ GLB，实现在 `services/assets3d/converter.py`

@@ -170,26 +170,14 @@ def test_draft_course_hidden_from_student(client: TestClient, session: Session, 
     assert all(row["course_uuid"] != course.course_uuid for row in listing["courses"])
 
 
-def test_course_detail_returns_points_and_blocks(
+def test_course_detail_returns_points_without_blocks(
     client: TestClient, session: Session, teacher_headers, course, point
 ):
-    """课程详情直接返回章级知识点（没有独立章节层）与内容块。"""
-    block = client.post(
-        f"/api/courses/{course.course_uuid}/blocks",
-        json={
-            "kp_id": point.id,
-            "block_type": "markdown",
-            "title": "导学",
-            "payload": {"text": "# 导学"},
-        },
-        headers=teacher_headers,
-    )
-    assert block.status_code == 200
-
+    """课程详情直接返回章级知识点（没有独立章节层），不再返回内容块。"""
     detail = client.get(f"/api/courses/{course.course_uuid}", headers=teacher_headers).json()
     assert detail["course"]["course_uuid"] == course.course_uuid
     assert detail["knowledge_points"]
-    assert detail["content_blocks"]
+    assert "content_blocks" not in detail
     assert "chapters" not in detail
 
 

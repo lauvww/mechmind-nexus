@@ -93,6 +93,7 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     15: ("LLM 默认供应商唯一索引", []),
     16: ("用户邮箱大小写不敏感唯一索引", []),
     17: ("3D 目录同父级重名唯一索引", []),
+    18: ("章节学习进度表 mm_knowledge_point_progress", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -310,6 +311,68 @@ def _apply_unique_index_migration(conn, version: int, name: str) -> list[str]:
     return changed
 
 
+def _apply_progress_table_migration(conn, version: int, name: str) -> list[str]:
+    """建章节学习进度表（v18）。
+
+    ``SQLModel.metadata.create_all`` 会在应用启动时补建缺失的表，因此这一步对
+    新库是空操作；它的价值在于**不启动应用也能升级**：表结构与
+    ``app.models.progress.KnowledgePointProgress`` 保持一致，唯一索引保证
+    ``(user_id, knowledge_point_id)`` 一人一章一条记录。
+
+    表已存在时只补缺失的唯一索引，绝不清空已有学习记录。
+    """
+    changed: list[str] = []
+    table = conn.exec_driver_sql(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='mm_knowledge_point_progress'"
+    ).fetchone()
+    if table is None:
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE mm_knowledge_point_progress (
+                id INTEGER NOT NULL PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                knowledge_point_id INTEGER NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'in_progress',
+                first_accessed_at DATETIME NOT NULL,
+                last_accessed_at DATETIME NOT NULL,
+                completed_at DATETIME,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES mm_user (id) ON DELETE CASCADE,
+                FOREIGN KEY(knowledge_point_id) REFERENCES mm_knowledge_point (id) ON DELETE CASCADE
+            )
+            """
+        )
+        changed.append("create mm_knowledge_point_progress")
+    if not _has_unique_index(
+        conn, "mm_knowledge_point_progress", ["user_id", "knowledge_point_id"]
+    ):
+        # 有重复记录时不能建唯一索引：明确失败让人工合并，不悄悄丢学习记录
+        duplicates = conn.exec_driver_sql(
+            "SELECT user_id, knowledge_point_id, COUNT(*) AS n "
+            "FROM mm_knowledge_point_progress "
+            "GROUP BY user_id, knowledge_point_id HAVING n > 1 LIMIT 5"
+        ).fetchall()
+        if duplicates:
+            sample = "，".join(f"user={r[0]} kp={r[1]}×{r[2]}" for r in duplicates)
+            raise RuntimeError(f"存在重复的章节进度记录，无法建立唯一索引：{sample}")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX ux_mm_kp_progress_user_kp "
+            "ON mm_knowledge_point_progress(user_id, knowledge_point_id)"
+        )
+        changed.append("ux_mm_kp_progress_user_kp")
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_mm_kp_progress_user_status "
+        "ON mm_knowledge_point_progress(user_id, status)"
+    )
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_mm_kp_progress_kp "
+        "ON mm_knowledge_point_progress(knowledge_point_id)"
+    )
+    _record(conn, version, name)
+    return changed
+
+
 def apply_migrations() -> int:
     from app.db import engine
 
@@ -329,6 +392,8 @@ def apply_migrations() -> int:
             with engine.begin() as conn:
                 if version == 9:
                     changed = _apply_index_migration(conn, version, name)
+                elif version == 18:
+                    changed = _apply_progress_table_migration(conn, version, name)
                 elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:
