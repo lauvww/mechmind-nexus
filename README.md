@@ -17,27 +17,20 @@ mechmind-nexus/
 ## 快速开始
 
 ```bash
-# 依赖
-python3 -m venv .venv
-.venv/bin/pip install -r server/requirements.txt
-
-# 配置
+# 配置（宿主只需 Docker，Python 与 Node 都在镜像里）
 cp server/.env.example server/.env     # 填 JWT_SECRET 与管理员账号
+sudo chown -R 10001:10001 server/data  # 容器以 UID 10001 运行
 
-# 启动（推荐：Docker；镜像不含数据与模型，全部挂卷）
+# 启动 / 停止 / 日志
+docker compose up -d --build
+docker compose down
+docker compose logs -f api
+
+# 改完代码重建（依赖层有缓存，约 20 秒；构建内含前端类型检查）
 docker compose up -d --build
 
-# 或者不用 Docker（需要本机 .venv）
-bash scripts/ops/api.sh start
-
-# 停止 / 重启 / 状态 / 日志
-bash scripts/ops/api.sh stop
-bash scripts/ops/api.sh restart
-bash scripts/ops/api.sh status
-bash scripts/ops/api.sh logs
-
-# 前端开发（生产由后端托管 web/dist）
-cd web && npm install && npm run dev   # :5173
+# 测试
+docker compose run --rm --no-deps api python -m pytest -q
 ```
 
 访问 `http://127.0.0.1:8000`。管理员口令在 `server/.env` 的 `MECHMIND_ADMIN_PASSWORD`。

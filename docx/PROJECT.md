@@ -46,9 +46,9 @@
 
 ## 验证方式
 
-- 构建：`cd web && npm run build`；`cd server && ../.venv/bin/python -m pytest -q`
-- 测试：pytest 全量 + 关键链路真实 Chromium 验收
-- 运行：`bash scripts/ops/api.sh start|stop|restart|status|logs`；降级模式（无 Key）全流程可演
+- 构建：`docker compose up -d --build`（镜像内跑 vue-tsc + vite build）
+- 测试：`docker compose run --rm --no-deps api python -m pytest -q` + 关键链路真实 Chromium 验收
+- 运行：`docker compose up -d --build` / `docker compose down`；降级模式（无 Key）全流程可演
 
 ## 安全规则
 

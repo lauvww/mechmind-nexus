@@ -3,7 +3,9 @@
 #
 # 前置：
 #   1. 后端运行在 8000
-#   2. python server/tests/fixtures/mock_llm.py 8811 已启动
+#   2. 协议对端已启动，且服务容器能访问到它：
+#      docker compose exec -d api python tests/fixtures/mock_llm.py 8811
+#      （跑在 api 容器内，供应商 base_url 用 http://127.0.0.1:8811/v1 即可）
 #
 # 与 smoke.sh 的区别：smoke.sh 验证降级路径；本脚本验证
 # gateway 真的发出 HTTP 请求、解析 usage、写 TokenUsage、产出非降级内容。

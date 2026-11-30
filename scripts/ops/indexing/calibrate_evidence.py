@@ -17,8 +17,10 @@
 
 用法
 ----
-    .venv/bin/python scripts/ops/indexing/calibrate_evidence.py --db data/mechmind_dev.db
-    .venv/bin/python scripts/ops/indexing/calibrate_evidence.py --db data/mechmind_dev.db --scan
+    # 副本放在 server/data/ 下（挂载进容器），不要指向生产库
+    cp server/data/mechmind.db server/data/mechmind_dev.db
+    docker compose run --rm api python scripts/ops/indexing/calibrate_evidence.py --db data/mechmind_dev.db
+    docker compose run --rm api python scripts/ops/indexing/calibrate_evidence.py --db data/mechmind_dev.db --scan
 """
 
 from __future__ import annotations

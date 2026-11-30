@@ -7,8 +7,8 @@
 
 用法
 ----
-    .venv/bin/python scripts/ops/database/prune_orphan_chunks.py            # 只看数量
-    .venv/bin/python scripts/ops/database/prune_orphan_chunks.py --apply    # 真正删除
+    docker compose run --rm api python scripts/ops/database/prune_orphan_chunks.py          # 只看数量
+    docker compose run --rm api python scripts/ops/database/prune_orphan_chunks.py --apply  # 真正删除
 
 默认读写 ``MECHMIND_DB_PATH``；可用 ``--db`` 指向副本。
 """

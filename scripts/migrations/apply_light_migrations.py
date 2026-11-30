@@ -13,8 +13,8 @@ Alembic（保持零额外依赖），因此历史结构变更集中在这里：
 
 应用启动**不再**隐式执行本脚本。升级已有数据库时先备份，再显式运行：
 
-    .venv/bin/python scripts/migrations/apply_light_migrations.py --status
-    .venv/bin/python scripts/migrations/apply_light_migrations.py
+    docker compose run --rm api python scripts/migrations/apply_light_migrations.py --status
+    docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 
 全新数据库的唯一索引由模型 ``app/models/user.py`` 里的 ``Index`` 随
 ``create_all`` 建立，不依赖本脚本。

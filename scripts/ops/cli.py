@@ -2,7 +2,7 @@
 
 用法（项目根）::
 
-    .venv/bin/python scripts/ops/cli.py <命令> [参数]
+    docker compose run --rm api python scripts/ops/cli.py <命令> [参数]
 
 命令：
     model-fetch     下载 / 校验本地向量模型（装机器、模型文件缺失时）

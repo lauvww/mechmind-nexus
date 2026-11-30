@@ -4,14 +4,15 @@
 用法
 ----
     # 只看计划与数量对账，不写库（默认）
-    ../.venv/bin/python scripts/migrate_knowledge_v2.py --dry-run
+    docker compose run --rm api python scripts/migrations/migrate_knowledge_v2.py --dry-run
 
     # 真正执行（先自动备份到 /tmp，项目目录不留备份）
-    ../.venv/bin/python scripts/migrate_knowledge_v2.py --apply
+    docker compose run --rm api python scripts/migrations/migrate_knowledge_v2.py --apply
 
     # 在副本上演练（推荐：先 --apply 到副本，验证通过再对主库执行）
-    cp server/data/mechmind.db /tmp/opencode/kb_refactor/rehearsal.db
-    ../.venv/bin/python scripts/migrate_knowledge_v2.py --db /tmp/opencode/kb_refactor/rehearsal.db --apply
+    cp server/data/mechmind.db server/data/rehearsal.db
+    docker compose run --rm api python scripts/migrations/migrate_knowledge_v2.py \
+        --db data/rehearsal.db --apply
 
 迁移内容
 --------

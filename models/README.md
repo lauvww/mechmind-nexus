@@ -38,16 +38,16 @@ models/granite-embedding-97m-multilingual-r2/
 
 ```bash
 # 下载 + sha256 校验（已存在则跳过）
-.venv/bin/python scripts/ops/cli.py model-fetch
+docker compose run --rm api python scripts/ops/cli.py model-fetch
 
 # 只校验
-.venv/bin/python scripts/ops/cli.py model-fetch --check
+docker compose run --rm api python scripts/ops/cli.py model-fetch --check
 
 # 全库建索引（可中断续跑）
-.venv/bin/python scripts/ops/cli.py index-build --all
+docker compose run --rm api python scripts/ops/cli.py index-build --all
 
 # 只看状态
-.venv/bin/python scripts/ops/cli.py index-status
+docker compose run --rm api python scripts/ops/cli.py index-status
 ```
 
 向量写在 `mm_chunk_vector` 表（`vector` 为 float32 BLOB，1,536 B/块）。换模型后按 `model_name + model_version` 区分，旧向量不参与余弦——**不同模型的向量不能混算**。
