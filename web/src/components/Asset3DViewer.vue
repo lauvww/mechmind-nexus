@@ -52,6 +52,24 @@ const parts = ref<string[]>([])
 /** el-tree 需要带 key 的对象数组；这里只是把节点名包一层，没有层级 */
 const partRows = computed(() => parts.value.map((name) => ({ name })))
 const activeNode = ref('')
+/** 画布上点中零件时的小气泡（相对画布左上角） */
+const pickBubble = ref<{ name: string; label: string; x: number; y: number } | null>(null)
+let pickTimer: number | undefined
+
+function showPick(payload: { name: string; label: string; x: number; y: number } | null): void {
+  if (pickTimer) window.clearTimeout(pickTimer)
+  if (!payload) {
+    pickBubble.value = null
+    activeNode.value = ''
+    return
+  }
+  pickBubble.value = payload
+  activeNode.value = payload.name
+  // 4 秒后自动收起：气泡是"点一下看看这是什么"，不该常驻挡住模型
+  pickTimer = window.setTimeout(() => {
+    pickBubble.value = null
+  }, 4000)
+}
 
 const explode = ref(0)
 const playing = ref(false)
@@ -112,6 +130,7 @@ async function ensureViewer(): Promise<AssemblyViewer | null> {
           onSelection: (name) => {
             activeNode.value = name
           },
+          onPick: showPick,
         })
         viewer.value = instance
         return instance
@@ -148,6 +167,7 @@ async function load(): Promise<void> {
   explode.value = 0
   playing.value = false
   activeNode.value = ''
+  pickBubble.value = null
   assemblyDone.value = 0
   assemblyTotal.value = 0
 
@@ -422,6 +442,7 @@ onBeforeUnmount(() => {
   componentDisposed = true
   loadSeq += 1
   if (driverAngleTimer) window.clearInterval(driverAngleTimer)
+  if (pickTimer) window.clearTimeout(pickTimer)
   viewer.value?.dispose()
   viewer.value = null
 })
@@ -522,6 +543,16 @@ onBeforeUnmount(() => {
       </div>
     </aside>
 
+      <transition name="pick-fade">
+        <div
+          v-if="pickBubble"
+          class="pick-bubble"
+          :style="{ left: `${pickBubble.x}px`, top: `${pickBubble.y}px` }"
+        >
+          {{ pickBubble.label }}
+        </div>
+      </transition>
+
       <div v-if="status === 'loading'" class="center-hint">
         <el-icon class="is-loading"><Loading /></el-icon>
         <span>正在加载模型…</span>
@@ -567,6 +598,48 @@ onBeforeUnmount(() => {
 
 .canvas-wrap :deep(canvas) {
   display: block;
+}
+
+/* 点选零件的小气泡：贴在鼠标点击处上方，带一个向下的小尖角 */
+.pick-bubble {
+  position: absolute;
+  z-index: 6;
+  transform: translate(-50%, calc(-100% - 12px));
+  max-width: 260px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(17, 24, 39, 0.92);
+  color: #f8fafc;
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.28);
+}
+
+.pick-bubble::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  transform: translateX(-50%) rotate(45deg);
+  background: rgba(17, 24, 39, 0.92);
+  border-radius: 1px;
+}
+
+.pick-fade-enter-active,
+.pick-fade-leave-active {
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.pick-fade-enter-from,
+.pick-fade-leave-to {
+  opacity: 0;
+  transform: translate(-50%, calc(-100% - 6px));
 }
 
 .center-hint {

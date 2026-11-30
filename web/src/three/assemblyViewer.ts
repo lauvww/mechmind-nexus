@@ -14,6 +14,7 @@
  */
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import {
   axisVector,
   type AssemblyManifest,
@@ -94,10 +95,15 @@ interface MotionState {
 export interface ViewerOptions {
   onStatus?: (text: string, kind: 'info' | 'warn' | 'error') => void
   onSelection?: (name: string, label: string) => void
+  /**
+   * 画布上点中零件：回调带零件名、显示名和**相对画布的点击位置**（px），
+   * 由 Vue 层在鼠标旁弹出小气泡；点空白处回调 null。
+   */
+  onPick?: (payload: { name: string; label: string; x: number; y: number } | null) => void
 }
 
 /** 统一金属色调（无贴图材质用）：中性钢灰，避免不同 CAD 的色差 */
-const UNIFIED_METAL_COLOR = 0x9aa3ad
+const UNIFIED_METAL_COLOR = 0xaab2bc
 
 const HIGHLIGHT_COLOR = new THREE.Color(0x2f6bff)
 const DEFAULT_EXPLODE_DISTANCE = 0.55
@@ -189,6 +195,13 @@ export class AssemblyViewer {
   } | null = null
 
   private resizeObserver: ResizeObserver | null = null
+  private readonly pmrem: THREE.PMREMGenerator
+  private readonly envTexture: THREE.Texture
+
+  /** 点击拾取：只有"按下到抬起几乎没移动"才算点选，避免拖动旋转时误弹气泡 */
+  private readonly raycaster = new THREE.Raycaster()
+  private readonly pointerNdc = new THREE.Vector2()
+  private pointerDown: { x: number; y: number } | null = null
 
   constructor(host: HTMLElement, options: ViewerOptions = {}) {
     this.host = host
@@ -209,20 +222,36 @@ export class AssemblyViewer {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     this.renderer.setSize(this.size.width, this.size.height)
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    // 金属材质必须有环境反射，否则 metalness 高的表面只剩黑色（旧版就是这样：
+    // 0.85 金属度 + 场景里没有任何 environment → 整机发黑）。
+    // ACES 色调映射把高光压进可显示范围，避免反射处过曝成纯白块。
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 0.92
     host.appendChild(this.renderer.domElement)
+
+    // 程序化室内环境（不加载 HDR 文件）：给 PBR 金属一个可信的反射来源
+    this.pmrem = new THREE.PMREMGenerator(this.renderer)
+    this.envTexture = this.pmrem.fromScene(new RoomEnvironment(), 0.04).texture
+    this.scene.environment = this.envTexture
+    this.scene.environmentIntensity = 0.7
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.08
     this.controls.target.set(0, 0, 0)
 
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x445066, 1.5))
-    const key = new THREE.DirectionalLight(0xffffff, 2.1)
+    // 环境贴图已提供大部分漫反射与反射；灯光只负责方向感与轮廓，
+    // 强度比"无环境"时低一档，否则金属表面会过曝成白片。
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x556070, 0.75))
+    const key = new THREE.DirectionalLight(0xffffff, 1.15)
     key.position.set(4, 7, 5)
     this.scene.add(key)
-    const fill = new THREE.DirectionalLight(0xdde6ff, 0.7)
+    const fill = new THREE.DirectionalLight(0xdde6ff, 0.45)
     fill.position.set(-5, 2, -4)
     this.scene.add(fill)
+    const rim = new THREE.DirectionalLight(0xffffff, 0.35)
+    rim.position.set(-2, 4, -6)
+    this.scene.add(rim)
 
     this.grid = new THREE.GridHelper(10, 20, 0xd1d5db, 0xe5e7eb)
     this.grid.position.y = -0.5
@@ -231,7 +260,78 @@ export class AssemblyViewer {
     this.resizeObserver = new ResizeObserver(() => this.resize())
     this.resizeObserver.observe(host)
 
+    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown)
+    this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp)
+
     this.loop()
+  }
+
+  // ------------------------------------------------------------------
+  // 点击拾取（零件名气泡）
+  // ------------------------------------------------------------------
+
+  private readonly handlePointerDown = (event: PointerEvent): void => {
+    if (event.button !== 0) return
+    this.pointerDown = { x: event.clientX, y: event.clientY }
+  }
+
+  /**
+   * 松开鼠标时拾取零件。
+   *
+   * 位移超过 6px 视为拖动旋转/平移，不弹气泡——否则每次转视角都会误触。
+   * 命中空白则清掉高亮并通知上层收起气泡。
+   */
+  private readonly handlePointerUp = (event: PointerEvent): void => {
+    const start = this.pointerDown
+    this.pointerDown = null
+    if (event.button !== 0 || !start) return
+    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6) return
+    if (!this.root) return
+
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    if (!rect.width || !rect.height) return
+    const x = event.clientX - rect.left
+    const y = event.clientY - rect.top
+    this.pointerNdc.set((x / rect.width) * 2 - 1, -(y / rect.height) * 2 + 1)
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera)
+
+    const hit = this.raycaster
+      .intersectObject(this.root, true)
+      .find((item) => {
+        const mesh = item.object as THREE.Mesh
+        return Boolean(mesh.isMesh && mesh.visible && mesh.material)
+      })
+    if (!hit) {
+      this.highlight(null)
+      this.options.onPick?.(null)
+      return
+    }
+    const part = this.resolvePart(hit.object)
+    if (!part) {
+      this.options.onPick?.(null)
+      return
+    }
+    this.highlight(part)
+    const label = this.manifest?.nodes?.[part]?.label || part
+    this.options.onPick?.({ name: part, label, x, y })
+  }
+
+  /**
+   * 命中的网格 → 零件级节点名。
+   *
+   * 优先取 manifest 声明名（零件清单与高亮都用它），其次是爆炸单元名；
+   * 都没有时退回最近的具名祖先，避免点到没进清单的网格就没有反馈。
+   */
+  private resolvePart(object: THREE.Object3D): string | null {
+    const declared = this.manifest?.nodes ?? {}
+    let node: THREE.Object3D | null = object
+    let fallback: string | null = null
+    while (node && node !== this.root) {
+      if (node.name && (declared[node.name] || this.units.has(node.name))) return node.name
+      if (!fallback && node.name && !HELPER_NAME.test(node.name)) fallback = node.name
+      node = node.parent
+    }
+    return fallback
   }
 
   // ------------------------------------------------------------------
@@ -630,8 +730,10 @@ export class AssemblyViewer {
         originals.add(material)
         const standard = material.clone() as THREE.MeshStandardMaterial
         if (!standard.isMeshStandardMaterial) return standard
-        standard.metalness = 0.85
-        standard.roughness = 0.38
+        // 有环境贴图后 0.72 / 0.3 更接近"机加工铝件"：金属度太高会把暗部压死，
+        // 粗糙度太低则只剩一个刺眼高光点。
+        standard.metalness = 0.72
+        standard.roughness = 0.3
         if (!hasUv) {
           // 无 UV 时所有贴图采样都会落到同一颗 texel；把这些贴图槽清空，
           // 并把“只被这个原始材质引用”的贴图记下来，换完材质后统一释放。
@@ -1500,7 +1602,7 @@ export class AssemblyViewer {
           intensity: standard.emissiveIntensity,
         })
         standard.emissive.copy(HIGHLIGHT_COLOR)
-        standard.emissiveIntensity = 0.45
+        standard.emissiveIntensity = 0.55
       }
     })
     this.sceneHighlighted = name
@@ -1744,8 +1846,13 @@ export class AssemblyViewer {
   dispose(): void {
     this.disposed = true
     cancelAnimationFrame(this.frameId)
+    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown)
+    this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp)
     this.resizeObserver?.disconnect()
     this.resizeObserver = null
+    this.scene.environment = null
+    this.envTexture.dispose()
+    this.pmrem.dispose()
     this.disposeModel()
     this.controls.dispose()
     this.grid.geometry.dispose()

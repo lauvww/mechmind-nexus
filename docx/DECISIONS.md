@@ -115,8 +115,12 @@
   `scripts/dev/assets3d/merge_glb_parts.py` 合并，否则求解器会把一个刚体当成两个构件。
 - 回转件节点原点必须落在自身回转轴上（`scripts/dev/assets3d/rebase_glb_origins.py`），
   否则零件绕错误中心甩。
-- 单模型 ≤5 MB；材质统一钢灰金属（`metalness 0.85 / roughness 0.38`）。几何没有 UV 却带
-  贴图时先清贴图，否则采样点恒为 (0,0)，模型全黑。
+- 单模型 ≤5 MB；材质统一钢灰金属（`metalness 0.72 / roughness 0.3`）。**必须有环境反射**：
+  场景用 `RoomEnvironment` + `PMREMGenerator` 生成程序化环境贴图（不加载 HDR 文件），
+  渲染器开 ACES 色调映射。金属度高的表面没有 environment 时只剩黑色——旧版就是这样整机发黑。
+  几何没有 UV 却带贴图时先清贴图，否则采样点恒为 (0,0)，模型全黑。
+- **点击拾取**：画布上单击（位移 ≤6px，拖动旋转不算）射线拾取零件，弹名称气泡 4 秒后自动收起；
+  同时高亮该零件并同步零件清单的选中行。空白处单击收起气泡并清除高亮。
 - **坐标**：GLB 内最大边归一到 1.0；`dimensions_mm` 是原始毫米尺寸，用于运动学换算与核对。
   节点位姿以根节点坐标系为准（`getWorldPosition` → `root.worldToLocal`）。
 - **manifest**：`assets3d/manifests/<中文模型名>.json`，只保留 `dimensions_mm`、`nodes`、
