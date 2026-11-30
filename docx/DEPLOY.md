@@ -96,6 +96,7 @@ npm run build      # 产出 web/dist，由 FastAPI 托管
 .venv/bin/python scripts/ops/cli.py model-fetch --check
 
 # 增量补建（按 content_hash 跳过未变内容）
+# --threads 默认 8：批量建索引才用多线程；服务进程默认 1（见「运行参数」）
 .venv/bin/python scripts/ops/cli.py index-build --all
 
 # 全量重建（语料大改或换模型后）
@@ -107,6 +108,17 @@ npm run build      # 产出 web/dist，由 FastAPI 托管
 
 当前 21,523 条内容。本机实测空载约 20 块/秒，与 MinerU 等重任务并发时约 3 块/秒，
 全量重建约 10–70 分钟。`mm_chunk_vector` 为空时检索退回 BM25，日志有 `向量检索不可用`。
+
+### 运行参数（影响内存与 CPU）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `MECHMIND_EMBEDDING_THREADS` | 1 | 服务进程 ONNX 线程。单条查询用多线程更慢且空闲自旋，别调大；建索引用 `index-build --threads 8` |
+| `OPENBLAS_NUM_THREADS` / `OMP_NUM_THREADS` | 1（`api.sh` 已设） | 向量矩阵乘只有 9,844×384 量级，开满核全是同步开销。用 systemd/容器部署时也要显式设成 1 |
+
+内存：一片课程范围的 BM25 索引约 **80 KB/条**（机械设计 9,844 条 ≈ 1.3 GB），
+进程缓存最多保留 16 个范围。全库范围（学习助手）约 2.2 GB。**按单进程预算至少 4 GB 内存**；
+并发首次访问同一门课不会重复构建（每个范围一把构建锁），但不同课程会各自占一份。
 
 阈值（`services/knowledge/evidence.py` 的 `THRESHOLDS`）在当前语料上标定，**语料显著
 变化后必须重跑**：

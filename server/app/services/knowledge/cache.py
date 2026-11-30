@@ -9,13 +9,29 @@ BM25 索引与向量矩阵是两份独立缓存，但它们的可见性都来自
 
 from __future__ import annotations
 
+from typing import Iterable
 
-def invalidate_retrieval() -> None:
-    """清空 BM25 与向量矩阵缓存。"""
+
+def invalidate_retrieval(
+    course_uuids: Iterable[str] | None = None,
+    *,
+    affects_global: bool = True,
+) -> None:
+    """清空与这些课程相关的检索缓存。
+
+    - ``course_uuids is None``：全清。用于索引重建、批量导入、库结构变化这类
+      "说不清影响了谁"的场景；
+    - 给出集合：只清这些课程的课程范围、全部知识点范围，以及（默认）全库范围。
+      这样教师改一门课的资料，不会把其它课程的索引一起打掉——以前是全清，
+      改一份资料等于让所有课程的下一次检索都重新冷启动。
+
+    ``affects_global=False`` 只用于"这次改动不会进入全库可见集合"的场景，
+    例如给草稿课程导入备课资料：``scope_links`` 的全库范围只含已发布课程。
+    """
     from app.services.knowledge import retrieval, vector_index
 
-    retrieval.invalidate_cache()
-    vector_index.invalidate_cache()
+    retrieval.invalidate_cache(course_uuids, affects_global=affects_global)
+    vector_index.invalidate_cache(course_uuids, affects_global=affects_global)
 
 
 __all__ = ["invalidate_retrieval"]

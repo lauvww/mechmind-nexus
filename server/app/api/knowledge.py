@@ -35,6 +35,7 @@ from app.models import (
     ChunkKnowledgePoint,
     ChunkVector,
     Course,
+    CourseStatus,
     KnowledgeChunk,
     KnowledgePoint,
     User,
@@ -198,7 +199,7 @@ def rebuild_index(
     ensure_can_edit(user, course)
 
     state = ingestion.course_index_state(session, course.course_uuid)
-    invalidate_retrieval()
+    invalidate_retrieval([course.course_uuid])
 
     from app.services.knowledge import embedding
 
@@ -400,7 +401,11 @@ def _store_chunks(
     # BM25 是进程内索引，内容落库即生效：清缓存后下一次检索自然重建。
     # 向量由 scripts/ops/cli.py index-build 独立增量构建；这里一并清掉
     # 向量矩阵缓存，避免旧矩阵与新内容混用。
-    invalidate_retrieval()
+    # 草稿课的资料不进全库可见范围，别为一次备课把全库索引打掉。
+    invalidate_retrieval(
+        [course.course_uuid],
+        affects_global=course.status == CourseStatus.PUBLISHED,
+    )
 
     rows = session.exec(
         select(KnowledgeChunk).where(KnowledgeChunk.id.in_(result["chunk_ids"]))  # type: ignore[attr-defined]
@@ -630,8 +635,13 @@ def update_chunk(
     session.add(row)
     session.commit()
     session.refresh(row)
-    invalidate_retrieval()
     fresh_links = _links_for(session, [chunk_id]).get(chunk_id, [])
+    # 改挂知识点会同时影响旧关联与新关联所在的课程
+    affected_points = {item["kp_id"] for item in links} | {
+        item["kp_id"] for item in fresh_links
+    }
+    affected_courses, published = scope.course_uuids_of_points(session, affected_points)
+    invalidate_retrieval(affected_courses, affects_global=published)
     return {
         **chunk_payload(row, [item["kp_id"] for item in fresh_links]),
         "reindex_required": True,
@@ -704,6 +714,9 @@ def delete_chunk(
         raise HTTPException(status_code=404, detail="知识内容不存在")
     links = _links_for(session, [chunk_id]).get(chunk_id, [])
     _ensure_can_edit_links(session, links, user)
+    affected_courses, published = scope.course_uuids_of_points(
+        session, [item["kp_id"] for item in links]
+    )
 
     # 向量与正文同一事务：先删向量再删正文，任一步失败整体回滚，
     # 不会出现“正文还在、向量已删”的半状态。
@@ -712,7 +725,7 @@ def delete_chunk(
     )
     session.delete(row)
     session.commit()
-    invalidate_retrieval()
+    invalidate_retrieval(affected_courses, affects_global=published)
     return {"deleted": chunk_id}
 
 

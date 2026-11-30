@@ -22,6 +22,8 @@ from sqlmodel import Session, delete, select
 
 from app.models import (
     ChunkKnowledgePoint,
+    Course,
+    CourseStatus,
     KnowledgeChunk,
     KnowledgeIndex,
     KnowledgePoint,
@@ -353,7 +355,8 @@ def create_chunk(
         session.refresh(row)
     # 单条写入要立即可检索；批量导入传 invalidate=False，结束后统一失效一次。
     if invalidate:
-        invalidate_retrieval()
+        affected_courses, published = scope_mod.course_uuids_of_points(session, kp_ids)
+        invalidate_retrieval(affected_courses, affects_global=published)
     return row, True
 
 
@@ -430,7 +433,11 @@ def import_text(
             reused_count += 1
     if commit:
         session.commit()
-    invalidate_retrieval()
+    published = (
+        session.exec(select(Course.status).where(Course.course_uuid == course_uuid)).first()
+        == CourseStatus.PUBLISHED
+    )
+    invalidate_retrieval([course_uuid], affects_global=published)
     return {
         "course_uuid": course_uuid,
         "chunks": len(pieces),

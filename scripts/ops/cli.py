@@ -43,6 +43,12 @@ def _cmd_index_build(argv: list[str]) -> int:
     group.add_argument("--course", metavar="UUID", help="只处理某门课")
     parser.add_argument("--rebuild", action="store_true", help="忽略已有向量全部重算")
     parser.add_argument("--batch", type=int, default=None, help="编码批大小（默认取配置）")
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=8,
+        help="编码线程数（默认 8；服务进程默认 1，批量建索引时才用多线程）",
+    )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -58,6 +64,9 @@ def _cmd_index_build(argv: list[str]) -> int:
     from app.services.knowledge import embedding, retrieval, vector_index
 
     init_db(seed_admin=False)
+    # 服务进程为了省 CPU 用 1 个线程；批量建索引是独立进程，这里显式调高。
+    # 必须在第一次 encode 之前设置：LocalEmbedder 是进程内单例。
+    settings.embedding_threads = max(1, int(args.threads))
     if not embedding.available():
         print(
             f"模型文件缺失：{settings.embedding_path}\n"

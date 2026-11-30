@@ -240,18 +240,75 @@ class _CachedIndex:
 
 _cache: dict[str, _CachedIndex] = {}
 _cache_lock = threading.Lock()
-# 全局版本号：任何写入分块的地方都会自增，从而让所有缓存失效
+# 全量失效时自增，让所有已缓存索引一次性过期
 _global_version = 0
 # 章节学习会按知识点制造大量 scope；无界缓存会累积数百 MB，保留最近 16 个
 _MAX_CACHED_SCOPES = 16
+# 每个范围一把构建锁（单飞）：冷启动时同一范围只让一个线程去建，其余线程等结果。
+# 没有它，10 个用户同时点开一门冷课会各建一份 9,844 条的索引（每份约 1.3 GB），
+# 直接把进程撑爆——这是单进程部署下最现实的 OOM 入口。
+_build_locks: dict[str, threading.Lock] = {}
+_build_locks_guard = threading.Lock()
 
 
-def invalidate_cache() -> None:
-    """使全部 BM25 缓存失效（新建/删除内容后调用）。"""
-    global _global_version
+def _build_lock(key: str) -> threading.Lock:
+    with _build_locks_guard:
+        lock = _build_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _build_locks[key] = lock
+        return lock
+
+
+def _cached_index(key: str) -> Optional["_CachedIndex"]:
+    """取缓存；版本不一致视为未命中。"""
     with _cache_lock:
-        _global_version += 1
-        _cache.clear()
+        cached = _cache.get(key)
+        if cached is not None and cached.version == str(_global_version):
+            return cached
+        return None
+
+
+def _split_key(key: str) -> tuple[str, str]:
+    """缓存键 → (范围类型, 课程 uuid)。``global`` 没有 uuid。"""
+    kind, _, rest = key.partition(":")
+    return kind, rest.split(":", 1)[0]
+
+
+def invalidate_cache(
+    course_uuids: Iterable[str] | None = None,
+    *,
+    affects_global: bool = True,
+) -> None:
+    """让 BM25 缓存失效。
+
+    ``course_uuids is None``：全清（索引重建、批量导入、库结构变化）。
+    给出集合时只清受影响的键：
+
+    - ``global``：任何**已发布**课程的内容变化都会改变全库可见集合，必须清；
+      给草稿课备课导入时传 ``affects_global=False``，别为一次备课把全库索引打掉；
+    - ``course:{uuid}`` / ``course:{uuid}:{ids}``：只清这些课程；
+    - ``knowledge_point:*``：一律清。知识点范围按关联关系扩展、可能跨课程，
+      逐个判断不划算，而它们比整门课的索引小得多。
+    """
+    global _global_version
+    if course_uuids is None:
+        with _cache_lock:
+            _global_version += 1
+            _cache.clear()
+        return
+
+    uuids = {str(uuid) for uuid in course_uuids}
+    with _cache_lock:
+        for key in list(_cache):
+            kind, uuid = _split_key(key)
+            if kind == scope_mod.SCOPE_GLOBAL:
+                if affects_global:
+                    _cache.pop(key, None)
+            elif kind == scope_mod.SCOPE_POINT:
+                _cache.pop(key, None)
+            elif uuid in uuids:
+                _cache.pop(key, None)
 
 
 def load_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
@@ -259,13 +316,32 @@ def load_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
 
     可见集合一律由 :func:`app.services.knowledge.scope.scope_links` 给出：内容本身没有
     课程字段，课程边界来自"内容 → 知识点 → 课程"的关联。
+
+    构建走单飞锁：同一范围同一时刻只有一个线程在库里读正文并建倒排，其余线程
+    等它建完后直接复用。冷启动本身仍要 5–8 秒（见 ``_build_index``），但不会再
+    出现"并发访问把内存撑爆"。
     """
     key = scope.cache_key
-    with _cache_lock:
-        cached = _cache.get(key)
-        if cached is not None and cached.version == str(_global_version):
-            return cached
+    cached = _cached_index(key)
+    if cached is not None:
+        return cached
 
+    with _build_lock(key):
+        # 双检：等锁期间可能已经有别的线程建好了同一份索引
+        cached = _cached_index(key)
+        if cached is not None:
+            return cached
+        index = _build_index(session, scope)
+        with _cache_lock:
+            _cache[key] = index
+            while len(_cache) > _MAX_CACHED_SCOPES:
+                _cache.pop(next(iter(_cache)))
+        return index
+
+
+def _build_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
+    """从库里读范围内正文并构建 BM25 倒排（冷启动路径，调用方已持有构建锁）。"""
+    version = str(_global_version)
     links = scope_mod.scope_links(session, scope)
     # chunk_id → (kp_id, relation_type, course_id, course_uuid, course_name)
     by_chunk: dict[int, list[tuple]] = {}
@@ -324,15 +400,11 @@ def load_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
         doc_freq.update(set(terms))
 
     index = _CachedIndex(
-        version=str(_global_version),
+        version=version,
         chunks=snapshots,
         bm25=bm25,
         doc_freq=dict(doc_freq),
     )
-    with _cache_lock:
-        _cache[key] = index
-        while len(_cache) > _MAX_CACHED_SCOPES:
-            _cache.pop(next(iter(_cache)))
     return index
 
 

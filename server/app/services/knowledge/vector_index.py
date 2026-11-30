@@ -62,14 +62,53 @@ _version = 0
 # 章节学习会按知识点制造大量 scope（165 章），无界缓存会累积数百 MB；
 # 上限只保留最近使用的 16 个范围。
 _MAX_CACHED_SCOPES = 16
+# 每个范围一把构建锁（单飞），与 retrieval 同一思路：避免并发首次访问
+# 各自从库里读一遍同一批向量。
+_build_locks: dict[str, threading.Lock] = {}
+_build_locks_guard = threading.Lock()
 
 
-def invalidate_cache() -> None:
-    """使全部向量矩阵缓存失效（写向量/删分块后调用）。"""
+def _build_lock(key: str) -> threading.Lock:
+    with _build_locks_guard:
+        lock = _build_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _build_locks[key] = lock
+        return lock
+
+
+def _split_key(key: str) -> tuple[str, str]:
+    """缓存键 → (范围类型, 课程 uuid)。``global`` 没有 uuid。"""
+    kind, _, rest = key.partition(":")
+    return kind, rest.split(":", 1)[0]
+
+
+def invalidate_cache(
+    course_uuids: Iterable[str] | None = None,
+    *,
+    affects_global: bool = True,
+) -> None:
+    """使向量矩阵缓存失效（写向量/删分块后调用）。
+
+    参数语义与 :func:`app.services.knowledge.retrieval.invalidate_cache` 一致：
+    不给集合时全清，给出集合时只清这些课程（以及可选的 global）与全部知识点范围。
+    """
     global _version
     with _cache_lock:
         _version += 1
-        _cache.clear()
+        if course_uuids is None:
+            _cache.clear()
+            return
+        uuids = {str(uuid) for uuid in course_uuids}
+        for key in list(_cache):
+            kind, uuid = _split_key(key)
+            if kind == scope_mod.SCOPE_GLOBAL:
+                if affects_global:
+                    _cache.pop(key, None)
+            elif kind == scope_mod.SCOPE_POINT:
+                _cache.pop(key, None)
+            elif uuid in uuids:
+                _cache.pop(key, None)
 
 
 def _trim_cache_locked() -> None:
@@ -448,18 +487,29 @@ def load_matrix(session: Session, scope) -> _VectorMatrix:
     if cached is not None:
         return cached
 
+    with _build_lock(key):
+        # 双检：等锁期间可能已经有别的线程装好了同一片矩阵
+        with _cache_lock:
+            cached = _cache.get(key)
+        if cached is not None:
+            return cached
+        snap = _build_matrix(session, scope)
+        with _cache_lock:
+            _cache[key] = snap
+            _trim_cache_locked()
+        return snap
+
+
+def _build_matrix(session: Session, scope) -> _VectorMatrix:
+    """从库里读一片范围的向量（冷启动路径，调用方已持有构建锁）。"""
     chunk_ids = scope_mod.visible_chunk_ids(session, scope) or set()
     if not chunk_ids:
-        snap = _VectorMatrix(
+        return _VectorMatrix(
             chunk_ids=np.zeros((0,), dtype=np.int64),
             matrix=np.zeros((0, embedding.EMBEDDING_DIM), dtype=np.float32),
             dim=embedding.EMBEDDING_DIM,
             model=embedding.MODEL_NAME,
         )
-        with _cache_lock:
-            _cache[key] = snap
-            _trim_cache_locked()
-        return snap
 
     # SQLite 变量上限 32766：分批取，避免全库 29k+ 块时 IN 直接失败
     ids = sorted(chunk_ids)
@@ -501,9 +551,6 @@ def load_matrix(session: Session, scope) -> _VectorMatrix:
             model=embedding.MODEL_NAME,
         )
 
-    with _cache_lock:
-        _cache[key] = snap
-        _trim_cache_locked()
     return snap
 
 

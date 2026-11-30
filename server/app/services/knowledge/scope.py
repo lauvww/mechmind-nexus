@@ -222,6 +222,29 @@ def visible_chunk_ids(session: Session, scope: RetrievalScope) -> Optional[set[i
     return {int(row[0]) for row in scope_links(session, scope)}
 
 
+def course_uuids_of_points(
+    session: Session, kp_ids: Iterable[int]
+) -> tuple[set[str], bool]:
+    """这些知识点所属课程的 uuid，以及其中是否含已发布课程。
+
+    缓存失效用：一条内容可能同时挂在多门课的知识点下（生产库有 1,220 条跨课程
+    复用），改它必须让所有相关课程的索引失效；而只有已发布课程的内容会进入
+    全库可见范围，草稿课的内容改动不该把全库索引打掉。
+    """
+    ids = {int(kp) for kp in kp_ids}
+    if not ids:
+        return set(), False
+    rows = session.exec(
+        select(Course.course_uuid, Course.status)
+        .join(KnowledgePoint, KnowledgePoint.course_id == Course.id)
+        .where(KnowledgePoint.id.in_(ids))  # type: ignore[attr-defined]
+    ).all()
+    return (
+        {str(uuid) for uuid, _ in rows},
+        any(str(status) == CourseStatus.PUBLISHED for _, status in rows),
+    )
+
+
 def _course_id(session: Session, scope: RetrievalScope) -> int:
     """course_uuid → 内部 id（范围构造时已校验非空）。"""
     course = session.exec(
@@ -238,6 +261,7 @@ __all__ = [
     "SCOPE_COURSE",
     "SCOPE_GLOBAL",
     "SCOPE_POINT",
+    "course_uuids_of_points",
     "expand_point_ids",
     "for_course",
     "for_points",

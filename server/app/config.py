@@ -137,8 +137,12 @@ class Settings(BaseSettings):
     embedding_model_dir: str = "../models/granite-embedding-97m-multilingual-r2"
     # 关掉后检索完全退回 BM25（模型缺失时也会自动降级，这里用于运维显式禁用）。
     embedding_enabled: bool = True
-    # 线程数固定：本机 3.9GB 内存，实测 16 线程 + batch=32 会被 OOM kill。
-    embedding_threads: int = 8
+    # ONNX 推理线程数。**服务进程默认 1**：实测（quint8 97M、batch=1）8 线程时
+    # 单条查询 93 ms 且空闲时 8 个线程自旋，白烧 0.24 核；1 线程 57 ms、空闲 CPU≈0。
+    # 服务进程一次只编码一条查询，多线程没有并行收益。
+    # 批量建索引是另一个进程（scripts/ops/cli.py index-build），那边用 --threads
+    # 单独给到 8（实测 200 条约 8.2 条/秒 vs 1 线程 4.4 条/秒），互不影响。
+    embedding_threads: int = 1
     # 编码批大小。**必须是 1**：这份 quint8 ONNX 用的是逐张量动态量化，
     # 同一文本只要和别的文本同处一个批（哪怕都是等长、无 padding），
     # CLS 向量就会变——实测同一块向量余弦 0.94~0.99，30 条查询的 top-10

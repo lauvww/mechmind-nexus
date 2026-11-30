@@ -330,7 +330,8 @@ def update_course(
     session.refresh(course)
     # 课程状态/名称决定全局检索的可见集合与引用里的课程名，必须同时清
     # BM25 与向量矩阵两份缓存；只清一份会出现"下架后仍能检索到"。
-    invalidate_retrieval()
+    # 只清这门课 + 全库 + 知识点范围，不动其它课程的索引。
+    invalidate_retrieval([course.course_uuid])
     return course_payload(course)
 
 
@@ -453,7 +454,7 @@ def delete_course(
     session.commit()
     # 分块是批量删的，绕过了 ingestion 的缓存失效入口：
     # 不在这里清，删除后同一进程仍能检索到已删课程的内容。
-    invalidate_retrieval()
+    invalidate_retrieval([uuid])
     return {"deleted": uuid}
 
 
@@ -562,7 +563,8 @@ def update_point(
 ) -> dict:
     """局部更新知识点。"""
     point = _get_point_or_404(session, point_id)
-    ensure_can_edit(user, _course_of_point(session, point))
+    course = _course_of_point(session, point)
+    ensure_can_edit(user, course)
 
     data = _update_fields(
         payload,
@@ -588,7 +590,7 @@ def update_point(
         raise HTTPException(status_code=409, detail="知识点编码已存在") from None
     session.refresh(point)
     # 知识点状态决定它是否进入检索范围，向量矩阵也必须跟着失效。
-    invalidate_retrieval()
+    invalidate_retrieval([course.course_uuid])
     return point_payload(point)
 
 
@@ -604,7 +606,8 @@ def delete_point(
     独立清理脚本回收，避免误删跨课程复用的正文。
     """
     point = _get_point_or_404(session, point_id)
-    ensure_can_edit(user, _course_of_point(session, point))
+    course = _course_of_point(session, point)
+    ensure_can_edit(user, course)
 
     removed_links = ingestion.delete_kp_links(session, point_id)
     for relation in session.exec(
@@ -616,7 +619,7 @@ def delete_point(
         session.delete(relation)
     session.delete(point)
     session.commit()
-    invalidate_retrieval()
+    invalidate_retrieval([course.course_uuid])
     return {"deleted": point_id, "removed_chunk_links": removed_links}
 
 
@@ -755,8 +758,9 @@ def create_point_relation(
     session.add(relation)
     session.commit()
     session.refresh(relation)
-    # 知识点范围会按关系扩展，关系变化必须让两份检索缓存失效。
-    invalidate_retrieval()
+    # 只有知识点范围会按关系扩展（scope_links 不用关系表），课程与全库
+    # 索引不受影响，因此只清知识点范围。
+    invalidate_retrieval([], affects_global=False)
     return {
         "id": relation.id,
         "source_kp_id": relation.source_kp_id,
@@ -789,7 +793,7 @@ def delete_point_relation(
         raise HTTPException(status_code=403, detail="只有课程创建者或管理员可以编辑")
     session.delete(relation)
     session.commit()
-    invalidate_retrieval()
+    invalidate_retrieval([], affects_global=False)
     return {"deleted": relation_id}
 
 

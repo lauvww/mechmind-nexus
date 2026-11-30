@@ -2,11 +2,11 @@
 # 机理智枢后端服务（uvicorn）启停脚本。
 #
 # 用法：
-#   bash scripts/ops/api.sh start      # 启动（已在运行时直接报错，不会起第二个实例）
-#   bash scripts/ops/api.sh stop       # 停止（先 TERM，10 秒不退再 KILL）
-#   bash scripts/ops/api.sh restart    # 停止后启动
-#   bash scripts/ops/api.sh status     # 运行状态 + 健康检查
-#   bash scripts/ops/api.sh logs       # 跟踪日志
+#   bash /opt/AI_Workspace/Project/mechmind-nexus/scripts/ops/api.sh start      # 启动（已在运行时直接报错，不会起第二个实例）
+#   bash /opt/AI_Workspace/Project/mechmind-nexus/scripts/ops/api.sh stop       # 停止（先 TERM，10 秒不退再 KILL）
+#   bash /opt/AI_Workspace/Project/mechmind-nexus/scripts/ops/api.sh restart    # 停止后启动
+#   bash /opt/AI_Workspace/Project/mechmind-nexus/scripts/ops/api.sh status     # 运行状态 + 健康检查
+#   bash /opt/AI_Workspace/Project/mechmind-nexus/scripts/ops/api.sh logs       # 跟踪日志
 #
 # 环境变量：
 #   PORT            监听端口，默认 8000
@@ -106,6 +106,11 @@ do_start() {
   # 根目录 .venv 是项目唯一虚拟环境（服务端 + 向量检索 + CAD 转换三组依赖合在一起）；
   # app 包在 server/ 下，用 --app-dir 指定，无需 cd 进 server。
   cd "${ROOT}"
+  # 数值库线程：向量检索的矩阵乘只有 9,844×384 这个量级，OpenBLAS 默认开满核
+  # 全是同步开销——实测同一查询 16 线程 94 ms 响应 / 1,143 ms CPU，限成 1 线程
+  # 后 55 ms / 46 ms。必须在 import numpy 之前设置，所以放在启动命令的环境里。
+  export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
   nohup setsid "${PYTHON}" -m uvicorn app.main:app --app-dir server \
     --host 127.0.0.1 --port "${PORT}" > "${LOG}" 2>&1 < /dev/null &
   disown || true
