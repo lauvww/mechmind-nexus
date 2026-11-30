@@ -27,13 +27,13 @@
 ## 技术栈
 
 - 语言：Python 3.12+ / TypeScript
-- 架构：FastAPI 单体 + Vue 3 前端 + SQLite；无 Redis / PostgreSQL / Celery / Docker
+- 架构：FastAPI 单体 + Vue 3 前端 + SQLite；无 Redis / PostgreSQL / Celery，部署为单容器
 - 后端：FastAPI + SQLModel，`server/`
 - 前端：Vue 3 + Element Plus + Vite + Three.js，`web/`
 - 智能体：自建五类 Agent + 顺序编排 + SSE 轨迹；不引入 LangGraph / LangChain
 - 检索：BM25（rank-bm25）+ 字符二元组 ∪ 本地 Granite 向量，多信号依据判定
 - LLM：统一 Gateway，多供应商 OpenAI 兼容端点，Fernet 加密存库，无 Key 自动降级
-- 运行：`uvicorn app.main:app`（:8000）；开发 `npm run dev`（:5173）；生产托管 `web/dist`
+- 运行：`docker compose up -d --build`（:8000）；开发用 `compose.dev.yaml` 叠加；生产托管 `web/dist`
 
 ## 关键路径
 

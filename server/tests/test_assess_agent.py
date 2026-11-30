@@ -32,6 +32,21 @@ def _make_quiz(session: Session, corpus: dict, teacher) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def test_true_false_accepts_synonyms_and_rejects_garbage():
+    """判断题认「对/正确/是」与「错/否/错误」，其它输入判错并给出可读反馈。"""
+    item = QuizItem(question_type="true_false", stem="齿轮传动能改变转速", options=[], answer="对")
+    for truthy in ("对", "正确", "是", "true", "T"):
+        correct, _ = assess_agent.grade_objective(item, truthy)
+        assert correct is True, truthy
+    for falsy in ("错", "否", "错误", "false"):
+        correct, feedback = assess_agent.grade_objective(item, falsy)
+        assert correct is False
+        assert "正确答案" in feedback
+    correct, feedback = assess_agent.grade_objective(item, "也许")
+    assert correct is False
+    assert "不是有效判断值" in feedback
+
+
 def test_single_choice_accepts_letter_and_text(session: Session, corpus: dict, teacher):
     item = QuizItem(
         question_type="single_choice",

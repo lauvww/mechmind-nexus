@@ -146,10 +146,13 @@ PURGE_CONTENT_BLOCKS = False
 
 
 def _export_table(conn, table: str) -> None:
-    """DROP 前把旧表导出为 JSON 快照（默认 /tmp/opencode/mm_migration_backups）。
+    """DROP 前把旧表导出为 JSON 快照（默认 ``server/data/migration_backups``）。
 
-    审计 P0-1：v13 直接 DROP 旧画像对话表，没有备份。导出是兜底，
-    不是恢复路径；需要保留数据时用 --keep-profile-messages 跳过删除。
+    备份必须落在**挂载卷里**：迁移通常在 ``docker compose run --rm`` 的一次性容器中执行，
+    写到 ``/tmp`` 会随容器删除一起消失。``server/data`` 是 bind mount，写在里面宿主可见。
+
+    审计 P0-1：v13 直接 DROP 旧画像对话表，没有备份。导出是兜底，不是恢复路径；
+    需要保留数据时用 ``--keep-profile-messages`` 跳过删除。
     """
     import json
     import os
@@ -158,7 +161,9 @@ def _export_table(conn, table: str) -> None:
     if not rows:
         return
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = Path(os.environ.get("MECHMIND_MIGRATION_BACKUP_DIR", "/tmp/opencode/mm_migration_backups"))
+    out_dir = Path(
+        os.environ.get("MECHMIND_MIGRATION_BACKUP_DIR", str(PROJ / "server" / "data" / "migration_backups"))
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / f"{table}_{stamp}.json"
     columns = [str(item[0]) for item in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()]

@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # 机理智枢后端端到端验收脚本（真实 HTTP，真实 SQLite；无 LLM key 时走降级）。
 # 用法：bash scripts/ops/checks/smoke.sh（后端需已在 8000 运行）
+#
+# 这是**开发机**上的验收脚本，需要宿主有 curl 与 python3（只用来解析 JSON）。
+# 部署本身不需要宿主 Python/Node，两者不是一回事。
 set -uo pipefail
 BASE=${MECHMIND_BASE:-http://127.0.0.1:8000}
-EMAIL=${MECHMIND_ADMIN_EMAIL:-admin@mechmind.edu.cn}
+EMAIL=${MECHMIND_ADMIN_EMAIL:-}
 PASS=${MECHMIND_ADMIN_PASSWORD:-}
-if [ -z "$PASS" ] && [ -f server/.env ]; then
-  PASS=$(grep -m1 '^MECHMIND_ADMIN_PASSWORD=' server/.env | cut -d= -f2- | tr -d '"')
+if [ -f server/.env ]; then
+  [ -n "$EMAIL" ] || EMAIL=$(grep -m1 '^MECHMIND_ADMIN_EMAIL=' server/.env | cut -d= -f2- | tr -d '"')
+  [ -n "$PASS" ] || PASS=$(grep -m1 '^MECHMIND_ADMIN_PASSWORD=' server/.env | cut -d= -f2- | tr -d '"')
 fi
+[ -n "$EMAIL" ] || { echo "请先设置 MECHMIND_ADMIN_EMAIL，或在 server/.env 中配置" >&2; exit 1; }
 [ -n "$PASS" ] || { echo "请先设置 MECHMIND_ADMIN_PASSWORD，或在 server/.env 中配置" >&2; exit 1; }
 J() { python3 -c "import sys,json;d=json.load(sys.stdin);print($1)"; }
 
@@ -204,8 +209,13 @@ curl -sN -X POST "$BASE/api/v1/mechmind/tutor/ask/stream" -H "$H" -H 'Content-Ty
 
 echo
 echo "=========== 18. 3D 资源 CRUD ==========="
+# glb_path 只接受本系统已上传的 GLB 媒体（media_uuid），先传一个最小 GLB
+TMPGLB=$(mktemp --suffix=.glb)
+printf 'glTF\x02\x00\x00\x00' > "$TMPGLB"
+GMEDIA=$(curl -s -X POST "$BASE/api/media" -H "$H" -F "file=@$TMPGLB;type=application/octet-stream" | J 'd["media_uuid"]')
+rm -f "$TMPGLB"
 A=$(curl -s -X POST "$BASE/api/v1/mechmind/assets3d" -H "$H" -H 'Content-Type: application/json' \
-  -d "{\"course_uuid\":\"$CU\",\"kp_id\":$KP1,\"name\":\"六轴机械臂\",\"glb_path\":\"models/robot.glb\",\"manifest\":{\"nodes\":[\"base\",\"link1\"]},\"hotspots\":[{\"node\":\"base\",\"label\":\"基座\"}],\"status\":\"published\"}")
+  -d "{\"course_uuid\":\"$CU\",\"kp_id\":$KP1,\"name\":\"六轴机械臂\",\"glb_path\":\"$GMEDIA\",\"manifest\":{\"nodes\":[\"base\",\"link1\"]},\"hotspots\":[{\"node\":\"base\",\"label\":\"基座\"}],\"status\":\"published\"}")
 AID=$(echo "$A" | J 'd["id"]')
 echo "$A" | J '"  created id=",d["id"],"| manifest=",d["manifest"],"| hotspots=",d["hotspots"]'
 curl -s -X PATCH "$BASE/api/v1/mechmind/assets3d/$AID" -H "$H" -H 'Content-Type: application/json' \

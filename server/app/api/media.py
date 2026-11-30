@@ -125,7 +125,7 @@ async def store_media_bytes(
     mime: str,
     uploader_id: int,
 ) -> MediaFile:
-    """把字节写进内容寻址目录并创建媒体记录（上传与格式转换共用）。
+    """把字节写进内容寻址目录并创建媒体记录。
 
     哈希与写盘放进线程池，避免大文件阻塞事件循环；DB 插入仍在原线程，
     Session 不进入线程池。

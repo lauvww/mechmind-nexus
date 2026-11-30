@@ -89,6 +89,27 @@ def test_extract_json_rejects_array():
         extract_json("[1, 2, 3]")
 
 
+def test_sse_stream_uses_type_as_event_name_only():
+    """``type`` 只做事件名，不能重复出现在 data 里（前端按 data 解析会多出一个字段）。"""
+    import asyncio
+    import json
+
+    from app.core.sse import sse_stream
+
+    async def events():
+        yield {"type": "delta", "text": "齿轮"}
+        yield {"text": "无 type 时按 message"}
+
+    async def collect():
+        return [chunk async for chunk in sse_stream(events())]
+
+    chunks = asyncio.run(collect())
+    assert chunks[0].startswith("event: delta\n")
+    payload = json.loads(chunks[0].split("data: ", 1)[1].strip())
+    assert payload == {"text": "齿轮"}
+    assert chunks[1].startswith("event: message\n")
+
+
 def test_sse_format_is_spec_compliant():
     """SSE 帧必须是 ``event:`` + ``data:`` + 空行，且中文不转义。"""
     from app.core.sse import format_sse

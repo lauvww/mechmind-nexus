@@ -417,7 +417,7 @@ export class AssemblyViewer {
     }
     const dims = this.manifest?.dimensions_mm
     // 归一化系数来源：primitive 构建结果 → dimensions_mm 的倒数 → manifest.scale_to_unit。
-    // 最后一项是转换脚本写入的同一系数，老 manifest 只带它、没有 dimensions_mm。
+    // 最后一项是老 manifest 自带的系数（没有 dimensions_mm 时用）。
     const scale =
       this.primitiveBuild?.scale ??
       (dims && dims.length ? 1 / Math.max(...dims) : null) ??
@@ -1028,8 +1028,13 @@ export class AssemblyViewer {
     // 装配演示是「逐个零件回位」：步骤没覆盖的零件会一直停在爆炸位置，
     // 动画跑到「全部零件已装配完成」时机型却是散的。这里在装载期就报出来，
     // 别等用户点完才发现（行星齿轮机构曾因此漏掉 4 根轴）。
+    // 空 assembly_steps 是合法状态（只展示、不演示装配），不告警；
+    // 只有「声明了步骤却漏了零件」才是数据错误。
     const covered = new Set(this.assemblyQueue)
-    const uncovered = this.unitList.map((unit) => unit.name).filter((name) => !covered.has(name))
+    const uncovered =
+      this.assemblyQueue.length === 0
+        ? []
+        : this.unitList.map((unit) => unit.name).filter((name) => !covered.has(name))
     if (uncovered.length) {
       this.emit(
         `assembly_steps 未覆盖 ${uncovered.length} 个零件（${uncovered.join('、')}），` +

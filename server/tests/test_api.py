@@ -64,6 +64,15 @@ def test_register_rejects_at_in_username(client: TestClient):
 
 
 
+def test_login_rejects_legacy_email_field(client: TestClient, teacher):
+    """登录只接受 identifier；旧的 email 字段已删除，必须 422 而不是静默登录。"""
+    response = client.post(
+        "/api/auth/login",
+        json={"email": teacher.email, "password": "pass12345"},
+    )
+    assert response.status_code == 422
+
+
 def test_register_defaults_to_student(client: TestClient):
     response = client.post(
         "/api/auth/register",

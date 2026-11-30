@@ -2,7 +2,7 @@
 # 「有 LLM」链路验收：把数据库里的供应商指向本地协议对端，真实走 HTTP 调用。
 #
 # 前置：
-#   1. 后端运行在 8000
+#   1. 后端运行在 8000（开发机需有 curl 与 python3；部署不需要）
 #   2. 协议对端已启动，且服务容器能访问到它：
 #      docker compose exec -d api python tests/fixtures/mock_llm.py 8811
 #      （跑在 api 容器内，供应商 base_url 用 http://127.0.0.1:8811/v1 即可）
@@ -21,7 +21,7 @@ fi
 J() { python3 -c "import sys,json;d=json.load(sys.stdin);print($1)"; }
 
 TOKEN=$(curl -s -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
-  -d "{\"email\":\"$EMAIL\",\"password\":\"$PASS\"}" | J 'd["access_token"]')
+  -d "{\"identifier\":\"$EMAIL\",\"password\":\"$PASS\"}" | J 'd["access_token"]')
 H="Authorization: Bearer $TOKEN"
 
 echo "=========== 1. 录入供应商（指向本地协议对端）==========="

@@ -555,7 +555,7 @@ watch(
           <div class="glb-row">
             <el-input
               v-model="form.glb_path"
-              placeholder="填写外部模型地址，或直接上传文件"
+              placeholder="上传 GLB 后自动填入，也可粘贴已上传媒体的 uuid"
             />
             <el-upload
               :auto-upload="false"

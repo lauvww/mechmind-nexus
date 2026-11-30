@@ -572,6 +572,19 @@ def test_delete_course_removes_orphan_quiz_items(
 
 
 
+def test_iso_utc_converts_aware_to_utc_z():
+    """带时区的 datetime 必须换算成 UTC 再补 Z，不能直接截掉 +08:00。"""
+    from datetime import datetime, timedelta, timezone
+
+    from app.core.time import iso_utc
+
+    aware = datetime(2026, 11, 30, 20, 0, tzinfo=timezone(timedelta(hours=8)))
+    assert iso_utc(aware) == "2026-11-30T12:00:00Z"
+    naive = datetime(2026, 11, 30, 12, 0)
+    assert iso_utc(naive) == "2026-11-30T12:00:00Z"
+    assert iso_utc(None) is None
+
+
 def test_api_datetimes_end_with_z(client: TestClient, student_headers, course, point):
     response = client.get(f"/api/v1/mechmind/courses/{course.course_uuid}", headers=student_headers)
     assert response.status_code == 200

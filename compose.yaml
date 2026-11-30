@@ -19,8 +19,10 @@ services:
     volumes:
       - ./server/data:/app/server/data
       - ./models:/app/models
-    # 索引峰值约 1.3 GB + 嵌入模型 0.4 GB。超限只杀容器，不拖垮宿主机
-    mem_limit: 3g
+    # 实测（2026-11-30）：嵌入模型 0.4 GB + 4 门课索引 + 学习助手全库索引 = 2.81 GB。
+    # 全库与「每门课各一份」是两份不同的索引（约各 1.1–1.7 GB），最坏情况接近 3.4 GB，
+    # 所以留到 3.5 GB。超限只杀容器，不拖垮宿主机。
+    mem_limit: 3.5g
     healthcheck:
       test:
         - CMD

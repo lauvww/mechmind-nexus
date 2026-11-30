@@ -9,7 +9,9 @@ __pycache__/
 
 # 本机配置与数据（绝不要提交）
 .env
-server/data/
+# 目录本身要进仓库：全新克隆时 Docker 才能把 bind mount 建在正确属主下
+server/data/*
+!server/data/.gitkeep
 .run/
 *.db
 *.db-wal

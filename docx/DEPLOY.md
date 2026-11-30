@@ -18,15 +18,19 @@
 
 ```bash
 cp server/.env.example server/.env      # 填 JWT_SECRET 与管理员账号
+mkdir -p server/data                    # 克隆里已有 .gitkeep；保险起见再建一次
 sudo chown -R 10001:10001 server/data   # 容器以 UID 10001 运行，挂载目录要可写
 
 docker compose up -d --build            # 构建并启动
-docker compose ps                       # 状态（healthy 即就绪）
+docker compose ps                       # 状态：healthy 表示进程已起（见下方说明）
 docker compose logs -f api              # 日志
 docker compose down                     # 停止并移除容器（数据在挂载卷里，不丢）
 ```
 
 访问 `http://localhost:8000`。认证用 `Authorization: Bearer` + localStorage，不用 cookie。
+
+`healthy` 只代表进程存活（`/api/health` 不查数据库）：建表失败时进程根本起不来，所以这个探针
+能挡住「数据目录不可写」；但数据库被锁、磁盘写满这类运行期故障它看不出来，别把它当就绪探针。
 
 日常开发也是同一个循环：
 
@@ -35,12 +39,17 @@ docker compose up -d --build                                # 改完代码重建
 docker compose run --rm --no-deps api python -m pytest -q    # 跑测试
 ```
 
-更快的迭代用开发叠加文件——把 `server/` 挂进容器，改完不用重建，`--reload` 直接生效：
+更快的迭代用开发叠加文件——把 `server/app`、`server/tests`、`server/data` 挂进容器，改完
+不用重建，`--reload` 直接生效：
 
 ```bash
 docker compose -f compose.yaml -f compose.dev.yaml up -d
 docker compose -f compose.yaml -f compose.dev.yaml run --rm --no-deps api python -m pytest -q
 ```
+
+开发容器的用户仍是镜像里的 **10001**（与生产一致），所以写出的 DB、uploads、`.jwt_secret`
+属主不变，切回生产不会不可写；代码目录只读挂载，`__pycache__` 与 `.pytest_cache` 都关掉了。
+`server/.env` 不挂进去——密钥本来就由 `env_file` 注入，而宿主那份是 0600，容器里的 10001 读不到。
 
 前端不在挂载范围（镜像里是构建产物）：改前端仍然要 `docker compose build`，构建阶段会先跑
 `vue-tsc --noEmit` 再 `vite build`，**类型错误会让构建失败**，不会把有问题的产物带进容器。
@@ -77,8 +86,9 @@ docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 - 镜像里**没有**数据库、上传文件与模型，重建镜像不丢数据。
 - `server/.env` 里的相对路径（`data/mechmind.db`、`../models/...`）正好对得上两个挂载点，
   **不用改**。
-- `.jwt_secret` 在 `server/data` 里，同时是 LLM 供应商 Key 的派生密钥：这个目录丢了，
-  管理端配的 Key 全部解不开。
+- LLM 供应商 Key 的加密密钥来自 `settings.jwt_secret`，**优先级是显式
+  `MECHMIND_JWT_SECRET` > `server/data/.jwt_secret`**：`.env` 里填了 JWT_SECRET 时，
+  落盘文件根本不会被读。备份必须覆盖**实际生效的那个**；换了密钥，管理端已存的 Key 全部解不开。
 - 容器内存上限 3 GB（`compose.yaml`）：超限只杀容器，不会把宿主机拖死。
 - 端口只绑 `127.0.0.1:8000`；公网入口交给 Nginx/Caddy 反代并终止 TLS，且
   `client_max_body_size` 要 ≥ 60m（媒体上传 50 MB 上限）。
@@ -91,7 +101,7 @@ docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 
 | 变量 | 说明 |
 |---|---|
-| `MECHMIND_JWT_SECRET` | ≥32 字符；留空时首次启动生成 `server/data/.jwt_secret`（0600），同时用于 LLM key 的 Fernet 派生密钥 |
+| `MECHMIND_JWT_SECRET` | ≥32 字符；同时用于签发 JWT 与派生 LLM key 的 Fernet 密钥。留空时首次启动生成 `server/data/.jwt_secret`（0600）；填了就**以它为准**，落盘文件不再被读 |
 | `MECHMIND_DB_PATH` | SQLite 路径，默认 `data/mechmind.db`（相对 `server/`） |
 | `MECHMIND_UPLOAD_DIR` | 上传目录，默认 `data/uploads` |
 | `MECHMIND_ADMIN_EMAIL` / `MECHMIND_ADMIN_PASSWORD` | 首次启动创建的管理员；口令留空时生成一次性随机密码并打印到日志 |
@@ -128,20 +138,34 @@ docker compose run --rm api python scripts/ops/cli.py index-status
 | `MECHMIND_EMBEDDING_THREADS` | 1 | 服务进程 ONNX 线程。单条查询用多线程更慢且空闲自旋，别调大；建索引用 `index-build --threads 8` |
 | `OPENBLAS_NUM_THREADS` / `OMP_NUM_THREADS` | 1（镜像里已设） | 向量矩阵乘只有 9,844×384 量级，开满核全是同步开销 |
 
-内存：一片课程范围的 BM25 索引约 **80 KB/条**（机械设计 9,844 条 ≈ 1.3 GB），进程缓存最多
-保留 16 个范围；全库范围（学习助手）约 2.2 GB。并发首次访问同一门课不会重复构建（每个
-范围一把构建锁），但不同课程会各自占一份。
+内存（2026-11-30 在本机容器里实测，不是估算）：
+
+| 场景 | RSS |
+|---|---|
+| 空闲 | 0.10 GB |
+| + 机械设计（9,829 条） | 1.31 GB |
+| + 机械原理 / 工程力学 / 机械制图 | 1.69 GB |
+| + 学习助手全库索引 | **2.81 GB** |
+
+单条索引约 **80 KB/条**；进程按范围缓存（上限 16 个），同一门课并发首次访问不会重复构建
+（每个范围一把构建锁），但不同课程各占一份。全库范围与「各门课各一份」是两份不同的索引，
+13 门课全开时理论上限约 3.4 GB，因此 `mem_limit` 设成 3.5 GB；超限只杀容器，不影响宿主机。
+宿主机建议 ≥5 GB 内存。
 
 阈值（`services/knowledge/evidence.py` 的 `THRESHOLDS`）在当前语料上标定，**语料显著变化后
-必须重跑**。标定会写向量表，**必须指向数据库副本**：
+必须重跑**。标定**只读数据库、只写一份校准 JSON**（不写向量表），但为了不误碰生产库，仍然
+指向副本。副本和输出都要放在挂载目录里，容器才看得见：
 
 ```bash
-cp server/data/mechmind.db /tmp/mechmind_dev.db
-docker compose run --rm api python scripts/ops/cli.py evidence-scan --db /tmp/mechmind_dev.db --scan
+cp server/data/mechmind.db server/data/mechmind_dev.db
+docker compose run --rm api python scripts/ops/cli.py evidence-scan \
+    --db data/mechmind_dev.db --out data/_CALIBRATION.json --scan
+# 结果在宿主 server/data/_CALIBRATION.json；跑完删掉副本
+rm server/data/mechmind_dev.db
 ```
 
-容器内看到的 `/tmp` 是容器自己的临时目录，所以副本要么挂进容器，要么在宿主上跑这一步
-（`evidence-scan` 只读代码与数据库，不依赖服务在跑）。
+容器内的 `/tmp` 和 `/app/data` 都不在挂载卷里，所以副本与输出一律写在 `server/data/` 下
+（容器里是 `data/`）；`evidence-scan` 不依赖服务在跑。
 
 ## 7. 运维注意
 
@@ -155,8 +179,11 @@ docker compose run --rm api python scripts/ops/cli.py evidence-scan --db /tmp/me
   记录可能共享同一 `stored_path`，不要手工按路径删文件。
 - **禁止再造单字 key 的全库替换脚本**：这类 key 会命中正常词内部，破坏范围不可控；清洗
   规则必须带上下文校验。
-- 备份要覆盖三样：`server/data/mechmind.db`（用 `sqlite3 .backup`，不要直接 `cp` WAL 库）、
-  `server/data/uploads/`、`server/data/.jwt_secret`。
+- 备份要覆盖：`server/data/mechmind.db`（用 `sqlite3 .backup`，不要直接 `cp` WAL 库）、
+  `server/data/uploads/`，以及**实际生效的 JWT 密钥**（`.env` 里的 `MECHMIND_JWT_SECRET`
+  或 `server/data/.jwt_secret`）。
+- `env_file` 注入的变量在容器环境里是明文：`docker inspect` 与 `docker compose config` 都能
+  看到 JWT 密钥和管理员口令。不要把这两条命令的输出贴到公开渠道；`server/.env` 保持 0600。
 
 ## 8. 目录约定
 

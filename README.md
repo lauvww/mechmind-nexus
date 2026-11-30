@@ -39,7 +39,7 @@ docker compose run --rm --no-deps api python -m pytest -q
 
 | 项 | 状态 |
 |---|---|
-| 后端 | 251 项测试通过 |
+| 后端 | `pytest` 全量通过（容器内跑，见 `docx/DEPLOY.md`） |
 | 前端 | `vue-tsc --noUnusedLocals --noUnusedParameters` 零错误，`vite build` 通过 |
 | 知识库 | 13 门课程 / 165 个章级知识点 / 21,523 条规范知识内容 |
 | 检索 | BM25 ∪ 本地 Granite 向量，向量索引按需重建 |
@@ -62,7 +62,7 @@ docker compose run --rm --no-deps api python -m pytest -q
 - **AI 不造结构**：资源结构由确定性代码生成，AI 只填文字
 - **资源生成必须有依据**：无依据返回 `refused` 不落库；证据冲突降置信并提示人工复核
 - **降级可用**：无 LLM key 时全部功能走确定性模板（原文摘录），不会空白
-- **无外部依赖**：SQLite + 进程内 BM25，不需要 Redis / PostgreSQL / Docker
+- **无外部服务**：SQLite + 进程内 BM25，不需要 Redis / PostgreSQL / 消息队列；部署是一个 Docker 容器
 
 ## 文档
 
