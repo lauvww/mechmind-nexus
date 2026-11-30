@@ -2,7 +2,7 @@
 
 ## 规则
 
-1. **只放 GLB（终态）**。STEP/IGES/STL 源文件不放这里：教师上传走 `POST /assets3d/convert` 由服务端转换；批量转换用 `scripts/ops/step_to_glb.py`（OCP + trimesh，不依赖 FreeCAD）。
+1. **只放 GLB（终态）**。STEP/IGES/STL 源文件不放这里，服务端也不做转换——在三维建模软件里导出 GLB 后上传。运行时不引入 CAD 内核。
 2. **节点命名即挂载点**：GLB 节点用语义化蛇形名（`gear_1`、`shaft`、`housing`），热点、爆炸、运动全部挂节点名，不用索引号。
 3. **大小**：单模型 ≤ 5 MB，库总量 ≤ 50 MB。
 4. **每个模型必须配 manifest**（`manifests/<中文模型名>.json`），没有 manifest 的 GLB 不入库。
@@ -50,29 +50,15 @@ assets3d/
 
 **单位**：GLB 转换时已把最大边归一到 1.0 场景单位；`dimensions_mm` 只用于运动学换算，不是缩放指令。相机、爆炸距离、关节坐标都在归一化空间。
 
-## 转换器
+## 从 CAD 到 GLB（在建模软件里做，服务端不参与）
 
-转换能力在 `server/app/services/assets3d/converter.py`（OCP + trimesh，已列入
-`server/requirements.txt`，延迟导入）。两条入口：
+服务端只收 GLB，不做任何 CAD 转换。导出时注意三件事，否则运动学会算错：
 
-教师上传走 `POST /api/v1/mechmind/assets3d/convert`，返回 `media.media_uuid` 与 `manifest`，
-前端直接填入编辑器。批量转换用脚本：
+1. **一个刚体一个节点**：同一零件在 CAD 里被拆成多个 solid 时，导出前合并，否则求解器会把它当成两个构件。
+2. **回转件的节点原点落在自身回转轴上**：旋转绕节点原点发生，原点不在轴上零件会绕错中心甩。
+3. **单位与朝向**：导出后 GLB 内最大边归一化到 1.0 由前端完成，`dimensions_mm` 只用于运动学换算；导出时保持 Y 轴朝上即可。
 
-```bash
-# 单文件
-.venv/bin/python scripts/ops/step_to_glb.py Assembly.STEP -o /tmp/out
-# 目录批量（递归）
-.venv/bin/python scripts/ops/step_to_glb.py /path/to/cad -o assets3d/models --tolerance 0.2
-```
-
-输出 `<模型名>.glb` + `<模型名>.json`，终端打印零件表（零件名/节点名/三角面/体积/成功与否）。有零件失败时返回码 2。
-
-配套脚本：
-
-- `scripts/dev/assets3d/merge_glb_parts.py` — 把 CAD 里拆成多个 solid 的同一刚体焊成一个节点
-- `scripts/dev/assets3d/rebase_glb_origins.py` — 把回转件的节点原点重定到自己的回转轴上（旋转绕节点原点发生，原点不在轴上会让零件绕错中心甩）
-
-本机无 SolidWorks，`.SLDPRT` / `.SLDASM` / `.SLDDRW` 需先另存为 STEP / IGES / STL。
+导出后按上面的规则命名节点，再手写 `manifests/<中文模型名>.json`（见下节字段表）。
 
 ## 参数化图元（primitive）
 

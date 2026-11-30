@@ -137,8 +137,8 @@ cp server/data/mechmind.db /tmp/mechmind_dev.db
   **PDF 需离线转 Markdown 并清理页眉页脚与 OCR 噪声**，前后端都拒绝直接入库。
   正文按标题切块、按 `content_hash` 合并完全重复内容。只改正文不重建向量，语义检索仍是
   旧向量（BM25 即时生效）。
-- 教师上传 STEP/IGES/STL：`POST /api/v1/mechmind/assets3d/convert` 转成 GLB 并登记媒体，
-  返回的 `media.media_uuid` 作为 `glb_path`、`manifest` 可直接填入编辑器。
+- 3D 资产只接受 GLB：先 `POST /api/media` 上传 GLB 拿到 `media_uuid`，再作为
+  `glb_path` 建资产。**服务端不做 CAD 转换**，STEP/IGES/STL 需在建模软件里导出 GLB。
 - 结构迁移：`scripts/migrations/apply_light_migrations.py`（版本表 `mm_schema_migration`，
   逐条事务、可重复执行）；知识库 v2 数据迁移 `scripts/migrations/migrate_knowledge_v2.py`
   （已执行，幂等，`--dry-run`/`--apply`）。

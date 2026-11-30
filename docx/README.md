@@ -96,12 +96,12 @@ AI 辅导 / 练习评测 / 个性化课程学习中心（学习首页、章节�
 智能续学建议）/ 教师端（资源审核、知识库、3D 资产、课程维护）/ 管理端（LLM、用量、用户）/
 防幻觉与内容安全 / 降级模式 / 测试套件。
 
-暂不排期：短视频讲解合成、浏览器端 STEP 解析、移动端适配。
+暂不排期：短视频讲解合成、移动端适配。
 
 ## 7. 三维资产
 
-- CAD（STEP/IGES/STL）→ GLB 在服务端 `services/assets3d/converter.py` 完成（OCP + trimesh），
-  保留装配层级、节点名与材质；`scripts/ops/` 里的转换脚本只是批量入口。
+- **服务端只收 GLB**，不做 CAD 转换：STEP/IGES/STL 由教师在三维建模软件里导出 GLB
+  再上传（保留装配层级、节点名与材质）。运行时不引入 CAD 内核，依赖里没有 OCP / vtk。
 - 参数化图元：机构可用 `primitive` JSON 直接生成几何，无 GLB，体积从 MB 级降到 KB 级。
 - 查看器：`web/src/three/assemblyViewer.ts` + `Asset3DViewer.vue`。零件清单、爆炸、
   声明式 `motions` 与约束图 `kinematics`、装配演示、视角预设、统一钢灰材质。

@@ -716,7 +716,7 @@ export class AssemblyViewer {
     //
     // 高亮是写 ``material.emissive``，只要有两个网格共用材质，点一个零件就会连带点亮另一个；
     // 而 GLB 完全可能让多个 primitive 共用一个 material（本库实测：无材质表时 GLTFLoader
-    // 会给所有 primitive 复用同一个 DefaultMaterial；step_to_glb 导出的圆锥齿轮也有两件
+    // 会给所有 primitive 复用同一个 DefaultMaterial；从 CAD 导出的圆锥齿轮也有两件
     // 共用一个 index）。所以这里不判断"是否共享"，一律 clone —— 建立不变量比逐例判断可靠。
     this.root.traverse((child) => {
       const mesh = child as THREE.Mesh

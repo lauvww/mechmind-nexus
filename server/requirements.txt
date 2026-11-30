@@ -22,9 +22,4 @@ pytest-asyncio==0.25.0
 onnxruntime==1.32.0
 tokenizers==0.23.3
 
-# CAD 转换（教师上传 STEP/IGES → GLB）。
-# OCP 体积约 158 MB，但只在收到转换请求时才导入（app/services/assets3d/converter.py
-# 里是延迟 import），不拖慢服务启动。
-cadquery-ocp==8.0.1.1.0
-trimesh==5.2.2
 numpy==2.5.5

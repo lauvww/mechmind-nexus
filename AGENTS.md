@@ -36,9 +36,8 @@
 - 运行时保持轻依赖：禁 ChromaDB / PyMuPDF / Open3D；检索用 BM25 + 本地 ONNX 向量。
 - **教材上传只接受 Markdown / 纯文本**：PDF 离线转 Markdown 并清噪，前后端都拒绝 PDF 入库。
 - 不训练模型、不自研算法：LLM 只走 OpenAI 兼容 API（统一 Gateway）。
-- 3D 资产终态为 GLB。教师可上传 STEP/STP/IGES/STL，由
-  `app/services/assets3d/converter.py` 转成 GLB（CAD 依赖延迟导入）；批量转换用
-  `scripts/ops/step_to_glb.py`。
+- 3D 资产**只接受 GLB**。服务端不做 CAD 转换：STEP/IGES/STL 由教师在三维建模
+  软件里导出 GLB 后上传。运行时不引入 CAD 内核（无 cadquery-ocp / vtk / trimesh）。
 - 密钥只走 `.env` / 环境变量，禁止进文档、脚本、日志与 git。
 
 ## 代码组织
@@ -50,7 +49,7 @@
 - 可重复的运维放 `scripts/ops/`；一次性程序放 `scripts/dev/`（完成即删）；
   结构迁移放 `scripts/migrations/`（版本化）。
 - **Server 可被 Scripts 调用，Server 不得导入 Scripts**；不留转发模块，不复制实现。
-- 分块、去重、CAD 转换、检索等通用能力只实现一份。
+- 分块、去重、检索等通用能力只实现一份。
 
 ## 证据分层（防幻觉）
 

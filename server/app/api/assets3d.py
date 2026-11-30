@@ -8,12 +8,9 @@
 from __future__ import annotations
 
 import logging
-import tempfile
-from pathlib import Path as FsPath
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from starlette.concurrency import run_in_threadpool
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
@@ -28,17 +25,10 @@ from app.core.patch import apply_patch
 from app.core.security import get_current_user, get_optional_user
 from app.core.time import iso_utc
 from app.db import get_session
-from app.api.media import media_payload, store_media_bytes
 from app.models import Asset3D, AssetCategory, Course, CourseStatus, KnowledgePoint, MediaFile, User
 from app.models.user import UserRole, utcnow
-from app.services.assets3d.converter import SUPPORTED_SUFFIXES
 
 logger = logging.getLogger(__name__)
-
-# 上传的 CAD 文件上限（STEP 装配体通常几 MB 到几十 MB）
-MAX_CAD_BYTES = 80 * 1024 * 1024
-# 转换产物也是媒体文件，必须受媒体上限约束；80MB CAD 可能生成更大的 GLB。
-MAX_CONVERTED_BYTES = 50 * 1024 * 1024
 
 
 def _courses_by_uuid(session: Session) -> dict[str, Course]:
@@ -282,91 +272,6 @@ def list_assets(
     courses = _courses_by_uuid(session)
     rows = [row for row in rows if _asset_visible(row, user, courses)]
     return {"count": len(rows), "assets": [payload(row, user) for row in rows]}
-
-
-@router.post("/assets3d/convert", summary="上传 STEP/IGES 并转换为 GLB")
-async def convert_cad(
-    file: UploadFile = File(...),
-    name: str = Form(default=""),
-    tolerance: float = Form(default=0.1),
-    user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
-) -> dict:
-    """教师上传 STEP/STP/IGES/STL，服务端转换成 GLB 并登记为媒体文件。
-
-    返回 ``{media, manifest, stats}``：前端拿到 ``media.media_uuid`` 作为
-    ``glb_path``、把 ``manifest`` 填进编辑器，再由教师补目录/知识点后保存。
-
-    CAD 依赖（cadquery-ocp / trimesh）是**延迟导入**的，服务启动时不加载；
-    转换在线程池里执行，不阻塞其它请求。单个装配体通常几秒到几十秒。
-    """
-    if user.role == UserRole.STUDENT:
-        raise HTTPException(status_code=403, detail="只有教师或管理员可以上传 CAD 模型")
-
-    raw_name = (file.filename or "model.step").replace("\\", "/").split("/")[-1]
-    suffix = FsPath(raw_name).suffix.lower()
-    if suffix not in SUPPORTED_SUFFIXES:
-        raise HTTPException(status_code=422, detail="只支持 .step / .stp / .iges / .igs / .stl 文件")
-
-    if file.size is not None and file.size > MAX_CAD_BYTES:
-        raise HTTPException(status_code=413, detail="文件超过 80MB 限制")
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=422, detail="文件为空")
-    if len(data) > MAX_CAD_BYTES:
-        raise HTTPException(status_code=413, detail="文件超过 80MB 限制")
-
-    if tolerance < 0.01 or tolerance > 2.0:
-        raise HTTPException(status_code=422, detail="tolerance 需在 0.01~2.0 之间")
-
-    from app.services.assets3d.converter import CadUnavailable, convert_file, model_id_from
-
-    if not name.strip():
-        name = model_id_from(raw_name)
-
-    with tempfile.TemporaryDirectory(prefix="mechmind-cad-") as tmp:
-        src = FsPath(tmp) / raw_name
-        src.write_bytes(data)
-        try:
-            manifest, stats = await run_in_threadpool(
-                convert_file,
-                src,
-                FsPath(tmp),
-                tolerance=tolerance,
-                model_id=model_id_from(raw_name),
-            )
-        except CadUnavailable as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001 - 转换失败的原因要原样告诉教师
-            logger.warning("CAD 转换失败：%s", exc)
-            raise HTTPException(status_code=422, detail=f"模型转换失败：{exc}") from exc
-
-        glb_bytes = (FsPath(tmp) / f"{stats['model_id']}.glb").read_bytes()
-        if len(glb_bytes) > MAX_CONVERTED_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"转换后的 GLB 超过 {MAX_CONVERTED_BYTES // (1024 * 1024)}MB 限制",
-            )
-
-    media = await store_media_bytes(
-        session,
-        glb_bytes,
-        filename=f"{name}.glb",
-        mime="model/gltf-binary",
-        uploader_id=user.id,
-    )
-    return {
-        "media": media_payload(media),
-        "manifest": manifest,
-        "stats": {
-            "parts": stats["parts"],
-            "triangles": stats["triangles"],
-            "glb_bytes": stats["glb_bytes"],
-            "elapsed": stats["elapsed"],
-            "warnings": stats["warnings"],
-        },
-        "suggested_name": name,
-    }
 
 
 @router.post("/assets3d", summary="创建 3D 资源")

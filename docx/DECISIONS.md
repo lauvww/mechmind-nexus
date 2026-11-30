@@ -132,12 +132,14 @@
 
 ## 5. 3D
 
-- **管线**：CAD（STEP/IGES/STL）→ GLB，实现在 `services/assets3d/converter.py`
-  （OCP + trimesh）；`scripts/ops/step_to_glb.py` 只是命令行入口。OCP 延迟导入，不拖慢启动。
-- 一个零件一个节点；同一刚体被拆成多个 solid 时用
-  `scripts/dev/assets3d/merge_glb_parts.py` 合并，否则求解器会把一个刚体当成两个构件。
-- 回转件节点原点必须落在自身回转轴上（`scripts/dev/assets3d/rebase_glb_origins.py`），
-  否则零件绕错误中心甩。
+- **服务端不做 CAD 转换**：3D 资产只接受 GLB。STEP/IGES/STL 由教师在三维建模软件里
+  导出 GLB 再上传。理由：转换后还要手写 manifest，普通教师没有这个精力；CAD 内核
+  （OCP + vtk）让运行时依赖多出 1.2 GB，收益不抵维护成本。`POST /assets3d/convert`
+  与 `services/assets3d/converter.py`、`manifest.py` 已删除，`cadquery-ocp` / `trimesh`
+  已从依赖移除。
+- 一个零件一个节点：同一刚体在建模软件里应保留为一个节点，拆成多个 solid 会让求解器
+  当成两个构件。回转件的节点原点要落在自身回转轴上，否则零件绕错误中心甩——这两条
+  现在由建模者在导出 GLB 时保证，服务端不再代劳。
 - 单模型 ≤5 MB；材质统一钢灰金属（`metalness 0.72 / roughness 0.3`）。**必须有环境反射**：
   场景用 `RoomEnvironment` + `PMREMGenerator` 生成程序化环境贴图（不加载 HDR 文件），
   渲染器开 ACES 色调映射。金属度高的表面没有 environment 时只剩黑色——旧版就是这样整机发黑。
@@ -205,7 +207,7 @@ server/app/services/
 2. `core/security.py` 是用户认证，`llm/security.py` 是供应商安全，不混用。
 3. **Server 可被 Scripts 调用，Server 不得导入 Scripts**；不为旧路径留转发模块，不复制实现。
 4. 判据：会被教师/学生在浏览器触发 → `server/app/`；不会但要反复跑（模型下载、索引构建、
-   CAD 批量转换）→ `scripts/ops/`；只对这一批数据有效 → `scripts/dev/`，完成即删。
+   索引标定）→ `scripts/ops/`；只对这一批数据有效 → `scripts/dev/`，完成即删。
 5. `scripts/dev/` 不进 git；`scripts/ops/` 与 `scripts/migrations/` 必须入库——克隆后要靠
    它们建索引、跑结构迁移。
 6. 结构迁移版本化在 `scripts/migrations/`（`mm_schema_migration` 记录版本，逐条事务提交，
@@ -215,8 +217,8 @@ server/app/services/
 
 边界：
 
-- **3D**：STEP/IGES/STL→GLB 是产品能力，教师走 `POST /assets3d/convert`；针对单个模型的
-  零件合并、原点修正、专用 manifest 才是 `scripts/dev/assets3d/` 的一次性程序。
+- **3D**：只接受 GLB，服务端不做 CAD 转换（见第 5 节）。建模软件里的零件合并、
+  原点修正由建模者在导出前完成，不再有对应的服务端能力或一次性脚本。
 - **教材**：教师上传 **md/txt** 走 `POST /knowledge/chunks/upload`
   （`services/knowledge/ingestion.py`）。**PDF 前后端都拒绝**，必须先离线转 Markdown 并
   清掉页眉页脚与 OCR 噪声；批量教材解析与旧库清洗在 `scripts/dev/corpus/`，通用入库与

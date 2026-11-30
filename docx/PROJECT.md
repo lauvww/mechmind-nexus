@@ -41,7 +41,7 @@
 - 配置：`server/.env`（不提交）；LLM 供应商可经管理端加密入库
 - 文档：`docx/`（`README.md` 为技术方案唯一真相源）
 - 测试：`server/tests/`（pytest）
-- 3D 转换：`server/app/services/assets3d/converter.py`，批量入口 `scripts/ops/step_to_glb.py`
+- 3D 资产：只接受 GLB（STEP/IGES 在三维建模软件里离线导出），服务端无 CAD 内核
 - 知识库：`server/data/mechmind.db`，正文不带书名 / 作者 / 路径
 
 ## 验证方式
