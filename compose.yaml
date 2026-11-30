@@ -1,0 +1,33 @@
+# 机理智枢：单容器部署（单进程 uvicorn + SQLite + 本地向量模型）。
+#
+# 数据与模型都不进镜像：
+#   ./server/data → /app/server/data   数据库、上传文件、.jwt_secret
+#   ./models      → /app/models        118 MB 向量模型（换模型只需换文件 + restart）
+#
+# 首次部署三步见 docx/DEPLOY.md「Docker」。
+services:
+  api:
+    build: .
+    image: mechmind-nexus:latest
+    restart: unless-stopped
+    # 环境变量沿用 server/.env；里面的相对路径（data/... 与 ../models/...）
+    # 正好对得上下面的挂载点，不用改。
+    env_file: server/.env
+    # 只监听回环：公网入口交给 Nginx/Caddy 反代并终止 TLS
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./server/data:/app/server/data
+      - ./models:/app/models
+    # 索引峰值约 1.3 GB + 嵌入模型 0.4 GB。超限只杀容器，不拖垮宿主机
+    mem_limit: 3g
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

@@ -74,6 +74,47 @@ npm run build      # 产出 web/dist，由 FastAPI 托管
 访问 `http://localhost:8000`（或部署域名）。认证用 `Authorization: Bearer` + localStorage，
 不用 cookie；127.0.0.1 与 localhost 的差异只影响 CORS/代理。
 
+## 2.1 Docker（可选）
+
+镜像里**不带**数据库、上传文件与向量模型，它们都靠挂载；镜像本身约 500 MB
+（无 CAD 内核）。`Dockerfile`、`.dockerignore`、`compose.yaml` 在仓库根目录。
+
+```bash
+# ① 结构迁移（幂等；每次升级代码后都跑一次）
+docker compose run --rm api python scripts/migrations/apply_light_migrations.py
+
+# ② 起服务（首次启动会自动建表并创建管理员）
+docker compose up -d
+
+# ③ 建向量索引（导入新资料后；语料没变可跳过，全量约 1 小时）
+docker compose run --rm api python scripts/ops/cli.py index-build --all
+
+# 状态与日志
+docker compose ps
+docker compose logs -f api
+```
+
+挂载与权限：
+
+| 宿主 | 容器 | 内容 |
+|---|---|---|
+| `./server/data` | `/app/server/data` | `mechmind.db`、`uploads/`、`.jwt_secret` |
+| `./models` | `/app/models` | `granite-embedding-97m-multilingual-r2/`（118 MB） |
+
+容器以 UID 10001 运行，bind mount 的属主必须能写，否则启动即失败：
+
+```bash
+sudo chown -R 10001:10001 server/data
+```
+
+`server/.env` 里的相对路径（`data/mechmind.db`、`../models/...`）正好对得上这两个
+挂载点，**不用改**。`.jwt_secret` 也在 `server/data` 里——它同时是 LLM 供应商 Key
+的派生密钥，这个目录丢了，管理端配的 Key 全部解不开。
+
+内存上限设成 3 GB：课程索引峰值约 1.3 GB、嵌入模型约 0.4 GB；超限时只杀容器，
+不会把宿主机拖死。公网部署时 Nginx 的 `client_max_body_size` 要 ≥ 60m
+（媒体上传 50 MB 上限）。
+
 ## 3. 环境变量（`server/.env`，不提交）
 
 | 变量 | 说明 |
