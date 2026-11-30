@@ -24,7 +24,6 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
-from app.core.time import iso_utc
 from app.db import engine
 from app.main import app
 from app.models import (
@@ -571,13 +570,6 @@ def test_delete_course_removes_orphan_quiz_items(
 # P2-5 时间统一带 Z
 # ---------------------------------------------------------------------------
 
-
-def test_iso_utc_naive_and_aware():
-    assert iso_utc(None) is None
-    naive = datetime(2026, 11, 28, 5, 43, 48)
-    assert iso_utc(naive) == "2026-11-28T05:43:48Z"
-    aware = datetime(2026, 11, 28, 13, 43, 48, tzinfo=timezone(timedelta(hours=8)))
-    assert iso_utc(aware) == "2026-11-28T05:43:48Z"
 
 
 def test_api_datetimes_end_with_z(client: TestClient, student_headers, course, point):

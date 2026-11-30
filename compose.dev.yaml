@@ -1,0 +1,28 @@
+# 开发用叠加文件：把 server/ 挂进容器，改完代码不用重建镜像。
+#
+#   docker compose -f compose.yaml -f compose.dev.yaml up -d
+#   docker compose -f compose.yaml -f compose.dev.yaml run --rm --no-deps api python -m pytest -q
+#
+# 前端不在挂载范围（镜像里是构建产物）：改前端仍然要 `docker compose build`，
+# 构建阶段会跑 vue-tsc + vite build。生产部署不要用本文件。
+services:
+  api:
+    # 挂载目录属主是宿主用户（root），容器里的 10001 写不了 __pycache__ / .pytest_cache。
+    # 开发容器用 root 跑，避免每次都要在宿主 chown；生产镜像仍是 10001。
+    user: "0:0"
+    volumes:
+      - ./server:/app/server
+      - ./models:/app/models
+    # 挂载后 uvicorn 直接跑宿主代码，--reload 让后端改动即时生效
+    command:
+      - python
+      - -m
+      - uvicorn
+      - app.main:app
+      - --app-dir
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --reload

@@ -163,10 +163,9 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    """登录请求：identifier 为新字段，email 保留给旧客户端。"""
+    """登录请求：``identifier`` 是邮箱或用户名。"""
 
-    identifier: str = Field(default="", max_length=255)
-    email: str = Field(default="", max_length=255)
+    identifier: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=1, max_length=128)
 
     @field_validator("password")
@@ -274,8 +273,7 @@ def login(
     三重防护：失败限速（429）、用户不存在时也跑一次 bcrypt（防时序枚举）、
     统一错误文案（不区分"无此账号"与"密码错误"）。
     """
-    # 老客户端可能发送 email；identifier 为空或全空格时回退到 email。
-    raw = (payload.identifier or "").strip() or (payload.email or "").strip()
+    raw = payload.identifier.strip()
     if not raw:
         raise HTTPException(status_code=422, detail="请输入邮箱或用户名")
     key = f"id:{raw.lower()}"

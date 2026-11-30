@@ -17,7 +17,7 @@ curl -s "$BASE/api/health"; echo
 echo
 echo "=========== 1. 登录 ==========="
 TOKEN=$(curl -s -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
-  -d "{\"email\":\"$EMAIL\",\"password\":\"$PASS\"}" | J 'd["access_token"]')
+  -d "{\"identifier\":\"$EMAIL\",\"password\":\"$PASS\"}" | J 'd["access_token"]')
 H="Authorization: Bearer $TOKEN"
 echo "token length = ${#TOKEN}"
 curl -s "$BASE/api/auth/me" -H "$H" | J 'd["email"], d["role"]'

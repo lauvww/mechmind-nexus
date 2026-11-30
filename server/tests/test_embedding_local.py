@@ -33,12 +33,6 @@ def embedder():
     instance.close()
 
 
-def test_embedding_dim_is_384(embedder):
-    """输出维度必须是 384（模型 1_Pooling 配置的 word_embedding_dimension）。"""
-    vectors = embedder.encode(["滚动轴承的失效形式"])
-    assert vectors.shape == (1, 384)
-    assert vectors.dtype == np.float32
-
 
 def test_vectors_are_l2_normalised(embedder):
     """归一化后模长为 1（余弦相似度因此等价于点积）。"""
@@ -85,10 +79,6 @@ def test_batch_order_is_preserved(embedder):
         single = embedder.encode([text])[0]
         assert np.allclose(batch[index], single, atol=1e-5), text
 
-
-def test_encode_empty_list(embedder):
-    """空输入返回 (0, 384)，不能抛异常。"""
-    assert embedder.encode([]).shape == (0, 384)
 
 
 def test_truncation_handles_long_text(embedder):

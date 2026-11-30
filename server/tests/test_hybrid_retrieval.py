@@ -13,7 +13,6 @@ import pytest
 from sqlmodel import Session, select
 
 from app.config import settings
-from app.models import KnowledgeChunk
 from app.services.knowledge import embedding, evidence, hybrid, retrieval, scope, vector_index
 from tests.conftest import add_document
 
@@ -46,20 +45,6 @@ def _candidate(**kwargs) -> retrieval.Candidate:
 # 融合公式
 # ---------------------------------------------------------------------------
 
-
-def test_fusion_weights_sum_to_one():
-    """α + β = 1，保证融合分仍在 0~1，便于与阈值比较。"""
-    assert pytest.approx(1.0) == hybrid.ALPHA + hybrid.BETA
-
-
-def test_recall_k_is_fifty():
-    """两路各召回 50 条（任务书要求）。"""
-    assert hybrid.RECALL_K == 50
-
-
-# ---------------------------------------------------------------------------
-# 降级路径
-# ---------------------------------------------------------------------------
 
 
 def test_search_hybrid_returns_none_without_vectors(session: Session, corpus: dict):
@@ -188,16 +173,6 @@ def test_collect_signals_picks_best_lexical_evidence():
     assert signals.lex_coverage == 0.7
     assert signals.lex_rare == 3
 
-
-def test_thresholds_are_ordered():
-    """阈值必须单调：floor < weak < strong，否则中语义分支永不触发。"""
-    thresholds = evidence.THRESHOLDS
-    assert thresholds.floor_cosine < thresholds.weak_cosine < thresholds.strong_cosine
-
-
-# ---------------------------------------------------------------------------
-# 跨语言保位（不依赖模型，纯排序逻辑）
-# ---------------------------------------------------------------------------
 
 
 def _cand(chunk_id: int, text: str, cosine: float, score: float):

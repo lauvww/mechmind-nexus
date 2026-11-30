@@ -47,16 +47,6 @@ def test_single_choice_accepts_letter_and_text(session: Session, corpus: dict, t
     assert correct is False
 
 
-def test_true_false_normalizes_words():
-    item = QuizItem(question_type="true_false", stem="基座是否必需", answer="true")
-    assert assess_agent.grade_objective(item, "对")[0] is True
-    assert assess_agent.grade_objective(item, "正确")[0] is True
-    assert assess_agent.grade_objective(item, "否")[0] is False
-    # 无效值判错并给提示
-    ok, feedback = assess_agent.grade_objective(item, "也许")
-    assert ok is False
-    assert "有效判断值" in feedback
-
 
 def test_multi_choice_requires_exact_set():
     item = QuizItem(

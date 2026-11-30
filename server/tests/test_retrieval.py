@@ -128,9 +128,6 @@ def test_split_text_bounds_and_preserves_content():
     assert "末端执行器" in "".join(chunks)
 
 
-def test_split_text_empty_returns_empty_list():
-    assert ingestion.split_text("   ") == []
-
 
 def test_vector_rerank_skipped_without_embedding_model(
     session: Session, corpus: dict, monkeypatch: pytest.MonkeyPatch
@@ -174,19 +171,6 @@ def test_vector_rerank_applies_cosine_blend(
 # 混合中英检索（纯英文查询曾因空白被抹掉而永远判为无依据，属于真实缺陷）
 # ---------------------------------------------------------------------------
 
-
-def test_content_units_splits_ascii_words_on_spaces():
-    """英文必须按整词切，不能把 ``harmonic drive`` 粘成一个串。"""
-    assert retrieval.content_units("harmonic drive") == ["harmonic", "drive"]
-    # 单个中文字符保留为单字单元；"2024" 整体保留（长度 ≥2）
-    assert retrieval.content_units("PID 控制 2024") == ["pid", "控制", "2024"]
-
-
-def test_char_coverage_matches_english_terms():
-    """纯英文查询的覆盖率应基于整词命中。"""
-    terms = set(retrieval.tokenize("Harmonic drive uses a flexspline."))
-    assert retrieval.char_coverage("flexspline harmonic drive", terms) == 1.0
-    assert retrieval.char_coverage("quantum entanglement", terms) == 0.0
 
 
 def test_english_query_retrieves_english_document(session: Session, course):

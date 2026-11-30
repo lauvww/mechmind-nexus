@@ -114,7 +114,7 @@ def session() -> Iterator[Session]:
 
 
 def _login(client: TestClient, email: str, password: str) -> str:
-    response = client.post("/api/auth/login", json={"email": email, "password": password})
+    response = client.post("/api/auth/login", json={"identifier": email, "password": password})
     assert response.status_code == 200, response.text
     return response.json()["access_token"]
 

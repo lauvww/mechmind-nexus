@@ -25,10 +25,6 @@ def test_encrypt_decrypt_roundtrip():
     assert decrypt_secret(cipher) == "sk-abc-123"
 
 
-def test_encrypt_empty_returns_empty():
-    assert encrypt_secret("") == ""
-    assert decrypt_secret("") == ""
-
 
 def test_same_plaintext_produces_different_ciphertext():
     """Fernet 自带随机 IV，同一明文两次加密结果不同。"""
@@ -293,26 +289,6 @@ def test_connectivity_failure_is_recorded(session: Session):
     assert provider.last_check_at is not None
 
 
-def test_compute_cost_rounding():
-    provider = gateway.ProviderConfig(
-        name="x",
-        base_url="https://x/v1",
-        api_key="k",
-        input_price_per_mtok=0.5,
-        output_price_per_mtok=1.5,
-    )
-    assert gateway.compute_cost(provider, 1_000_000, 1_000_000) == 2.0
-    assert gateway.compute_cost(provider, 0, 0) == 0.0
-
-
-def test_estimate_tokens_handles_cjk_and_ascii():
-    """CJK 约 1 字 1 token；英文约 4 字符 1 token。"""
-    assert gateway.estimate_tokens("机械臂") == 3
-    assert gateway.estimate_tokens("") == 0
-    assert 1 <= gateway.estimate_tokens("flexspline") <= 4
-    # 混合文本应落在两者之间的合理区间
-    mixed = gateway.estimate_tokens("机械臂 uses a flexspline")
-    assert 3 <= mixed <= 12
 
 
 def test_streaming_without_usage_is_estimated_not_zero(

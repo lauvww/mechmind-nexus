@@ -35,8 +35,15 @@ docker compose up -d --build                                # 改完代码重建
 docker compose run --rm --no-deps api python -m pytest -q    # 跑测试
 ```
 
-前端改动同样走重建：镜像构建会先跑 `vue-tsc --noEmit` 再 `vite build`，**类型错误会让
-构建失败**，不会把有问题的产物带进容器。
+更快的迭代用开发叠加文件——把 `server/` 挂进容器，改完不用重建，`--reload` 直接生效：
+
+```bash
+docker compose -f compose.yaml -f compose.dev.yaml up -d
+docker compose -f compose.yaml -f compose.dev.yaml run --rm --no-deps api python -m pytest -q
+```
+
+前端不在挂载范围（镜像里是构建产物）：改前端仍然要 `docker compose build`，构建阶段会先跑
+`vue-tsc --noEmit` 再 `vite build`，**类型错误会让构建失败**，不会把有问题的产物带进容器。
 
 ## 3. 结构迁移
 

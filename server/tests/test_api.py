@@ -27,7 +27,7 @@ def test_health(client: TestClient):
 
 
 def test_login_wrong_password(client: TestClient, teacher):
-    response = client.post("/api/auth/login", json={"email": teacher.email, "password": "wrong"})
+    response = client.post("/api/auth/login", json={"identifier": teacher.email, "password": "wrong"})
     assert response.status_code == 401
 
 
@@ -63,14 +63,6 @@ def test_register_rejects_at_in_username(client: TestClient):
     assert response.status_code == 422
 
 
-def test_login_old_client_email_field_still_works(client: TestClient, teacher):
-    """旧客户端只传 email 字段，identifier 为空时仍要能登录。"""
-    response = client.post(
-        "/api/auth/login",
-        json={"email": teacher.email, "password": "pass12345"},
-    )
-    assert response.status_code == 200
-
 
 def test_register_defaults_to_student(client: TestClient):
     response = client.post(
@@ -97,7 +89,7 @@ def test_me_requires_token(client: TestClient):
 
 def test_change_password_flow(client: TestClient, student):
     token = client.post(
-        "/api/auth/login", json={"email": student.email, "password": "pass12345"}
+        "/api/auth/login", json={"identifier": student.email, "password": "pass12345"}
     ).json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -116,7 +108,7 @@ def test_change_password_flow(client: TestClient, student):
     assert ok.status_code == 200
     # 新口令可登录
     assert client.post(
-        "/api/auth/login", json={"email": student.email, "password": "newpass123"}
+        "/api/auth/login", json={"identifier": student.email, "password": "newpass123"}
     ).status_code == 200
 
 
@@ -554,8 +546,6 @@ def test_assistant_answers_out_of_corpus_without_citations(
     client: TestClient, student_headers, corpus, monkeypatch: pytest.MonkeyPatch
 ):
     """库外问题也作答（模型知识），但引用为空——证据分层而不是拒答。"""
-    from app.services.llm.gateway import LLMResult
-
     async def _fake_stream(session, **kwargs):  # noqa: ANN001, ARG001
         yield {"type": "delta", "text": "这类问题可以按通用知识理解……"}
 

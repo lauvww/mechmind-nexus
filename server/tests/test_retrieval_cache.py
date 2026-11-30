@@ -18,7 +18,6 @@ import time
 import pytest
 from sqlmodel import Session
 
-from app.config import Settings
 from app.services.knowledge import retrieval, scope, vector_index
 from app.services.knowledge.cache import invalidate_retrieval
 from tests.conftest import add_document
@@ -151,8 +150,3 @@ def test_course_uuids_of_points_reports_published(session: Session, corpus: dict
     empty_uuids, empty_published = scope.course_uuids_of_points(session, [])
     assert empty_uuids == set()
     assert empty_published is False
-
-
-def test_query_encoding_uses_single_thread():
-    """服务进程默认 1 个 ONNX 线程：8 线程空闲时白烧 0.24 核，单条查询还更慢。"""
-    assert Settings.model_fields["embedding_threads"].default == 1

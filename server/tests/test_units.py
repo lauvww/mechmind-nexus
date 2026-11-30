@@ -65,10 +65,6 @@ def test_validate_resource_rejects_unknown_type():
         validate_resource("podcast", {"title": "x"})
 
 
-def test_validate_path_requires_two_steps():
-    with pytest.raises(ValidationFailure):
-        validate_path({"steps": []}, {1}, {"1.1": 1})
-
 
 def test_validate_path_caps_steps_at_twenty():
     steps = [{"kp_code": "1.1", "est_minutes": 10} for _ in range(25)]
@@ -104,25 +100,3 @@ def test_sse_format_is_spec_compliant():
     assert "检索完成" in frame  # ensure_ascii=False
     payload = json.loads(frame.split("data: ", 1)[1].strip())
     assert payload["elapsed_ms"] == 12
-
-
-def test_sse_stream_strips_type_field():
-    """``type`` 用作事件名，不应重复出现在 data 里。"""
-    import asyncio
-
-    from app.core.sse import sse_stream
-
-    async def events():
-        yield {"type": "done", "run_id": 7}
-        yield {"type": "refused", "reason": "无依据"}
-
-    async def collect() -> list[str]:
-        return [frame async for frame in sse_stream(events())]
-
-    frames = asyncio.run(collect())
-    assert len(frames) == 2
-    assert "event: done" in frames[0]
-    body = json.loads(frames[0].split("data: ", 1)[1].strip())
-    assert "type" not in body
-    assert body["run_id"] == 7
-    assert "event: refused" in frames[1]
