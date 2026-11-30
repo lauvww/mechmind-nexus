@@ -104,7 +104,7 @@ AI 辅导 / 练习评测 / 个性化课程学习中心（学习首页、章节�
   再上传（保留装配层级、节点名与材质）。运行时不引入 CAD 内核，依赖里没有 OCP / vtk。
 - 参数化图元：机构可用 `primitive` JSON 直接生成几何，无 GLB，体积从 MB 级降到 KB 级。
 - 查看器：`web/src/three/assemblyViewer.ts` + `Asset3DViewer.vue`。零件清单、爆炸、
-  声明式 `motions` 与约束图 `kinematics`、装配演示、视角预设、统一钢灰材质。
+  声明式 `motions` 与约束图 `kinematics`、装配演示、三张基准面与剖切、视角预设、统一钢灰材质。
 - manifest 只描述几何与运动：`dimensions_mm` / `nodes` / `motions` / `explode` /
   `assembly_steps` / `primitive` / `kinematics`。不记来源、许可与转换信息。
 - 齿轮只按传动比转，不逐齿啮合；空间机构（锥齿轮）不进平面求解器。

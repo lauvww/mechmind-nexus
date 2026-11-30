@@ -76,6 +76,13 @@ const playing = ref(false)
 const assemblyDone = ref(0)
 const assemblyTotal = ref(0)
 
+/** 剖切：'' = 关闭；x/y/z = 用哪个基准面切 */
+const sectionAxis = ref<'' | 'x' | 'y' | 'z'>('')
+const sectionOffset = ref(0.5)
+const sectionFlip = ref(false)
+/** 三个基准面常显（默认隐藏，剖切时当前那张总会显示） */
+const showDatum = ref(false)
+
 const parsedManifest = ref<AssemblyManifest | null>(null)
 
 /** 传了 height 就用固定像素（预览弹窗）；否则填满父容器（列表页让画布尽量大）。 */
@@ -200,6 +207,7 @@ async function load(): Promise<void> {
       loadedGlbPath = props.glbPath
       parts.value = instance.partList()
       assemblyTotal.value = instance.assemblyProgress().total
+      syncSection()
       status.value = 'ready'
       message.value = manifestError.value
       emit('loaded', parts.value)
@@ -306,6 +314,34 @@ function resetView(): void {
   viewer.value?.resetView()
 }
 
+function onSectionAxis(value: string | number | boolean | undefined): void {
+  sectionAxis.value = String(value ?? '') as '' | 'x' | 'y' | 'z'
+  viewer.value?.setSectionAxis(sectionAxis.value || null)
+}
+
+function onSectionOffset(value: number | number[]): void {
+  sectionOffset.value = Array.isArray(value) ? value[0] : value
+  viewer.value?.setSectionOffset(sectionOffset.value)
+}
+
+function toggleSectionFlip(): void {
+  sectionFlip.value = !sectionFlip.value
+  viewer.value?.setSectionFlip(sectionFlip.value)
+}
+
+function onShowDatum(value: boolean | string | number): void {
+  showDatum.value = Boolean(value)
+  viewer.value?.setDatumPlanesVisible(showDatum.value)
+}
+
+/** 换模型后剖切由 Viewer 复位，界面跟着同步，避免滑块停在上一件的数值上 */
+function syncSection(): void {
+  const state = viewer.value?.sectionState()
+  sectionAxis.value = state?.axis ?? ''
+  sectionOffset.value = state?.offset ?? 0.5
+  sectionFlip.value = state?.flip ?? false
+}
+
 function startAssembly(): void {
   const instance = viewer.value
   if (!instance) return
@@ -381,6 +417,7 @@ onMounted(() => {
       joints,
       driverAngle: () => viewer.value?.driverAngleDeg() ?? null,
       materialInfo: () => viewer.value?.materialInfo() ?? null,
+      sectionState: () => viewer.value?.sectionState() ?? null,
       highlightStats: () => viewer.value?.highlightStats()
         ?? { litMeshes: 0, totalMeshes: 0, litParts: [] },
     }
@@ -469,6 +506,52 @@ onBeforeUnmount(() => {
         />
         <el-button size="small" @click="setExplode(0)">归零</el-button>
         <el-button size="small" @click="setExplode(1)">全部散开</el-button>
+      </section>
+
+      <section class="ctl">
+        <!-- 收进弹出面板：内联放开会把工具条挤到横向滚动，右侧按钮被切掉 -->
+        <el-popover placement="bottom-start" :width="286" trigger="click">
+          <template #reference>
+            <el-button size="small" :type="sectionAxis ? 'primary' : ''">
+              剖切{{ sectionAxis ? ` · ${sectionAxis.toUpperCase()}` : '' }}
+            </el-button>
+          </template>
+          <div class="section-panel">
+            <div class="section-row">
+              <span class="section-label">基准面</span>
+              <el-radio-group
+                :model-value="sectionAxis"
+                size="small"
+                @update:model-value="onSectionAxis"
+              >
+                <el-radio-button value="">关</el-radio-button>
+                <el-radio-button value="x">X</el-radio-button>
+                <el-radio-button value="y">Y</el-radio-button>
+                <el-radio-button value="z">Z</el-radio-button>
+              </el-radio-group>
+            </div>
+            <div v-if="sectionAxis" class="section-row">
+              <span class="section-label">位置</span>
+              <el-slider
+                class="section-slider"
+                :model-value="sectionOffset"
+                :min="0"
+                :max="1"
+                :step="0.01"
+                :format-tooltip="(v: number) => `${Math.round(v * 100)}%`"
+                @update:model-value="onSectionOffset"
+              />
+            </div>
+            <div class="section-row">
+              <el-button size="small" :disabled="!sectionAxis" @click="toggleSectionFlip">
+                反向
+              </el-button>
+              <el-checkbox :model-value="showDatum" size="small" @change="onShowDatum">
+                显示三个基准面
+              </el-checkbox>
+            </div>
+          </div>
+        </el-popover>
       </section>
 
       <section class="ctl">
@@ -722,6 +805,30 @@ onBeforeUnmount(() => {
   width: 82px;
 }
 
+.section-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.section-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.section-label {
+  flex: none;
+  width: 40px;
+  font-size: 12px;
+  color: var(--mm-text-muted);
+}
+
+.section-slider {
+  flex: 1;
+  margin: 0 6px 0 0;
+}
+
 .head-actions {
   display: flex;
   align-items: center;
@@ -740,6 +847,9 @@ onBeforeUnmount(() => {
 }
 
 .viewer-title {
+  /* 工具条变长后标题曾被压成一个字：固定不收缩，超长才省略 */
+  flex: none;
+  max-width: 132px;
   padding-right: 12px;
   margin-right: 2px;
   border-right: 1px solid var(--mm-border);

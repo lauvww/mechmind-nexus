@@ -109,6 +109,13 @@ const HIGHLIGHT_COLOR = new THREE.Color(0x2f6bff)
 const DEFAULT_EXPLODE_DISTANCE = 0.55
 const CAMERA_TWEEN_MS = 520
 const ASSEMBLY_TWEEN_MS = 640
+/**
+ * 「停用」状态的裁剪平面常数：平面方程是 ``n·p + c > 0`` 才保留，c 取一个大正数，
+ * 任何模型点都在保留侧，等价于不裁剪，又不用增删平面（增删会触发着色器重编译）。
+ */
+const CLIP_DISABLED = 1e6
+/** 三个基准面的颜色：X 红 / Y 绿 / Z 蓝，与 CAD 习惯一致 */
+const DATUM_COLORS = { x: 0xe05252, y: 0x3f9d5a, z: 0x3b74d8 } as const
 
 function easeInOut(t: number): number {
   return t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2
@@ -129,7 +136,6 @@ export class AssemblyViewer {
   private readonly camera: THREE.PerspectiveCamera
   private readonly renderer: THREE.WebGLRenderer
   private readonly controls: OrbitControls
-  private readonly grid: THREE.GridHelper
 
   private root: THREE.Object3D | null = null
   private manifest: AssemblyManifest | null = null
@@ -175,6 +181,32 @@ export class AssemblyViewer {
   private explodeDistanceRatio = DEFAULT_EXPLODE_DISTANCE
   private explodeAxis: Vec3 = [0, 1, 0]
   private explodeCustom: Record<string, { direction: Vec3; distance?: number }> = {}
+
+  /**
+   * 剖切用的三个基准面（法向分别是 X / Y / Z），**始终挂在每个材质上**。
+   *
+   * 不在启用/停用时增删数组元素：three.js 的裁剪平面数量参与着色器编译，改数量要
+   * 重新编译所有材质（切一次卡一下）。改成固定三张平面，停用时把 constant 推到包围盒
+   * 外——数学上等价于"不裁剪"，零重编译。
+   */
+  private readonly clipPlanes: THREE.Plane[] = [
+    new THREE.Plane(new THREE.Vector3(1, 0, 0), CLIP_DISABLED),
+    new THREE.Plane(new THREE.Vector3(0, 1, 0), CLIP_DISABLED),
+    new THREE.Plane(new THREE.Vector3(0, 0, 1), CLIP_DISABLED),
+  ]
+  /** 当前剖切轴；null = 不剖切 */
+  private sectionAxis: 'x' | 'y' | 'z' | null = null
+  /** 剖切位置，0 = 包围盒最小端，1 = 最大端 */
+  private sectionOffset = 0.5
+  /** 反向：从另一侧切掉 */
+  private sectionFlip = false
+  /** 三个基准面是否常显（默认隐藏，只有剖切时显示当前那张） */
+  private datumVisible = false
+  private readonly datumGroup = new THREE.Group()
+  private datumParts = {} as Record<'x' | 'y' | 'z', { mesh: THREE.Mesh; edge: THREE.LineSegments }>
+  private readonly modelBox = new THREE.Box3()
+  /** 模型材质（剖切时要统一改 side：壳体被切开后要看得到内表面） */
+  private modelMaterials: THREE.MeshStandardMaterial[] = []
 
   private playing = false
   private motionTime = 0
@@ -227,6 +259,8 @@ export class AssemblyViewer {
     // ACES 色调映射把高光压进可显示范围，避免反射处过曝成纯白块。
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 0.92
+    // 逐材质裁剪（剖切）必须先打开；关着时 material.clippingPlanes 会被忽略
+    this.renderer.localClippingEnabled = true
     host.appendChild(this.renderer.domElement)
 
     // 程序化室内环境（不加载 HDR 文件）：给 PBR 金属一个可信的反射来源
@@ -253,9 +287,10 @@ export class AssemblyViewer {
     rim.position.set(-2, 4, -6)
     this.scene.add(rim)
 
-    this.grid = new THREE.GridHelper(10, 20, 0xd1d5db, 0xe5e7eb)
-    this.grid.position.y = -0.5
-    this.scene.add(this.grid)
+    // 基准面默认隐藏；放在单独 group 里，剖切时只显示当前那张
+    this.buildDatumPlanes()
+    this.datumGroup.visible = false
+    this.scene.add(this.datumGroup)
 
     this.resizeObserver = new ResizeObserver(() => this.resize())
     this.resizeObserver.observe(host)
@@ -710,6 +745,7 @@ export class AssemblyViewer {
    */
   private unifyMaterials(): void {
     if (!this.root) return
+    this.modelMaterials = []
     const originals = new Set<THREE.Material>()
     const droppedTextures = new Set<THREE.Texture>()
     // 不变量：**每个 mesh 独占自己的材质实例**。
@@ -752,7 +788,10 @@ export class AssemblyViewer {
         if (!standard.map && !standard.normalMap) {
           standard.color.setHex(UNIFIED_METAL_COLOR)
         }
+        // 剖切：三个平面常驻，停用时靠 constant 推到模型外（见 clipPlanes 注释）
+        standard.clippingPlanes = this.clipPlanes
         standard.needsUpdate = true
+        this.modelMaterials.push(standard)
         return standard
       })
       mesh.material = Array.isArray(mesh.material) ? owned : owned[0]
@@ -787,6 +826,13 @@ export class AssemblyViewer {
     this.collectUnits()
     this.collectMotions()
     this.buildAssemblyQueue()
+    // 基准面与剖切都按包围盒定位；换资产时剖切状态归零，避免上一件的偏移套到新件上
+    this.modelBox.setFromObject(object)
+    this.sectionAxis = null
+    this.sectionOffset = 0.5
+    this.sectionFlip = false
+    this.layoutDatumPlanes()
+    this.applySection()
     this.frameObject()
     this.setView('iso', false)
     // 记录首次取景，作为「复位」的目标（OrbitControls.reset 只回构造时的位置，不适用）
@@ -1125,15 +1171,12 @@ export class AssemblyViewer {
   // 相机
   // ------------------------------------------------------------------
 
-  /** 把模型摆到视野中央：根节点保持归一化缩放，只移动相机与网格。 */
+  /** 把模型摆到视野中央：根节点保持归一化缩放，只移动相机。 */
   private frameObject(): void {
     if (!this.root) return
     const box = new THREE.Box3().setFromObject(this.root)
     const center = box.getCenter(new THREE.Vector3())
-    const radius = Math.max(box.getBoundingSphere(new THREE.Sphere()).radius, 1e-3)
     this.controls.target.copy(center)
-    this.grid.position.y = box.min.y - radius * 0.05
-    this.grid.scale.setScalar(Math.max(radius / 2, 0.4))
     this.fitBox.copy(box)
     this.collectFitSamples()
     const initialFit = this.fitForPoints(this.presetDirection('iso'), this.root.scale.x, center)
@@ -1417,6 +1460,180 @@ export class AssemblyViewer {
 
   assemblyProgress(): { done: number; total: number } {
     return { done: this.assembled, total: this.assemblyQueue.length }
+  }
+
+  // ------------------------------------------------------------------
+  // 基准面与剖切
+  // ------------------------------------------------------------------
+
+  /** 三个基准面：中心过模型包围盒中心，尺寸略大于模型。 */
+  private buildDatumPlanes(): void {
+    const geometry = new THREE.PlaneGeometry(1, 1)
+    const rotations: Record<'x' | 'y' | 'z', THREE.Euler> = {
+      // PlaneGeometry 默认在 XY 平面（法向 +Z）：转到对应法向
+      x: new THREE.Euler(0, Math.PI / 2, 0),
+      y: new THREE.Euler(-Math.PI / 2, 0, 0),
+      z: new THREE.Euler(0, 0, 0),
+    }
+    for (const axis of ['x', 'y', 'z'] as const) {
+      const color = DATUM_COLORS[axis]
+      const mesh = new THREE.Mesh(
+        geometry,
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.1,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      )
+      const edge = new THREE.LineSegments(
+        new THREE.EdgesGeometry(geometry),
+        new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.55 }),
+      )
+      const holder = new THREE.Group()
+      holder.rotation.copy(rotations[axis])
+      holder.add(mesh)
+      holder.add(edge)
+      holder.visible = false
+      this.datumGroup.add(holder)
+      this.datumParts[axis] = { mesh, edge }
+    }
+  }
+
+  /** 按当前模型包围盒摆放三个基准面（中心对齐）。 */
+  private layoutDatumPlanes(): void {
+    if (!this.root) return
+    const box = this.modelBox
+    const size = box.getSize(new THREE.Vector3())
+    const center = box.getCenter(new THREE.Vector3())
+    // 每张面按**该轴的截面尺寸**铺（X 面铺 Y×Z，Y 面铺 X×Z，Z 面铺 X×Y）：
+    // 用统一的正方形会让薄件（如 220×220×50 的齿轮系）的基准面大出一圈，
+    // 半透明填充把模型整体染色，看不出是"切面"。
+    const spans: Record<'x' | 'y' | 'z', [number, number]> = {
+      x: [size.z, size.y],
+      y: [size.x, size.z],
+      z: [size.x, size.y],
+    }
+    for (const axis of ['x', 'y', 'z'] as const) {
+      const part = this.datumParts[axis]
+      const holder = part.mesh.parent as THREE.Group | null
+      if (!holder) continue
+      const [w, h] = spans[axis]
+      holder.scale.set(Math.max(w, 1e-3), Math.max(h, 1e-3), 1)
+      holder.position.copy(center)
+    }
+  }
+
+  /**
+   * 应用剖切：把三个平面里的"当前轴"放到指定位置，其余推到包围盒外。
+   *
+   * ``offset`` 是 0..1 的相对位置（0 = 包围盒最小端），这样与模型实际尺寸无关，
+   * 换个资产不用改数值。``flip`` 让平面法向取反，从另一侧切掉。
+   */
+  private applySection(): void {
+    const box = this.modelBox
+    const min = box.min
+    const max = box.max
+    const center = box.getCenter(new THREE.Vector3())
+    const axes = ['x', 'y', 'z'] as const
+
+    for (let index = 0; index < axes.length; index += 1) {
+      const axis = axes[index]
+      const plane = this.clipPlanes[index]
+      const active = this.sectionAxis === axis
+      if (!active) {
+        plane.normal.set(axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0)
+        plane.constant = CLIP_DISABLED
+        continue
+      }
+      const low = min[axis]
+      const high = max[axis]
+      const position = low + (high - low) * THREE.MathUtils.clamp(this.sectionOffset, 0, 1)
+      const point = center.clone()
+      point[axis] = position
+      const normal = new THREE.Vector3(
+        axis === 'x' ? 1 : 0,
+        axis === 'y' ? 1 : 0,
+        axis === 'z' ? 1 : 0,
+      )
+      if (this.sectionFlip) normal.negate()
+      plane.setFromNormalAndCoplanarPoint(normal, point)
+    }
+
+    // 壳体（薄壁/封闭网格）被切开后，背面默认被剔除 → 看上去是个空洞。
+    // 剖切期间改成双面渲染，才能看到内壁；关掉再改回单面，正常显示不受影响。
+    const side = this.sectionAxis ? THREE.DoubleSide : THREE.FrontSide
+    for (const material of this.modelMaterials) {
+      if (material.side !== side) {
+        material.side = side
+        // side 参与着色器缓存键（DOUBLE_SIDED 宏），必须标记重编译
+        material.needsUpdate = true
+      }
+    }
+
+    // 基准面可见性：勾了"基准面"就三张都显示；否则只显示当前剖切的那张
+    for (const axis of axes) {
+      const part = this.datumParts[axis]
+      const holder = part.mesh.parent as THREE.Group | null
+      if (!holder) continue
+      const isActive = this.sectionAxis === axis
+      holder.visible = this.datumVisible || isActive
+      const fill = part.mesh.material as THREE.MeshBasicMaterial
+      const line = part.edge.material as THREE.LineBasicMaterial
+      fill.opacity = isActive ? 0.1 : 0.05
+      line.opacity = isActive ? 0.8 : 0.4
+      if (isActive) {
+        const position =
+          min[axis] + (max[axis] - min[axis]) * THREE.MathUtils.clamp(this.sectionOffset, 0, 1)
+        holder.position[axis] = position
+      } else {
+        holder.position[axis] = center[axis]
+      }
+    }
+    this.datumGroup.visible = this.datumVisible || this.sectionAxis !== null
+  }
+
+  /** 选择剖切轴（``null`` 关闭）。 */
+  setSectionAxis(axis: 'x' | 'y' | 'z' | null): void {
+    this.sectionAxis = axis
+    if (axis) this.datumVisible = this.datumVisible || false
+    this.applySection()
+  }
+
+  /** 移动剖切面（0 = 包围盒最小端，1 = 最大端）。 */
+  setSectionOffset(offset: number): void {
+    this.sectionOffset = THREE.MathUtils.clamp(offset, 0, 1)
+    this.applySection()
+  }
+
+  /** 反向：切掉另一半。 */
+  setSectionFlip(flip: boolean): void {
+    this.sectionFlip = flip
+    this.applySection()
+  }
+
+  /** 三个基准面常显/隐藏（默认隐藏）。 */
+  setDatumPlanesVisible(visible: boolean): void {
+    this.datumVisible = visible
+    this.applySection()
+  }
+
+  /** 剖切状态（界面同步与验收用）。 */
+  sectionState(): {
+    axis: 'x' | 'y' | 'z' | null
+    offset: number
+    flip: boolean
+    planesVisible: boolean
+    enabled: boolean
+  } {
+    return {
+      axis: this.sectionAxis,
+      offset: this.sectionOffset,
+      flip: this.sectionFlip,
+      planesVisible: this.datumVisible,
+      enabled: this.sectionAxis !== null,
+    }
   }
 
   // ------------------------------------------------------------------
@@ -1871,11 +2088,15 @@ export class AssemblyViewer {
     this.envTexture.dispose()
     this.pmrem.dispose()
     this.disposeModel()
+    for (const axis of ['x', 'y', 'z'] as const) {
+      const part = this.datumParts[axis]
+      if (!part) continue
+      part.mesh.geometry.dispose()
+      ;(part.mesh.material as THREE.Material).dispose()
+      part.edge.geometry.dispose()
+      ;(part.edge.material as THREE.Material).dispose()
+    }
     this.controls.dispose()
-    this.grid.geometry.dispose()
-    const gridMaterial = this.grid.material as THREE.Material | THREE.Material[]
-    if (Array.isArray(gridMaterial)) gridMaterial.forEach((item) => item.dispose())
-    else gridMaterial.dispose()
     this.renderer.dispose()
     this.renderer.forceContextLoss()
     if (this.renderer.domElement.parentNode) {
