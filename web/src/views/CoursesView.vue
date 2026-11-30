@@ -51,11 +51,84 @@ const STATUS_TEXT: Record<string, string> = {
 
 const courseCount = computed(() => store.courses.length)
 
-/** 书脊配色按课程顺序轮换，避免每本书都一个颜色。 */
-const TONES = ['navy', 'brick', 'forest', 'ochre', 'slate', 'teal', 'wine']
-function tone(index: number): string {
-  return TONES[index % TONES.length]
+/**
+ * 书封配色：按课程标识生成，不用固定色表。
+ *
+ * 为什么用哈希而不是 `Math.random()`：书架每次渲染都会重新计算颜色，
+ * 真随机会让同一门课刷新一次换一个颜色，看着像坏了。这里用课程 uuid 的
+ * FNV-1a 哈希取色相，同一门课永远同色，新课程自动得到新颜色。
+ *
+ * 色相只落在「布面书」的区间里：深色布面在 40–120° 的黄绿带会发土、发橄榄，
+ * 所以整段跳过；其余区间按家族分布（酒红 / 砖红 / 墨绿 / 深青 / 钢蓝 /
+ * 靛蓝 / 紫罗兰 / 紫红）。两本书色相至少差 22°，相邻不会撞色。
+ */
+const HUE_BANDS: Array<[number, number]> = [
+  [0, 14], // 酒红
+  [16, 30], // 砖红
+  [128, 158], // 墨绿
+  [168, 196], // 深青
+  [202, 230], // 钢蓝
+  [234, 264], // 靛蓝
+  [268, 298], // 紫罗兰
+  [304, 334], // 紫红
+]
+
+function hashValue(key: string): number {
+  let hash = 2166136261
+  for (let index = 0; index < key.length; index += 1) {
+    hash ^= key.charCodeAt(index)
+    hash = Math.imul(hash, 16777619)
+  }
+  return Math.abs(hash)
 }
+
+/** 把任意色相吸到最近的可用区间（区间外就往最近的区间边界靠）。 */
+function snapHue(hue: number): number {
+  let best = HUE_BANDS[0][0]
+  let bestDistance = Number.POSITIVE_INFINITY
+  for (const [start, end] of HUE_BANDS) {
+    const clamped = Math.min(Math.max(hue, start), end)
+    const distance = Math.abs(clamped - hue)
+    if (distance < bestDistance) {
+      bestDistance = distance
+      best = clamped
+    }
+  }
+  return best
+}
+
+function hueDistance(a: number, b: number): number {
+  const diff = Math.abs(a - b)
+  return Math.min(diff, 360 - diff)
+}
+
+const coverThemes = computed(() => {
+  const used: number[] = []
+  const themes = new Map<string, { from: string; to: string }>()
+  for (const course of store.courses) {
+    const seed = course.course_uuid
+    let hue = snapHue(hashValue(seed) % 360)
+    // 撞色时换到下一个家族的起点，而不是在区间里微调（微调会落回土色带）
+    let guard = 0
+    while (guard < HUE_BANDS.length && used.some((other) => hueDistance(other, hue) < 22)) {
+      const index = HUE_BANDS.findIndex(([start, end]) => hue >= start && hue <= end)
+      const next = HUE_BANDS[(index + 1 + guard) % HUE_BANDS.length]
+      hue = next[0] + (hashValue(`${seed}:${guard}`) % (next[1] - next[0] + 1))
+      guard += 1
+    }
+    used.push(hue)
+    const saturation = 28 + (hashValue(`${seed}:s`) % 11)
+    const lightness = 19 + (hashValue(`${seed}:l`) % 7)
+    // 第二档限亮：渐变最亮处若超过 30% 明度，11.5px 的简介文字对比度会掉到 3.5 以下
+    const toLightness = Math.min(lightness + 13, 30)
+    themes.set(seed, {
+      from: `hsl(${hue} ${saturation}% ${lightness}%)`,
+      to: `hsl(${(hue + 10) % 360} ${saturation - 5}% ${toLightness}%)`,
+    })
+  }
+  return themes
+})
+
 </script>
 
 <template>
@@ -82,10 +155,13 @@ function tone(index: number): string {
 
     <div v-else class="shelf">
       <article
-        v-for="(course, index) in store.courses"
+        v-for="course in store.courses"
         :key="course.course_uuid"
         class="book"
-        :class="`tone-${tone(index)}`"
+        :style="{
+          '--cover-from': coverThemes.get(course.course_uuid)?.from,
+          '--cover-to': coverThemes.get(course.course_uuid)?.to,
+        }"
         role="button"
         tabindex="0"
         :aria-label="`打开课程：${course.name}`"
@@ -152,19 +228,23 @@ function tone(index: number): string {
   margin-top: 4px;
 }
 
+/* 书架：网格排布，从左到右、逐行填满。
+   早期用 flex + justify-content:center，最后一行书少的时候会被居中，
+   第二行的左边缘与第一行错开半本书——加新课程时同样错位。
+   改成 grid 后每列宽度由同一套列轨道决定，任何行数都严格对齐；
+   auto-fill（不是 auto-fit）保证书少时不会被拉大。 */
 .shelf {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+  justify-content: start;
+  align-items: start;
   gap: 26px 20px;
   padding: 12px 6px 34px;
 }
 
 .book {
   position: relative;
-  flex: 0 0 196px;
-  width: 196px;
+  width: 100%;
   aspect-ratio: 0.69;
   min-height: 268px;
   border-radius: 3px 10px 10px 3px;
@@ -224,6 +304,9 @@ function tone(index: number): string {
   display: flex;
   flex-direction: column;
   color: #f8fafc;
+  /* 配色由课程标识哈希生成（见 script 里的 coverThemes），
+     这里只消费两个 CSS 变量，不再维护固定色表。 */
+  background: linear-gradient(145deg, var(--cover-from, #1b2f4a) 0%, var(--cover-to, #2f557b) 100%);
 }
 
 .book-cover::before {
@@ -296,7 +379,8 @@ function tone(index: number): string {
   margin: 0;
   font-size: 11.5px;
   line-height: 1.75;
-  color: rgba(255, 255, 255, 0.75);
+  /* 书封是深色布面，正文用 0.8 白：0.75 在浅一档的封面上会掉到 4:1 以下 */
+  color: rgba(255, 255, 255, 0.8);
   display: -webkit-box;
   -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
@@ -312,7 +396,7 @@ function tone(index: number): string {
   justify-content: space-between;
   gap: 8px;
   font-size: 10px;
-  color: rgba(255, 255, 255, 0.58);
+  color: rgba(255, 255, 255, 0.66);
 }
 
 .book-mark {
@@ -332,36 +416,12 @@ function tone(index: number): string {
   transform: translateX(0);
 }
 
-/* 书封配色 */
-.tone-navy .book-cover {
-  background: linear-gradient(145deg, #1b2f4a 0%, #2f557b 100%);
-}
-.tone-brick .book-cover {
-  background: linear-gradient(145deg, #5b2a23 0%, #8b4a37 100%);
-}
-.tone-forest .book-cover {
-  background: linear-gradient(145deg, #1f3b32 0%, #3d6554 100%);
-}
-.tone-ochre .book-cover {
-  background: linear-gradient(145deg, #5a431c 0%, #8f6b2d 100%);
-}
-.tone-slate .book-cover {
-  background: linear-gradient(145deg, #2b3440 0%, #4b5b6e 100%);
-}
-.tone-teal .book-cover {
-  background: linear-gradient(145deg, #173f45 0%, #2b6f72 100%);
-}
-.tone-wine .book-cover {
-  background: linear-gradient(145deg, #4a1f35 0%, #7a3a52 100%);
-}
-
 @media (max-width: 900px) {
   .shelf {
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
     gap: 18px 14px;
   }
   .book {
-    flex-basis: 160px;
-    width: 160px;
     min-height: 230px;
   }
   .book-title {
