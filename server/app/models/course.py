@@ -100,7 +100,6 @@ class KnowledgePoint(SQLModel, table=True):
     )
     code: str = Field(min_length=1, max_length=64)
     title: str = Field(max_length=255)
-    description: str = Field(default="", sa_column=Column(Text, nullable=False))
     chapter_no: int = Field(default=0)
     sort_order: int = Field(default=0)
     # 教材分组（例如“理论力学”“材料力学”）；空字符串表示课程只有一本教材

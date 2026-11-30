@@ -2,8 +2,10 @@
 /**
  * 章节学习工作区（个性化课程学习中心的第二层）。
  *
- * 结构：面包屑 → 章节标题与简介 → 核心知识 / 拓展知识 / 参考资料 →
+ * 结构：左侧章节目录（可收起）｜右侧正文。正文内依次为
+ * 面包屑 → 章节标题 → 核心知识 / 拓展知识 / 参考资料 →
  * 学习资源 → 三维演示（仅有关联资产时）→ 章节练习 → 上一章 / 完成本章 / 下一章。
+ * 「AI 助教」在右侧抽屉里打开，边看知识点边提问，不跳转到整页助手。
  *
  * 正文按 `mm_chunk_knowledge_point.relation_type` 分区渲染，长内容分段但
  * **不截断**公式与表格（见 utils/contentSplit.ts）；不显示原始书籍信息、
@@ -18,10 +20,12 @@ import { ElMessage } from 'element-plus'
 import * as learningApi from '@/api/learning'
 import MarkdownView from '@/components/MarkdownView.vue'
 import Asset3DViewer from '@/components/Asset3DViewer.vue'
+import AssistantChat from '@/components/AssistantChat.vue'
 import { splitContentSegments } from '@/utils/contentSplit'
 import { mediaUrl } from '@/utils/media'
 import { chapterStateLabel, chapterStateTone, masteryPercent } from '@/utils/learning'
-import type { ChapterDetail, ChapterSectionItem } from '@/api/types'
+import { assistantPanelOpen } from '@/utils/assistantPanel'
+import type { ChapterCard, ChapterDetail, ChapterSectionItem, LearningOverview } from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -30,6 +34,12 @@ const courseUuid = computed(() => String(route.params.courseUuid))
 const knowledgePointId = computed(() => Number(route.params.knowledgePointId))
 
 const detail = ref<ChapterDetail | null>(null)
+/** 本课程全部章节：左侧目录树用（与学习首页同一份数据源） */
+const overview = ref<LearningOverview | null>(null)
+/** 章节目录默认展开：学生抱怨"看不到别的章节"，这是主要导航 */
+const tocOpen = ref(true)
+/** 右侧 AI 助教面板（跨章节保持开合状态，见 utils/assistantPanel） */
+const assistantOpen = assistantPanelOpen
 const loading = ref(false)
 const loadError = ref('')
 const completing = ref(false)
@@ -46,10 +56,13 @@ async function load(): Promise<void> {
   loadError.value = ''
   try {
     // 章节正文与进度记录无依赖：并行加载，进度失败只提示，不废掉已加载正文。
-    const [chapter, progress] = await Promise.all([
+    const [chapter, progress, courseOverview] = await Promise.all([
       learningApi.getChapterDetail(courseUuid.value, knowledgePointId.value),
       learningApi.touchChapter(courseUuid.value, knowledgePointId.value).catch(() => null),
+      // 目录只是导航：加载失败不阻塞正文
+      learningApi.getLearningOverview(courseUuid.value).catch(() => null),
     ])
+    if (courseOverview) overview.value = courseOverview
     detail.value = progress
       ? { ...chapter, progress, chapter: { ...chapter.chapter, status: progress.status } }
       : chapter
@@ -64,7 +77,39 @@ async function load(): Promise<void> {
 }
 
 const chapterTitle = computed(() => detail.value?.chapter.title ?? '')
-const chapterDescription = computed(() => detail.value?.chapter.description ?? '')
+
+/**
+ * 左侧目录：按教材分组（工程力学 = 理论力学 + 材料力学，两本教材章号都从 1 开始），
+ * 只有一门教材时直接平铺，不显示多余的分组标题。
+ */
+const tocGroups = computed<Array<{ label: string; rows: ChapterCard[] }>>(() => {
+  const groups: Array<{ label: string; rows: ChapterCard[] }> = []
+  for (const row of overview.value?.chapters ?? []) {
+    const label = row.group_label ?? ''
+    const last = groups[groups.length - 1]
+    if (last && last.label === label) last.rows.push(row)
+    else groups.push({ label, rows: [row] })
+  }
+  return groups
+})
+
+const hasMultipleGroups = computed(
+  () => tocGroups.value.filter((group) => group.label).length > 1,
+)
+
+/** 标题本身带「第N章」，目录里拆成章号与标题两段，避免重复占行 */
+function tocTitle(row: ChapterCard): string {
+  const stripped = row.title.replace(/^第\s*\d+\s*章\s*/, '')
+  return stripped || row.title
+}
+
+function openChapter(kpId: number): void {
+  if (kpId === knowledgePointId.value) return
+  router.push({
+    name: 'chapter-learn',
+    params: { courseUuid: courseUuid.value, knowledgePointId: kpId },
+  })
+}
 
 /** 分区顺序由后端下发，前端不再维护第二份 core/supplementary/reference 顺序。 */
 const sectionKeys = computed<string[]>(() => detail.value?.section_order ?? [])
@@ -187,13 +232,9 @@ function openAssess(): void {
 }
 
 function askAssistant(): void {
-  router.push({
-    name: 'assistant',
-    query: {
-      course_uuid: courseUuid.value,
-      kp_id: String(knowledgePointId.value),
-    },
-  })
+  // 助教面板占 420px：窄屏下同时开目录会把正文挤到 600px 以内，先收目录。
+  if (window.innerWidth < 1800) tocOpen.value = false
+  assistantOpen.value = true
 }
 
 function resourceTypeLabel(type: string): string {
@@ -218,7 +259,33 @@ const RESOURCE_TONE: Record<string, string> = {
 </script>
 
 <template>
-  <div class="mm-page chapter-page">
+  <div class="mm-page chapter-shell">
+    <!-- 左侧章节目录：默认展开，可收起；点击直接跳到对应章节 -->
+    <aside v-if="tocOpen && overview" class="toc">
+      <div class="toc-head">
+        <span class="toc-head-title">章节目录</span>
+        <el-button text size="small" @click="tocOpen = false">收起</el-button>
+      </div>
+      <div class="toc-body">
+        <template v-for="group in tocGroups" :key="group.label || 'all'">
+          <div v-if="hasMultipleGroups && group.label" class="toc-group">{{ group.label }}</div>
+          <button
+            v-for="row in group.rows"
+            :key="row.kp_id"
+            type="button"
+            class="toc-item"
+            :class="{ active: row.kp_id === knowledgePointId }"
+            @click="openChapter(row.kp_id)"
+          >
+            <span class="toc-no">第 {{ row.chapter_no }} 章</span>
+            <span class="toc-title">{{ tocTitle(row) }}</span>
+            <span class="toc-state" :class="`is-${row.status}`" :title="chapterStateLabel(row.status)" />
+          </button>
+        </template>
+      </div>
+    </aside>
+
+    <div class="chapter-page">
     <el-skeleton v-if="loading && !detail" :rows="8" animated />
 
     <el-alert
@@ -261,10 +328,9 @@ const RESOURCE_TONE: Record<string, string> = {
             </el-tag>
           </div>
           <h2 class="chapter-title">{{ detail.chapter.title }}</h2>
-          <p v-if="chapterDescription" class="chapter-intro">{{ chapterDescription }}</p>
-          <p v-else class="mm-muted chapter-intro">本章暂无简介。</p>
         </div>
         <div class="chapter-head-actions">
+          <el-button v-if="!tocOpen && overview" text @click="tocOpen = true">章节目录</el-button>
           <el-button text @click="goBack">返回课程</el-button>
           <el-button @click="askAssistant">询问 AI 助教</el-button>
         </div>
@@ -396,15 +462,195 @@ const RESOURCE_TONE: Record<string, string> = {
 
       <p v-if="justCompleted" class="mm-muted done-tip">已记录本章完成，课程进度已更新。</p>
     </template>
+    </div>
+
+    <!-- 右侧 AI 助教：固定面板而不是模态抽屉——弹窗会锁住页面，
+         而这里要的就是"一边看知识点一边问"，正文必须还能滚动、还能点章节。 -->
+    <aside v-if="assistantOpen" class="ai-panel">
+      <div class="ai-panel-head">
+        <span>AI 助教</span>
+        <el-button text size="small" aria-label="收起 AI 助教" @click="assistantOpen = false">
+          <el-icon><Close /></el-icon>
+        </el-button>
+      </div>
+      <AssistantChat
+        compact
+        :history-limit="12"
+        :course-uuid="courseUuid"
+        :kp-id="knowledgePointId"
+        :course-name="detail?.course.name ?? ''"
+        :chapter-label="detail ? `第 ${detail.chapter.chapter_no} 章 · ${detail.chapter.title}` : ''"
+      />
+    </aside>
   </div>
 </template>
 
 <style scoped>
+/* 左侧目录 + 正文两栏；正文仍按 980 居中，宽屏不会贴边 */
+.chapter-shell {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
 .chapter-page {
+  flex: 1;
+  min-width: 0;
   max-width: 980px;
-  /* 只设 max-width 会让整页贴在左侧（宽屏下右侧空一大片），必须自己居中：
-     el-main 不给内容居中，页面根节点设了宽度上限就要配 auto 外边距。 */
   margin: 0 auto;
+}
+
+.toc {
+  position: sticky;
+  top: 12px;
+  flex: 0 0 236px;
+  width: 236px;
+  max-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius);
+  overflow: hidden;
+}
+
+.toc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 8px 7px 12px;
+  border-bottom: 1px solid var(--mm-border);
+}
+
+.toc-head-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.toc-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.toc-group {
+  font-size: 12px;
+  color: var(--mm-muted);
+  padding: 8px 8px 4px;
+}
+
+.toc-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--mm-text);
+}
+
+.toc-item:hover {
+  background: #f3f6fb;
+}
+
+.toc-item.active {
+  background: #eef4ff;
+  color: var(--mm-primary);
+  font-weight: 600;
+}
+
+.toc-no {
+  flex: none;
+  font-size: 11px;
+  color: var(--mm-muted);
+}
+
+.toc-item.active .toc-no {
+  color: var(--mm-primary);
+}
+
+.toc-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.toc-state {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: #d6dae1;
+}
+
+.toc-state.is-in_progress {
+  background: #f0a020;
+}
+
+.toc-state.is-completed {
+  background: #22a06b;
+}
+
+/* 右侧 AI 助教：参与布局的一列（sticky 跟随滚动），不遮住正文。
+   用模态抽屉会锁住页面，而这里要的是"一边看知识点一边问"。 */
+.ai-panel {
+  position: sticky;
+  top: 12px;
+  flex: 0 0 420px;
+  width: 420px;
+  height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius);
+  overflow: hidden;
+}
+
+.ai-panel-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 10px 10px 16px;
+  border-bottom: 1px solid var(--mm-border);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* 窄屏：助教面板改成贴右浮层，正文不再被压缩 */
+@media (max-width: 1200px) {
+  .ai-panel {
+    position: fixed;
+    top: 52px;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    height: auto;
+    width: min(420px, 100vw);
+    border-radius: 0;
+    box-shadow: -10px 0 28px rgba(15, 23, 42, 0.16);
+  }
+}
+
+/* 窄屏：目录改成浮层，不挤压正文 */
+@media (max-width: 1200px) {
+  .toc {
+    position: fixed;
+    left: 220px;
+    top: 64px;
+    bottom: 12px;
+    z-index: 30;
+    width: 260px;
+    max-height: none;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+  }
 }
 
 .crumb {
@@ -443,13 +689,6 @@ const RESOURCE_TONE: Record<string, string> = {
   margin: 8px 0 6px;
   font-size: 21px;
   line-height: 1.4;
-}
-
-.chapter-intro {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.75;
-  color: var(--mm-text);
 }
 
 .chapter-head-actions {

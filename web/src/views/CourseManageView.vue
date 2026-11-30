@@ -39,7 +39,6 @@ const pointForm = reactive({
   id: 0,
   code: '',
   title: '',
-  description: '',
   chapter_no: 1,
   sort_order: 10,
   status: 'published' as 'draft' | 'published' | 'archived',
@@ -132,7 +131,6 @@ function openCreatePoint(): void {
     id: 0,
     code: '',
     title: '',
-    description: '',
     chapter_no: maxChapter + 1,
     sort_order: maxSort + 10,
     status: 'published',
@@ -146,7 +144,6 @@ function openEditPoint(point: KnowledgePoint): void {
     id: point.id,
     code: point.code,
     title: point.title,
-    description: point.description ?? '',
     chapter_no: point.chapter_no,
     sort_order: point.sort_order,
     status: point.status,
@@ -164,7 +161,6 @@ async function savePoint(): Promise<void> {
     const payload = {
       code: pointForm.code.trim(),
       title: pointForm.title.trim(),
-      description: pointForm.description,
       chapter_no: pointForm.chapter_no,
       sort_order: pointForm.sort_order,
       status: pointForm.status,
@@ -398,9 +394,6 @@ function goResources(): void {
         </div>
         <el-form-item label="标题" required>
           <el-input v-model="pointForm.title" maxlength="200" placeholder="第1章 绪论" />
-        </el-form-item>
-        <el-form-item label="内容说明（可选）">
-          <el-input v-model="pointForm.description" type="textarea" :rows="3" />
         </el-form-item>
         <div class="row2">
           <el-form-item label="状态">

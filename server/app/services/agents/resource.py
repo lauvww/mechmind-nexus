@@ -93,8 +93,7 @@ def query_from_point(point: KnowledgePoint) -> str:
     会在整门课的 BM25 里拉到无关章节，把真正对应的知识点挤出候选池。
     章号只用于组织展示，不参与检索。
     """
-    parts = [point.title, point.description or ""]
-    return " ".join(part for part in parts if part).strip()
+    return point.title.strip()
 
 
 def query_for_point(session: Session, point: KnowledgePoint, scope_ids: Optional[set[int]]) -> str:
@@ -140,7 +139,6 @@ def build_prompt(
     )
     user = (
         f"【知识点】{point.code} {point.title}\n"
-        f"【内容说明】{point.description or '（暂无）'}\n"
         f"【学习者画像】\n{profile_hint}\n\n"
         f"【参考资料】\n{context}\n\n"
         f"请生成一份{TYPE_LABELS.get(resource_type, resource_type)}，"

@@ -16,6 +16,10 @@ const router = useRouter()
 const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
 
+function backToCourse(): void {
+  router.push({ name: 'course-detail', params: { courseUuid: courseUuid.value } })
+}
+
 /**
  * 章节筛选：从章节学习页带 `?kp_id=` 进来时，只列出本章的测验，
  * 不混入其他课程/章节的题目（后端按 kp_id 精确过滤）。
@@ -173,9 +177,10 @@ const scoreText = computed(() => {
 <template>
   <div class="mm-page">
     <div class="mm-page-title">
-      <div>
+      <div class="title-row">
         <h2>练习测评</h2>
-        <div class="mm-muted sub">提交后自动批改，并根据答题情况更新知识点掌握度</div>
+        <span class="mm-muted sub-inline">提交后自动批改，并根据答题情况更新知识点掌握度</span>
+        <el-button text size="small" class="back-link" @click="backToCourse">← 返回课程</el-button>
       </div>
     </div>
 
@@ -393,9 +398,19 @@ const scoreText = computed(() => {
 </template>
 
 <style scoped>
-.sub {
-  font-size: 13px;
-  margin-top: 4px;
+.title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sub-inline {
+  font-size: 12.5px;
+}
+
+.back-link {
+  margin-left: 2px;
 }
 
 .layout {

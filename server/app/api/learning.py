@@ -544,7 +544,6 @@ def learning_overview(
             {
                 "kp_id": kp_id,
                 "title": point.title,
-                "description": point.description,
                 "chapter_no": point.chapter_no,
                 "group_label": point.group_label,
                 "status": _chapter_state(row),
@@ -689,7 +688,6 @@ def chapter_detail(
         "chapter": {
             "id": knowledge_point_id,
             "title": point.title,
-            "description": point.description,
             "chapter_no": point.chapter_no,
             "group_label": point.group_label,
             "status": _chapter_state(progress),

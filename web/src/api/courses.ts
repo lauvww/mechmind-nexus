@@ -55,7 +55,6 @@ export async function createKnowledgePoint(
   payload: {
     code: string
     title: string
-    description?: string
     chapter_no?: number
     sort_order?: number
     status?: string
@@ -70,7 +69,7 @@ export async function createKnowledgePoint(
 
 export async function updateKnowledgePoint(
   pointId: number,
-  payload: Partial<Pick<KnowledgePoint, 'code' | 'title' | 'description' | 'chapter_no' | 'sort_order' | 'status'>>,
+  payload: Partial<Pick<KnowledgePoint, 'code' | 'title' | 'chapter_no' | 'sort_order' | 'status'>>,
 ): Promise<KnowledgePoint> {
   const { data } = await http.patch<KnowledgePoint>(`/v1/mechmind/knowledge-points/${pointId}`, payload)
   return data

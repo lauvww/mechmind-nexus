@@ -13,15 +13,20 @@ function pathStatusLabel(status: string): string {
  * 让路径不是黑盒——这也是 A3 对"可解释"的隐性要求。
  */
 import { computed, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { useCourseStore } from '@/stores/course'
 import type { LearningPath, LearningPathStep } from '@/api/types'
 
 const route = useRoute()
+const router = useRouter()
 const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
+
+function backToCourse(): void {
+  router.push({ name: 'course-detail', params: { courseUuid: courseUuid.value } })
+}
 
 const path = ref<LearningPath | null>(null)
 const loading = ref(false)
@@ -97,9 +102,10 @@ function readableReason(text: string): string {
 <template>
   <div class="mm-page">
     <div class="mm-page-title">
-      <div>
+      <div class="title-row">
         <h2>学习路径</h2>
-        <div class="mm-muted sub">根据你的学习情况和知识点掌握程度安排学习顺序</div>
+        <span class="mm-muted sub-inline">根据你的学习情况和知识点掌握程度安排学习顺序</span>
+        <el-button text size="small" class="back-link" @click="backToCourse">← 返回课程</el-button>
       </div>
     </div>
 
@@ -170,9 +176,19 @@ function readableReason(text: string): string {
 </template>
 
 <style scoped>
-.sub {
-  font-size: 13px;
-  margin-top: 4px;
+.title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sub-inline {
+  font-size: 12.5px;
+}
+
+.back-link {
+  margin-left: 2px;
 }
 
 .block {

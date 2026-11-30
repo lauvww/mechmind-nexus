@@ -107,7 +107,6 @@ class KnowledgePointCreate(BaseModel):
 
     code: str = Field(min_length=1, max_length=64)
     title: str = Field(min_length=1, max_length=200)
-    description: str = ""
     chapter_no: int = 0
     sort_order: int = 0
     group_label: str = Field(default="", max_length=64)
@@ -119,7 +118,6 @@ class KnowledgePointUpdate(BaseModel):
 
     code: Optional[str] = None
     title: Optional[str] = None
-    description: Optional[str] = None
     chapter_no: Optional[int] = None
     sort_order: Optional[int] = None
     group_label: Optional[str] = None
@@ -161,7 +159,6 @@ def point_payload(point: KnowledgePoint) -> dict:
         "course_id": point.course_id,
         "code": point.code,
         "title": point.title,
-        "description": point.description,
         "chapter_no": point.chapter_no,
         "sort_order": point.sort_order,
         "group_label": point.group_label,
@@ -540,7 +537,6 @@ def create_point(
         course_id=int(course.id),
         code=payload.code.strip(),
         title=payload.title.strip(),
-        description=payload.description,
         chapter_no=payload.chapter_no,
         sort_order=order,
         group_label=payload.group_label,
@@ -570,7 +566,7 @@ def update_point(
 
     data = _update_fields(
         payload,
-        ("code", "title", "description", "chapter_no", "sort_order", "group_label", "status"),
+        ("code", "title", "chapter_no", "sort_order", "group_label", "status"),
     )
     if "code" in data and data["code"] != point.code:
         duplicate = session.exec(

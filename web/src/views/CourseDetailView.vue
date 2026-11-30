@@ -79,7 +79,7 @@ const chapters = computed<ChapterCard[]>(() => {
     if (!text) return true
     return (
       row.title.includes(text) ||
-      row.description.includes(text) ||
+      row.title.includes(text) ||
       String(row.chapter_no).includes(text)
     )
   })
@@ -239,7 +239,6 @@ function openManage(): void {
               </el-tag>
             </div>
             <h4 class="chapter-title">{{ chapter.title }}</h4>
-            <p v-if="chapter.description" class="mm-muted chapter-desc">{{ chapter.description }}</p>
             <div class="chapter-card-foot">
               <span v-if="chapter.mastery !== null" class="mm-muted">
                 掌握度 {{ masteryPercent(chapter.mastery) }}%
@@ -694,17 +693,6 @@ function openManage(): void {
   margin: 0;
   font-size: 15px;
   line-height: 1.45;
-}
-
-.chapter-desc {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.6;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
 .chapter-card-foot {

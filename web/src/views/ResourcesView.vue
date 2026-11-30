@@ -10,7 +10,7 @@
  * 4. 每个资源都展示完整 citations 与 license。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { useAuthStore } from '@/stores/auth'
@@ -32,8 +32,13 @@ const auth = useAuthStore()
 let abortController: AbortController | null = null
 let componentUnmounted = false
 const route = useRoute()
+const router = useRouter()
 const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
+
+function backToCourse(): void {
+  router.push({ name: 'course-detail', params: { courseUuid: courseUuid.value } })
+}
 /** 只有课程负责人（或管理员）能生成、审核、删除；与后端权限一致。 */
 const canEdit = computed(() => auth.canEditCourse(store.current?.course ?? null))
 
@@ -292,6 +297,7 @@ function summaryOf(row: Resource): string {
         <h2>学习资源</h2>
         <el-tag effect="plain" round size="small">{{ resourceTotal }} 份</el-tag>
         <span v-if="!canEdit" class="mm-muted sub-inline">讲义、导图、测验等学习材料</span>
+        <el-button text size="small" class="back-link" @click="backToCourse">← 返回课程</el-button>
       </div>
     </div>
 
@@ -548,6 +554,10 @@ function summaryOf(row: Resource): string {
 
 .sub-inline {
   font-size: 12.5px;
+}
+
+.back-link {
+  margin-left: 2px;
 }
 
 /* 生成区压成一行：标题与说明并排，省掉 el-card 默认 header 的整行高度 */

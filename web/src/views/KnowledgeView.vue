@@ -8,7 +8,7 @@
  * - 检索预览显示 `has_evidence`，让教师直观看到"哪些问题会被拒答"。
  */
 import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { useAuthStore } from '@/stores/auth'
@@ -17,9 +17,14 @@ import MarkdownView from '@/components/MarkdownView.vue'
 import type { IndexStatus, KnowledgeChunk, KnowledgePoint, SearchHit } from '@/api/types'
 
 const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
 const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
+
+function backToCourse(): void {
+  router.push({ name: 'course-detail', params: { courseUuid: courseUuid.value } })
+}
 /** 课程资料维护与后端 ensure_can_edit 对齐：仅课程负责人或管理员。 */
 const canEdit = computed(() => auth.canEditCourse(store.current?.course ?? null))
 
@@ -221,6 +226,7 @@ async function search(): Promise<void> {
         <div class="mm-muted sub">维护规范知识内容；一段内容可关联多个知识点</div>
       </div>
       <div class="actions">
+        <el-button text @click="backToCourse">← 返回课程</el-button>
         <el-button :loading="reindexing" :disabled="!canEdit" @click="reindex">更新索引</el-button>
         <el-button type="primary" :disabled="!canEdit" @click="openDialog">导入内容</el-button>
       </div>

@@ -98,6 +98,7 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     20: ("课程负责人回填（owner_id 为空的课程归管理员）", []),
     21: ("知识点教材分组标签 group_label", []),
     22: ("删除已废弃的内容块表 mm_content_block", []),
+    23: ("删除知识点简介列 description", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -262,6 +263,23 @@ def _apply_content_block_drop_migration(conn, version: int, name: str) -> list[s
     conn.exec_driver_sql("DROP TABLE mm_content_block")
     _record(conn, version, name)
     return [f"drop mm_content_block（{count} 行）"]
+
+
+def _apply_point_description_drop_migration(conn, version: int, name: str) -> list[str]:
+    """删除章级知识点的 description 列。
+
+    165 个知识点的简介全为空串，前端只能显示"本章暂无简介"这类占位文案；
+    简介不参与教学，也不再参与资源生成的提示词，整列删除而不是留着空字段。
+    """
+    names = _table_columns(conn, "mm_knowledge_point")
+    if names is None:
+        raise RuntimeError("表 mm_knowledge_point 不存在，请先启动应用完成建表")
+    changed: list[str] = []
+    if "description" in names:
+        conn.exec_driver_sql("ALTER TABLE mm_knowledge_point DROP COLUMN description")
+        changed.append("drop mm_knowledge_point.description")
+    _record(conn, version, name)
+    return changed
 
 
 def _apply_column_migration(conn, version: int, name: str, columns: list[tuple[str, str, str]]) -> list[str]:
@@ -551,6 +569,8 @@ def apply_migrations() -> int:
                     changed = _apply_group_label_migration(conn, version, name)
                 elif version == 22:
                     changed = _apply_content_block_drop_migration(conn, version, name)
+                elif version == 23:
+                    changed = _apply_point_description_drop_migration(conn, version, name)
                 elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:

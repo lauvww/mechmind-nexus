@@ -31,7 +31,6 @@ export interface KnowledgePoint {
   course_id: number
   code: string
   title: string
-  description: string
   chapter_no: number
   sort_order: number
   status: 'draft' | 'published' | 'archived'
@@ -59,7 +58,6 @@ export interface ChapterProgress {
 export interface ChapterCard {
   kp_id: number
   title: string
-  description: string
   chapter_no: number
   /** 教材分组（工程力学理力/材力），空字符串表示没有分组。 */
   group_label: string
@@ -166,7 +164,6 @@ export interface ChapterDetail {
   chapter: {
     id: number
     title: string
-    description: string
     chapter_no: number
     group_label: string
     status: ChapterState
