@@ -21,10 +21,15 @@
 | 导图 | markmap |
 | LLM | 统一 Gateway：OpenAI 兼容多供应商，Fernet 加密存 key，无 key 降级 |
 
-- **不引入** Redis / PostgreSQL / Celery / Docker / LangGraph / LangChain / 向量数据库。
+- **不引入** Redis / PostgreSQL / Celery / LangGraph / LangChain / 向量数据库。
+- **部署形态：Docker 优先**。仓库根目录 `Dockerfile` + `compose.yaml`，镜像只装代码与
+  依赖（约 580 MB，无 CAD 内核）；数据库、上传文件、`.jwt_secret` 与 118 MB 向量模型
+  全部挂卷，镜像重建不丢数据。改代码后 `docker compose up -d --build`（依赖层有缓存，
+  约 20 秒），测试在容器里跑（`docker compose run --rm --no-deps api python -m pytest -q`）。
+- 不用 Docker 时仍可用 `scripts/ops/api.sh` 起本机 `.venv` 版本；两条路径共用同一份
+  `server/requirements.txt`，不维护第二套依赖。
 - Gateway 必须容错：部分网关即使 `stream: false` 也返回 SSE，非流式路径要能聚合 `data:` 行。
 - 生产由 FastAPI 托管 `web/dist`，单端口 8000；开发用 Vite 代理 `/api`。
-- **只有一个 Python 环境**：项目根 `.venv`，脚本一律用它。
 
 ## 3. 知识库与检索
 

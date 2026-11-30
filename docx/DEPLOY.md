@@ -79,6 +79,14 @@ npm run build      # 产出 web/dist，由 FastAPI 托管
 镜像里**不带**数据库、上传文件与向量模型，它们都靠挂载；镜像本身约 500 MB
 （无 CAD 内核）。`Dockerfile`、`.dockerignore`、`compose.yaml` 在仓库根目录。
 
+日常开发也用同一份镜像：
+
+```bash
+docker compose up -d --build          # 改完代码重建（依赖层有缓存，约 20 秒）
+docker compose run --rm --no-deps api python -m pytest -q   # 跑测试
+docker compose logs -f api            # 看日志
+```
+
 ```bash
 # ① 结构迁移（幂等；每次升级代码后都跑一次）
 docker compose run --rm api python scripts/migrations/apply_light_migrations.py
@@ -114,6 +122,11 @@ sudo chown -R 10001:10001 server/data
 内存上限设成 3 GB：课程索引峰值约 1.3 GB、嵌入模型约 0.4 GB；超限时只杀容器，
 不会把宿主机拖死。公网部署时 Nginx 的 `client_max_body_size` 要 ≥ 60m
 （媒体上传 50 MB 上限）。
+
+**开发机（WSL2）的代理**：Docker 拉镜像要经宿主机代理，而 WSL 的默认网关每次重启
+都会变。开发机上装了 `docker-proxy-refresh`（写到 `/usr/local/bin`，开机由
+`docker-proxy-env.service` 自动刷新 daemon 侧）；如果 `docker build` 突然拉不到包，
+跑一次 `docker-proxy-refresh` 即可。
 
 ## 3. 环境变量（`server/.env`，不提交）
 

@@ -20,7 +20,9 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     OPENBLAS_NUM_THREADS=1 \
-    OMP_NUM_THREADS=1
+    OMP_NUM_THREADS=1 \
+    # app 包在 server/ 下：让容器里的 `python -m pytest` 与运维脚本都能直接 import app
+    PYTHONPATH=/app/server
 
 WORKDIR /app
 

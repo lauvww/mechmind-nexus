@@ -24,7 +24,10 @@ python3 -m venv .venv
 # 配置
 cp server/.env.example server/.env     # 填 JWT_SECRET 与管理员账号
 
-# 启动（幂等，健康检查通过才返回）
+# 启动（推荐：Docker；镜像不含数据与模型，全部挂卷）
+docker compose up -d --build
+
+# 或者不用 Docker（需要本机 .venv）
 bash scripts/ops/api.sh start
 
 # 停止 / 重启 / 状态 / 日志
