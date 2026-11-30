@@ -25,7 +25,10 @@ const props = defineProps<{
 }>()
 
 const svgRef = ref<SVGSVGElement | null>(null)
+const wrapRef = ref<HTMLDivElement | null>(null)
 const renderError = ref('')
+/** 全屏状态：原生 Fullscreen API，Esc 退出，不需要额外关闭按钮 */
+const isFullscreen = ref(false)
 let markmap: Markmap | null = null
 
 function escapeHtml(text: string): string {
@@ -153,14 +156,61 @@ watch(
   { deep: true },
 )
 
+/**
+ * 全屏切换。
+ *
+ * 全屏后容器尺寸变了，必须重新 fit，否则导图仍停在旧的缩放比例上、只占左上角
+ * 一小块。``fullscreenchange`` 在尺寸生效之后触发，比手动 setTimeout 可靠。
+ */
+async function toggleFullscreen(): Promise<void> {
+  const target = wrapRef.value
+  if (!target) return
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen()
+    } else {
+      await target.requestFullscreen()
+    }
+  } catch (error) {
+    renderError.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+function onFullscreenChange(): void {
+  isFullscreen.value = document.fullscreenElement === wrapRef.value
+  // 尺寸变化要等一帧才算完，此时 fit 才能读到新 rect
+  requestAnimationFrame(() => fitWhenReady())
+}
+
+onMounted(() => document.addEventListener('fullscreenchange', onFullscreenChange))
+
 onBeforeUnmount(() => {
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  if (document.fullscreenElement === wrapRef.value) {
+    void document.exitFullscreen().catch(() => undefined)
+  }
   markmap?.destroy()
   markmap = null
 })
 </script>
 
 <template>
-  <div class="mindmap" :style="{ height: `${height ?? 420}px` }">
+  <div
+    ref="wrapRef"
+    class="mindmap"
+    :class="{ 'is-fullscreen': isFullscreen }"
+    :style="isFullscreen ? undefined : { height: `${height ?? 420}px` }"
+  >
+    <button
+      type="button"
+      class="fullscreen-btn"
+      :title="isFullscreen ? '退出全屏（Esc）' : '全屏查看'"
+      :aria-label="isFullscreen ? '退出全屏' : '全屏查看'"
+      @click.stop="toggleFullscreen"
+    >
+      <el-icon v-if="isFullscreen"><Close /></el-icon>
+      <el-icon v-else><FullScreen /></el-icon>
+    </button>
     <svg ref="svgRef" class="mindmap-svg" />
     <el-alert
       v-if="renderError"
@@ -182,6 +232,43 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   background: #fff;
   overflow: hidden;
+}
+
+/* 全屏时撑满屏幕：高度由 :fullscreen 提供，内联 height 会被这里覆盖 */
+.mindmap.is-fullscreen {
+  height: 100vh;
+  border: none;
+  border-radius: 0;
+  background: #fff;
+}
+
+.mindmap.is-fullscreen .fullscreen-btn {
+  top: 16px;
+  right: 16px;
+}
+
+.fullscreen-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--mm-border);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--mm-muted);
+  cursor: pointer;
+  transition: 0.15s;
+}
+
+.fullscreen-btn:hover {
+  color: var(--mm-primary);
+  border-color: var(--mm-primary);
 }
 
 .mindmap-svg {

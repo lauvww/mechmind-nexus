@@ -402,6 +402,9 @@ const RESOURCE_TONE: Record<string, string> = {
 <style scoped>
 .chapter-page {
   max-width: 980px;
+  /* 只设 max-width 会让整页贴在左侧（宽屏下右侧空一大片），必须自己居中：
+     el-main 不给内容居中，页面根节点设了宽度上限就要配 auto 外边距。 */
+  margin: 0 auto;
 }
 
 .crumb {

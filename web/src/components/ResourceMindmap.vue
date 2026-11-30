@@ -1,12 +1,18 @@
 <script setup lang="ts">
 /**
  * 思维导图资源卡片：markmap 渲染 + 节点统计。
+ *
+ * 高度可配：详情弹窗比列表预览宽得多，用同一个高度会让导图缩成一小块。
  */
 import { computed } from 'vue'
 import MindmapView from '@/components/MindmapView.vue'
 import { normalizeMindmap, type MindmapNodeData } from '@/utils/resourceContent'
 
-const props = defineProps<{ content: Record<string, unknown> }>()
+const props = defineProps<{
+  content: Record<string, unknown>
+  /** 导图画布高度（px）。 */
+  height?: number
+}>()
 
 const mindmap = computed(() => normalizeMindmap(props.content))
 
@@ -26,15 +32,19 @@ const depth = computed(() => depthOf(mindmap.value.children))
 <template>
   <div class="mindmap-resource">
     <div class="mm-muted meta">
-      共 {{ nodeCount }} 个节点 · {{ depth }} 层 · 支持滚轮缩放、点击节点折叠/展开
+      共 {{ nodeCount }} 个节点 · {{ depth }} 层 · 滚轮缩放，右上角可全屏
     </div>
-    <MindmapView :title="mindmap.title" :children="mindmap.children" :height="460" />
+    <MindmapView
+      :title="mindmap.title"
+      :children="mindmap.children"
+      :height="height ?? 460"
+    />
   </div>
 </template>
 
 <style scoped>
 .meta {
   font-size: 12px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 </style>

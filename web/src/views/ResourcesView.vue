@@ -288,22 +288,18 @@ function summaryOf(row: Resource): string {
 <template>
   <div class="mm-page">
     <div class="mm-page-title">
-      <div>
+      <div class="title-row">
         <h2>学习资源</h2>
-        <div class="mm-muted sub">
-          {{ canEdit ? '为课程准备讲义、导图、测验等学习材料' : '讲义、导图、测验等学习材料' }}
-        </div>
+        <el-tag effect="plain" round size="small">{{ resourceTotal }} 份</el-tag>
+        <span v-if="!canEdit" class="mm-muted sub-inline">讲义、导图、测验等学习材料</span>
       </div>
-      <el-tag effect="plain" round>{{ resourceTotal }} 份资源</el-tag>
     </div>
 
-    <el-card v-if="canEdit" shadow="never" class="block">
-      <template #header>
-        <div class="card-head">
-          <span>生成资源</span>
-          <span class="mm-muted hint">五类资源：讲义 / 导图 / 测验 / 阅读 / 动画脚本</span>
-        </div>
-      </template>
+    <el-card v-if="canEdit" shadow="never" class="gen-card">
+      <div class="gen-head">
+        <h3>生成资源</h3>
+        <span class="mm-muted hint">五类：讲义 / 导图 / 测验 / 阅读 / 动画脚本</span>
+      </div>
       <div class="gen-row">
         <el-select
           v-model="generateForm.kp_id"
@@ -372,48 +368,46 @@ function summaryOf(row: Resource): string {
           class="degraded-note"
         />
 
-        <ResourceContent :resource="lastResult" class="preview-body" />
+        <ResourceContent :resource="lastResult" :mindmap-height="560" class="preview-body" />
         <CitationList :citations="lastResult.citations" />
       </div>
     </el-card>
 
-    <el-card shadow="never" class="block">
-      <template #header>
-        <div class="card-head">
-          <span>资源列表</span>
-          <div class="filters">
-            <el-input
-              v-model="keyword"
-              placeholder="搜索标题"
-              clearable
-              size="small"
-              style="width: 160px"
-            />
-            <el-select
-              v-model="filterType"
-              clearable
-              placeholder="全部类型"
-              size="small"
-              style="width: 130px"
-              @change="refresh"
-            >
-              <el-option v-for="type in TYPES" :key="type.value" :label="type.label" :value="type.value" />
-            </el-select>
-            <el-select
-              v-model="filterStatus"
-              clearable
-              placeholder="全部状态"
-              size="small"
-              style="width: 120px"
-              @change="refresh"
-            >
-              <el-option label="待审核" value="draft" />
-              <el-option label="已通过" value="approved" />
-              <el-option label="已驳回" value="rejected" />
-            </el-select>
-          </div>
+    <el-card shadow="never" class="list-card">
+      <div class="list-bar">
+        <span class="list-title">资源列表</span>
+        <div class="filters">
+          <el-input
+            v-model="keyword"
+            placeholder="搜索标题"
+            clearable
+            size="small"
+            style="width: 160px"
+          />
+          <el-select
+            v-model="filterType"
+            clearable
+            placeholder="全部类型"
+            size="small"
+            style="width: 130px"
+            @change="refresh"
+          >
+            <el-option v-for="type in TYPES" :key="type.value" :label="type.label" :value="type.value" />
+          </el-select>
+          <el-select
+            v-model="filterStatus"
+            clearable
+            placeholder="全部状态"
+            size="small"
+            style="width: 120px"
+            @change="refresh"
+          >
+            <el-option label="待审核" value="draft" />
+            <el-option label="已通过" value="approved" />
+            <el-option label="已驳回" value="rejected" />
+          </el-select>
         </div>
-      </template>
+      </div>
 
       <div v-loading="loading" class="resource-grid">
         <div
@@ -483,7 +477,7 @@ function summaryOf(row: Resource): string {
       />
     </el-card>
 
-    <el-dialog v-model="detailDialog" width="900px" top="5vh" class="resource-dialog">
+    <el-dialog v-model="detailDialog" width="min(1180px, 92vw)" top="5vh" class="resource-dialog">
       <template #header>
         <div class="dialog-head">
           <span class="dialog-title">{{ detail?.title }}</span>
@@ -517,7 +511,7 @@ function summaryOf(row: Resource): string {
         />
 
         <div class="dialog-body">
-          <ResourceContent :resource="detail" />
+          <ResourceContent :resource="detail" :mindmap-height="620" />
           <CitationList :citations="detail.citations" />
         </div>
 
@@ -545,22 +539,62 @@ function summaryOf(row: Resource): string {
 </template>
 
 <style scoped>
-.sub {
-  font-size: 13px;
-  margin-top: 4px;
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
-.block {
-  margin-bottom: 16px;
+.sub-inline {
+  font-size: 12.5px;
+}
+
+/* 生成区压成一行：标题与说明并排，省掉 el-card 默认 header 的整行高度 */
+.gen-card {
+  margin-bottom: 12px;
   border-radius: var(--mm-radius);
 }
 
-.card-head {
+.gen-card :deep(.el-card__body) {
+  padding: 10px 14px;
+}
+
+.gen-head {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: baseline;
   gap: 10px;
   flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.gen-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* 资源列表：标题与筛选并排，不留整行 header */
+.list-card {
+  border-radius: var(--mm-radius);
+}
+
+.list-card :deep(.el-card__body) {
+  padding: 12px 14px;
+}
+
+.list-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.list-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: auto;
 }
 
 .hint {
@@ -647,13 +681,13 @@ function summaryOf(row: Resource): string {
   border: 1px solid var(--mm-border);
   border-left-width: 4px;
   border-radius: 8px;
-  padding: 12px 14px;
+  padding: 10px 12px;
   background: #fff;
   cursor: pointer;
   transition: 0.15s;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .resource-card:hover {
@@ -684,14 +718,14 @@ function summaryOf(row: Resource): string {
 .card-top {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 8px;
 }
 
 .type-icon {
-  flex: 0 0 34px;
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   background: #eef2ff;
   color: var(--mm-primary);
   display: flex;
@@ -765,7 +799,8 @@ function summaryOf(row: Resource): string {
 }
 
 .dialog-body {
-  max-height: 64vh;
+  /* 弹窗给内容更多高度：导图 620px + 元信息仍能一屏看全 */
+  max-height: 74vh;
   overflow: auto;
   padding-right: 6px;
 }

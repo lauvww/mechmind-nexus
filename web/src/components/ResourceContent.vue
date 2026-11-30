@@ -18,6 +18,8 @@ import type { Resource } from '@/api/types'
 
 const props = defineProps<{
   resource: Pick<Resource, 'resource_type' | 'content'>
+  /** 思维导图画布高度（px）：详情弹窗比列表预览宽，用同一个高度会显得很小。 */
+  mindmapHeight?: number
 }>()
 
 const content = computed<Record<string, unknown>>(() => props.resource.content ?? {})
@@ -36,7 +38,7 @@ const fallbackRows = computed(() =>
 <template>
   <div class="resource-content">
     <ResourceDoc v-if="resource.resource_type === 'doc'" :content="content" />
-    <ResourceMindmap v-else-if="resource.resource_type === 'mindmap'" :content="content" />
+    <ResourceMindmap v-else-if="resource.resource_type === 'mindmap'" :content="content" :height="mindmapHeight" />
     <ResourceQuiz v-else-if="resource.resource_type === 'quiz'" :content="content" />
     <ResourceReading v-else-if="resource.resource_type === 'reading'" :content="content" />
     <ResourceAnimation v-else-if="resource.resource_type === 'animation'" :content="content" />

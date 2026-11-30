@@ -183,8 +183,8 @@ function statusType(value: string): string {
           <el-descriptions-item label="错误">{{ readable(detail.error) || '—' }}</el-descriptions-item>
         </el-descriptions>
 
-        <h4>处理过程</h4>
-        <TracePanel :events="(detail.trace ?? []) as TraceEvent[]" />
+        <!-- TracePanel 自带标题，外层不再重复 h4 -->
+        <TracePanel class="trace-block" :events="(detail.trace ?? []) as TraceEvent[]" />
 
         <h4>输入</h4>
         <pre class="mm-mono json">{{ JSON.stringify(detail.input ?? {}, null, 2) }}</pre>
@@ -193,7 +193,7 @@ function statusType(value: string): string {
         <pre class="mm-mono json">{{ JSON.stringify(detail.output ?? {}, null, 2) }}</pre>
 
         <template v-if="detail.citations?.length">
-          <h4>参考内容</h4>
+          <!-- CitationList 自带标题与折叠，外层不再重复 h4 -->
           <CitationList :citations="detail.citations as Citation[]" />
         </template>
       </template>
@@ -230,6 +230,10 @@ function statusType(value: string): string {
 h4 {
   margin: 16px 0 8px;
   font-size: 14px;
+}
+
+.trace-block {
+  margin-top: 14px;
 }
 
 .json {
