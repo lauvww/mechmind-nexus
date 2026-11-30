@@ -108,11 +108,15 @@
     "distance": 0.25
   },
   "assembly_steps": [
-    "gear3",
     "holder",
+    "axial",
+    "axial_2",
+    "axial_3",
+    "axial_4",
     "gear2",
     "gear1",
     "gear1_2",
-    "gear1_3"
+    "gear1_3",
+    "gear3"
   ]
 }

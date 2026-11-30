@@ -1025,6 +1025,18 @@ export class AssemblyViewer {
       else this.emit(`装配步骤「${step}」对不上任何零件`, 'warn')
     }
     this.assembled = 0
+    // 装配演示是「逐个零件回位」：步骤没覆盖的零件会一直停在爆炸位置，
+    // 动画跑到「全部零件已装配完成」时机型却是散的。这里在装载期就报出来，
+    // 别等用户点完才发现（行星齿轮机构曾因此漏掉 4 根轴）。
+    const covered = new Set(this.assemblyQueue)
+    const uncovered = this.unitList.map((unit) => unit.name).filter((name) => !covered.has(name))
+    if (uncovered.length) {
+      this.emit(
+        `assembly_steps 未覆盖 ${uncovered.length} 个零件（${uncovered.join('、')}），` +
+          '它们不会在装配演示中归位',
+        'warn',
+      )
+    }
   }
 
   // ------------------------------------------------------------------

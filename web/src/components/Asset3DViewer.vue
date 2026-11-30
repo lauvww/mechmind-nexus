@@ -81,6 +81,8 @@ const parsedManifest = ref<AssemblyManifest | null>(null)
 /** 传了 height 就用固定像素（预览弹窗）；否则填满父容器（列表页让画布尽量大）。 */
 const viewerHeight = computed(() => (props.height ? `${props.height}px` : '100%'))
 const hasAssembly = computed(() => assemblyTotal.value > 0)
+/** 装配演示走完（零件已全部回位）后「下一步」不再响应，避免空点 */
+const assemblyFinished = computed(() => assemblyTotal.value > 0 && assemblyDone.value >= assemblyTotal.value)
 /**
  * 参数化机构的当前驱动角（度）；非参数化资产为空串。
  *
@@ -475,7 +477,9 @@ onBeforeUnmount(() => {
           {{ playing ? '暂停' : '播放' }}
         </el-button>
         <el-button size="small" :disabled="!hasAssembly" @click="startAssembly">开始装配</el-button>
-        <el-button size="small" :disabled="!hasAssembly" @click="nextAssembly">下一步</el-button>
+        <el-button size="small" :disabled="!hasAssembly || assemblyFinished" @click="nextAssembly">
+          下一步
+        </el-button>
         <span v-if="hasAssembly" class="ctl-note">{{ assemblyDone }} / {{ assemblyTotal }}</span>
         <span v-if="driverAngleText" class="ctl-note">驱动角 {{ driverAngleText }}</span>
       </section>
