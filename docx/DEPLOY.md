@@ -22,11 +22,20 @@ python3 -m venv .venv
 # 配置
 cp server/.env.example server/.env     # 填 JWT_SECRET 与管理员账号
 
-# 一键重启（按端口找旧进程、拉起、健康检查）
-bash scripts/ops/restart_api.sh
+# 启停（按端口找进程；幂等；健康检查通过才返回）
+bash scripts/ops/api.sh start      # 启动
+bash scripts/ops/api.sh stop       # 停止（TERM 10 秒不退再 KILL）
+bash scripts/ops/api.sh restart    # 重启
+bash scripts/ops/api.sh status     # PID / 运行时长 / 健康检查
+bash scripts/ops/api.sh logs       # 跟踪日志
+
+# 换端口 / 换日志文件
+PORT=8001 MECHMIND_LOG=/tmp/mechmind-8001.log bash scripts/ops/api.sh start
 
 # 手动启动
 cd server && ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+生产环境不要用上面的脚本：交给 systemd 或容器管理进程（本脚本只适合开发机）。
 ```
 
 已有数据库升级时先备份，再显式执行版本化结构迁移（应用启动不再隐式迁移）：
@@ -148,7 +157,7 @@ assets3d/              GLB 与 manifest
 models/                本地 embedding 模型
 scripts/               dev 不入库；ops 与 migrations 入库
   dev/                 corpus（特定教材批次）· assets3d（特定零件修复）· utils
-  ops/                 cli.py · restart_api.sh · checks · database · embedding · indexing
+  ops/                 api.sh · cli.py · checks · database · embedding · indexing
   migrations/          结构迁移与一次性数据迁移
 docx/                  技术方案与运维文档
 ```

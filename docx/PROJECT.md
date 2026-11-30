@@ -48,7 +48,7 @@
 
 - 构建：`cd web && npm run build`；`cd server && ../.venv/bin/python -m pytest -q`
 - 测试：pytest 全量 + 关键链路真实 Chromium 验收
-- 运行：`bash scripts/ops/restart_api.sh`；降级模式（无 Key）全流程可演
+- 运行：`bash scripts/ops/api.sh start|stop|restart|status|logs`；降级模式（无 Key）全流程可演
 
 ## 安全规则
 

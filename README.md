@@ -25,7 +25,13 @@ python3 -m venv .venv
 cp server/.env.example server/.env     # 填 JWT_SECRET 与管理员账号
 
 # 启动（幂等，健康检查通过才返回）
-bash scripts/ops/restart_api.sh
+bash scripts/ops/api.sh start
+
+# 停止 / 重启 / 状态 / 日志
+bash scripts/ops/api.sh stop
+bash scripts/ops/api.sh restart
+bash scripts/ops/api.sh status
+bash scripts/ops/api.sh logs
 
 # 前端开发（生产由后端托管 web/dist）
 cd web && npm install && npm run dev   # :5173
