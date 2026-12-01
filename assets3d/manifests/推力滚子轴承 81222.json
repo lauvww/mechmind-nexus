@@ -39,9 +39,42 @@
     }
   ],
   "explode": {
-    "mode": "axis",
-    "direction": "z",
-    "distance": 0.55
+    "mode": "custom",
+    "distance": 0.55,
+    "nodes": {
+      "上滚道圈": {
+        "direction": [
+          0,
+          1,
+          0
+        ],
+        "distance": 0.38
+      },
+      "下滚道圈": {
+        "direction": [
+          0,
+          -1,
+          0
+        ],
+        "distance": 0.26
+      },
+      "滚子": {
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "distance": 0.25
+      },
+      "保持架": {
+        "direction": [
+          0,
+          0,
+          -1
+        ],
+        "distance": 0.16
+      }
+    }
   },
   "assembly_steps": [
     "保持架",

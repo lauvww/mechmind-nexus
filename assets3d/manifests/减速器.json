@@ -144,7 +144,7 @@
           -1,
           0
         ],
-        "distance": 0.6
+        "distance": 0.5
       },
       "上箱体": {
         "direction": [
@@ -152,7 +152,7 @@
           1,
           0
         ],
-        "distance": 0.6
+        "distance": 0.5
       },
       "输入轴端盖": {
         "direction": [
@@ -160,7 +160,7 @@
           0,
           0
         ],
-        "distance": 0.7
+        "distance": 0.55
       },
       "输出轴端盖": {
         "direction": [
@@ -168,7 +168,7 @@
           0,
           0
         ],
-        "distance": 0.7
+        "distance": 0.55
       },
       "轴系": {
         "direction": [
@@ -184,7 +184,7 @@
           0,
           1
         ],
-        "distance": 0.7
+        "distance": 0.6
       },
       "轴承": {
         "direction": [
@@ -192,7 +192,7 @@
           0,
           -1
         ],
-        "distance": 0.55
+        "distance": 0.4
       },
       "紧固件": {
         "direction": [
@@ -200,7 +200,7 @@
           1,
           0
         ],
-        "distance": 1.0
+        "distance": 0.65
       }
     }
   },

@@ -35,7 +35,7 @@
           -1,
           0
         ],
-        "distance": 0.55
+        "distance": 0.16
       },
       "轴承组件": {
         "direction": [
@@ -43,7 +43,7 @@
           1,
           0
         ],
-        "distance": 0.55
+        "distance": 0.24
       },
       "紧固件": {
         "direction": [
@@ -51,7 +51,7 @@
           0,
           1
         ],
-        "distance": 0.7
+        "distance": 0.32
       }
     }
   },

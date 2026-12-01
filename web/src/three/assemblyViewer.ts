@@ -54,6 +54,8 @@ interface ExplodeUnit {
   home: THREE.Vector3
   /** 世界方向（单位向量），加载时按 home 姿态算一次 */
   directionWorld: THREE.Vector3
+  /** 装配姿态下的世界包围盒（爆炸取景用，不能拿当前位姿算） */
+  homeBox: THREE.Box3
   /** 该零件的爆炸距离（世界单位） */
   distance: number
   /** 当前爆炸系数 0..1 */
@@ -1052,6 +1054,7 @@ export class AssemblyViewer {
         node,
         name: node.name,
         home,
+        homeBox: new THREE.Box3().setFromObject(node),
         directionWorld: direction,
         distance,
         factor: 0,
@@ -1461,11 +1464,9 @@ export class AssemblyViewer {
     if (!this.root || !this.unitList.length) return
     const box = new THREE.Box3()
     for (const unit of this.unitList) {
-      const center = unit.node.getWorldPosition(new THREE.Vector3()).addScaledVector(unit.directionWorld, unit.distance)
-      box.expandByPoint(center)
+      const part = unit.homeBox.clone().translate(unit.directionWorld.clone().multiplyScalar(unit.distance))
+      box.union(part)
     }
-    const size = this.modelBox.getSize(new THREE.Vector3())
-    box.expandByVector(size.multiplyScalar(0.5))
     const center = box.getCenter(new THREE.Vector3())
     const direction = this.camera.position.clone().sub(this.controls.target).normalize()
     const distance = this.fitDistanceForBox(box, direction, 1.16)

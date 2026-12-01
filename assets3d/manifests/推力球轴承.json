@@ -11,9 +11,18 @@
   },
   "motions": [],
   "explode": {
-    "mode": "axis",
-    "direction": "z",
-    "distance": 0.55
+    "mode": "custom",
+    "distance": 0.55,
+    "nodes": {
+      "推力球轴承": {
+        "direction": [
+          0,
+          0,
+          0
+        ],
+        "distance": 0
+      }
+    }
   },
   "assembly_steps": [
     "推力球轴承"

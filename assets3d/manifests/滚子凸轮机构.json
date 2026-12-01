@@ -1149,7 +1149,7 @@
           -1,
           0
         ],
-        "distance": 0.5
+        "distance": 0.35
       },
       "从动件": {
         "direction": [
@@ -1157,15 +1157,15 @@
           1,
           0
         ],
-        "distance": 0.5
+        "distance": 0.45
       },
       "凸轮": {
         "direction": [
+          1,
           0,
-          0,
-          1
+          0
         ],
-        "distance": 0.6
+        "distance": 0.4
       }
     }
   },
