@@ -49,12 +49,20 @@ export interface ExplodeCustomPart {
 }
 
 export interface ExplodeSpec {
-  mode?: 'radial' | 'axis' | 'custom'
+  mode?: 'radial' | 'axis' | 'custom' | 'stack'
   direction?: AxisSpec
   /** 爆炸距离 = 模型长边 × distance（默认 0.55） */
   distance?: number
   /** custom 模式逐零件方向 */
   nodes?: Record<string, ExplodeCustomPart>
+  /** stack 模式：从外到内的爆炸顺序；缺省取 assembly_steps 的逆序 */
+  order?: string[]
+  /** stack 模式：相邻层间隙 = 模型长边 × gap */
+  gap?: number
+  /** stack 模式：左右错位的 Secondary 方向 */
+  stagger?: Vec3
+  /** stack 模式：相邻层错位距离 = 模型长边 × staggerStep */
+  staggerStep?: number
 }
 
 import type { PrimitiveModel } from './primitiveModel'
@@ -185,7 +193,12 @@ function normalizeExplode(value: unknown): ExplodeSpec {
   if (!value || typeof value !== 'object') return { mode: 'radial', distance: 0.55 }
   const record = value as Record<string, unknown>
   const explode: ExplodeSpec = {}
-  if (record.mode === 'radial' || record.mode === 'axis' || record.mode === 'custom') {
+  if (
+    record.mode === 'radial' ||
+    record.mode === 'axis' ||
+    record.mode === 'custom' ||
+    record.mode === 'stack'
+  ) {
     explode.mode = record.mode
   }
   if (typeof record.direction === 'string' || isVec3(record.direction)) {
@@ -193,6 +206,16 @@ function normalizeExplode(value: unknown): ExplodeSpec {
   }
   if (typeof record.distance === 'number' && Number.isFinite(record.distance) && record.distance >= 0) {
     explode.distance = record.distance
+  }
+  if (Array.isArray(record.order)) {
+    explode.order = record.order.filter((item): item is string => typeof item === 'string')
+  }
+  if (typeof record.gap === 'number' && Number.isFinite(record.gap) && record.gap >= 0) {
+    explode.gap = record.gap
+  }
+  if (isVec3(record.stagger)) explode.stagger = record.stagger as Vec3
+  if (typeof record.staggerStep === 'number' && Number.isFinite(record.staggerStep)) {
+    explode.staggerStep = record.staggerStep
   }
   if (record.nodes && typeof record.nodes === 'object') {
     const nodes: Record<string, ExplodeCustomPart> = {}
@@ -207,7 +230,6 @@ function normalizeExplode(value: unknown): ExplodeSpec {
     }
     explode.nodes = nodes
   }
-  // v1 只有 direction/distance：有轴方向就按轴向爆炸，否则径向
   if (!explode.mode) explode.mode = explode.direction ? 'axis' : 'radial'
   if (typeof explode.distance !== 'number') explode.distance = 0.55
   return explode

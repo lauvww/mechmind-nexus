@@ -1087,19 +1087,19 @@
     "nodes": {
       "左链轮": {
         "direction": [
+          -0.45,
           0,
-          0,
-          -1
+          -0.25
         ],
-        "distance": 0.25
+        "distance": 0.55
       },
       "右链轮": {
         "direction": [
+          0.45,
           0,
-          0,
-          1
+          0.25
         ],
-        "distance": 0.25
+        "distance": 0.55
       },
       "外链板": {
         "direction": [
@@ -1107,7 +1107,7 @@
           0,
           1
         ],
-        "distance": 0.35
+        "distance": 0.55
       },
       "内链板": {
         "direction": [
@@ -1115,23 +1115,23 @@
           0,
           -1
         ],
-        "distance": 0.35
-      },
-      "滚子": {
-        "direction": [
-          0,
-          1,
-          0
-        ],
-        "distance": 0.25
+        "distance": 0.55
       },
       "销": {
         "direction": [
           0,
           -1,
-          0
+          0.25
         ],
-        "distance": 0.25
+        "distance": 0.45
+      },
+      "滚子": {
+        "direction": [
+          0,
+          1,
+          -0.25
+        ],
+        "distance": 0.45
       },
       "衬套": {
         "direction": [
@@ -1139,7 +1139,7 @@
           0,
           0
         ],
-        "distance": 0.25
+        "distance": 0.45
       }
     }
   },

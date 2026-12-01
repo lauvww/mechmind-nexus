@@ -39,47 +39,24 @@
     }
   ],
   "explode": {
-    "mode": "custom",
-    "distance": 0.55,
-    "nodes": {
-      "外圈": {
-        "direction": [
-          0,
-          1,
-          0
-        ],
-        "distance": 0.45
-      },
-      "内圈": {
-        "direction": [
-          0,
-          -1,
-          0
-        ],
-        "distance": 0.3
-      },
-      "滚子": {
-        "direction": [
-          0,
-          0,
-          1
-        ],
-        "distance": 0.3
-      },
-      "保持架": {
-        "direction": [
-          0,
-          0,
-          -1
-        ],
-        "distance": 0.18
-      }
-    }
+    "mode": "stack",
+    "direction": [
+      0,
+      0,
+      1
+    ],
+    "order": [
+      "外圈",
+      "保持架",
+      "滚子",
+      "内圈"
+    ],
+    "gap": 0.08
   },
   "assembly_steps": [
+    "内圈",
     "滚子",
-    "外圈",
     "保持架",
-    "内圈"
+    "外圈"
   ]
 }

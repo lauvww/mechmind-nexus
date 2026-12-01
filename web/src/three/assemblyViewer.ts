@@ -138,9 +138,9 @@ export interface ViewerOptions {
 const UNIFIED_METAL_COLOR = 0xaab2bc
 
 const HIGHLIGHT_COLOR = new THREE.Color(0x2f6bff)
-const DEFAULT_EXPLODE_DISTANCE = 0.55
 const CAMERA_TWEEN_MS = 520
 const ASSEMBLY_TWEEN_MS = 640
+const DEFAULT_EXPLODE_DISTANCE = 0.55
 /**
  * 「停用」状态的裁剪平面常数：平面方程是 ``n·p + c > 0`` 才保留，c 取一个大正数，
  * 任何模型点都在保留侧，等价于不裁剪，又不用增删平面（增删会触发着色器重编译）。
@@ -210,10 +210,14 @@ export class AssemblyViewer {
   /** 用户拖动的目标值（0..1），每帧阻尼逼近 explodeCurrent。 */
   private explodeTarget = 0
   private explodeCurrent = 0
-  private explodeMode: 'radial' | 'axis' | 'custom' = 'radial'
+  private explodeMode: 'radial' | 'axis' | 'custom' | 'stack' = 'radial'
   private explodeDistanceRatio = DEFAULT_EXPLODE_DISTANCE
   private explodeAxis: Vec3 = [0, 1, 0]
   private explodeCustom: Record<string, { direction: Vec3; distance?: number }> = {}
+  private explodeOrder: string[] = []
+  private explodeGapRatio = 0.08
+  private explodeStagger: Vec3 = [0, 0, 0]
+  private explodeStaggerStepRatio = 0
 
   /**
    * 剖切用的三个基准面（法向分别是 X / Y / Z），**始终挂在每个材质上**。
@@ -1096,6 +1100,82 @@ export class AssemblyViewer {
       )
     }
     this.unitList = [...this.units.values()]
+    if (this.explodeMode === 'stack') {
+      this.layoutStackExplosion(groupOf, modelCenter, maxDim)
+    }
+  }
+
+  /**
+   * 分层爆炸：按从外到内的顺序，把每个装配单元沿指定轴依次排开。
+   * 层间距按该单元在轴上的真实投影宽度计算，因此不会互相穿模；secondary
+   * 方向只做左右错位，不参与防重叠判定。
+   */
+  private layoutStackExplosion(
+    groupOf: Map<string, string>,
+    modelCenter: THREE.Vector3,
+    maxDim: number,
+  ): void {
+    const keyOf = (name: string) => {
+      const groupName = groupOf.get(name)
+      return groupName ? `group:${groupName}` : `node:${name}`
+    }
+    const boxes = new Map<string, THREE.Box3>()
+    const members = new Map<string, string[]>()
+    for (const unit of this.unitList) {
+      const key = keyOf(unit.name)
+      const box = boxes.get(key) ?? new THREE.Box3()
+      box.union(unit.homeBox)
+      boxes.set(key, box)
+      const list = members.get(key) ?? []
+      list.push(unit.name)
+      members.set(key, list)
+    }
+
+    const requested = this.explodeOrder.length
+      ? this.explodeOrder
+      : [...(this.manifest?.assembly_steps ?? [])].reverse()
+    const orderedKeys: string[] = []
+    for (const name of requested) {
+      const key = keyOf(name)
+      if (boxes.has(key) && !orderedKeys.includes(key)) orderedKeys.push(key)
+    }
+    for (const key of boxes.keys()) {
+      if (!orderedKeys.includes(key)) orderedKeys.push(key)
+    }
+
+    const axis = new THREE.Vector3(...this.explodeAxis).normalize()
+    const gap = maxDim * this.explodeGapRatio
+    const widths = new Map<string, number>()
+    let total = 0
+    for (const key of orderedKeys) {
+      const size = boxes.get(key)!.getSize(new THREE.Vector3())
+      const width =
+        Math.abs(axis.x) * size.x + Math.abs(axis.y) * size.y + Math.abs(axis.z) * size.z
+      widths.set(key, width)
+      total += width + gap
+    }
+    if (orderedKeys.length) total -= gap
+    let cursor = modelCenter.dot(axis) - total / 2
+    const stagger = new THREE.Vector3(...this.explodeStagger)
+    orderedKeys.forEach((key, index) => {
+      const box = boxes.get(key)!
+      const width = widths.get(key)!
+      const desiredCenter = cursor + width / 2
+      const currentCenter = box.getCenter(new THREE.Vector3()).dot(axis)
+      const offset = axis
+        .clone()
+        .multiplyScalar(desiredCenter - currentCenter)
+        .addScaledVector(stagger, (index - (orderedKeys.length - 1) / 2) * this.explodeStaggerStepRatio * maxDim)
+      const distance = offset.length()
+      const direction = distance > 1e-9 ? offset.clone().normalize() : axis.clone()
+      for (const name of members.get(key) ?? []) {
+        const unit = this.units.get(name)
+        if (!unit) continue
+        unit.directionWorld.copy(direction)
+        unit.distance = distance
+      }
+      cursor += width + gap
+    })
   }
 
   private applyExplodeConfig(): void {
@@ -1104,6 +1184,10 @@ export class AssemblyViewer {
     this.explodeDistanceRatio = explode?.distance ?? DEFAULT_EXPLODE_DISTANCE
     this.explodeAxis = explode?.direction ? axisVector(explode.direction, [0, 1, 0]) : [0, 1, 0]
     this.explodeCustom = explode?.nodes ?? {}
+    this.explodeOrder = explode?.order ?? []
+    this.explodeGapRatio = explode?.gap ?? 0.08
+    this.explodeStagger = explode?.stagger ?? [0, 0, 0]
+    this.explodeStaggerStepRatio = explode?.staggerStep ?? 0
   }
 
   /** 装配步骤：manifest 顺序 → 只保留能对上爆炸单位的。 */

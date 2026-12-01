@@ -46,8 +46,11 @@ assets3d/
 | 字段 | 类型 | 作用 | 缺失时 |
 |---|---|---|---|
 | `dimensions_mm` | `[x, y, z]` | CAD 原始外形尺寸（毫米），用于运动学毫米→场景换算 | 运动学无法换算，报错 |
-| `explode.mode` | `radial` / `axis` / `custom` | 爆炸方式 | 有 `direction` 按 `axis`，否则 `radial` |
+| `explode.mode` | `radial` / `axis` / `custom` / `stack` | 爆炸方式 | 有 `direction` 按 `axis`，否则 `radial` |
 | `explode.nodes` | `{node: {direction, distance?}}` | `custom` 逐零件/逐组方向，`[0,0,0]` = 不散开 | 按径向处理 |
+| `explode.order` | string[] | `stack` 从外到内的顺序；缺省取装配步骤逆序 | 按装配步骤逆序 |
+| `explode.gap` | number | `stack` 相邻层间隙（模型长边倍数） | 0.08 |
+| `explode.stagger` / `staggerStep` | Vec3 / number | `stack` 左右错位方向与步长 | 不错位 |
 | `groups` | `{组名: [节点名]}` | 零件树分组；同组零件一起爆炸、一起装配 | 平铺展示 |
 | `motions[].parent` | string | 公转载体节点（行星轮随行星架转） | 只自转 |
 | `motions[].orbit` | `{node, axis?, rpm?, center?}` | `parent` 的显式写法 | 只自转 |
@@ -102,10 +105,10 @@ manifest 带 `primitive` 字段时不需要 GLB，几何由 `web/src/three/primi
 | 圆柱齿轮与锥齿轮传动 | 齿轮传动 | 4 | 声明式 motions |
 | 行星齿轮机构 | 齿轮系和减速器 | 10 | 声明式 motions，i=3 |
 | 深沟球轴承 6308 | 滚动轴承 | 4 | 内圈 30 rpm，保持架/钢球 10 rpm |
-| 双列角接触球轴承 BR5210 | 滚动轴承 | 1 | 静态 |
-| 双列调心滚子轴承 | 滚动轴承 | 1 | 静态 |
+| 双列角接触球轴承 BR5210 | 滚动轴承 | 4 | 内圈 30 rpm，钢球/保持架 10 rpm |
+| 双列调心滚子轴承 | 滚动轴承 | 3 | 内圈 20 rpm，滚动体 10 rpm |
 | 圆柱滚子轴承 | 滚动轴承 | 4 | 内圈 30 rpm，保持架/滚子 10 rpm |
-| 推力滚子轴承 81222 | 滚动轴承 | 4 | 下滚道圈 30 rpm，保持架/滚子 10 rpm |
+| 推力滚子轴承 81222 | 滚动轴承 | 25（滚子组 22） | 下滚道圈 30 rpm，保持架与滚子 10 rpm |
 | 推力球轴承 | 滚动轴承 | 1 | 静态 |
 | 滚针轴承 | 滚动轴承 | 3 | 内圈 30 rpm，滚针 10 rpm |
 | 角接触球轴承 | 滚动轴承 | 3 | 内圈 30 rpm，钢球 10 rpm |

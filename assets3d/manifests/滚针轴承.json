@@ -30,38 +30,22 @@
     }
   ],
   "explode": {
-    "mode": "custom",
-    "distance": 0.55,
-    "nodes": {
-      "外圈": {
-        "direction": [
-          0,
-          1,
-          0
-        ],
-        "distance": 0.4
-      },
-      "内圈": {
-        "direction": [
-          0,
-          -1,
-          0
-        ],
-        "distance": 0.28
-      },
-      "滚针": {
-        "direction": [
-          0,
-          0,
-          1
-        ],
-        "distance": 0.22
-      }
-    }
+    "mode": "stack",
+    "direction": [
+      0,
+      0,
+      1
+    ],
+    "order": [
+      "外圈",
+      "滚针",
+      "内圈"
+    ],
+    "gap": 0.08
   },
   "assembly_steps": [
-    "外圈",
     "内圈",
-    "滚针"
+    "滚针",
+    "外圈"
   ]
 }

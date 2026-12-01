@@ -96,9 +96,11 @@ const motions = computed<MotionRow[]>(() => {
   })
 })
 
-const explodeMode = computed<'radial' | 'axis' | 'custom'>(() => {
+const explodeMode = computed<'radial' | 'axis' | 'custom' | 'stack'>(() => {
   const value = (draft.value.explode ?? {}) as Record<string, unknown>
-  if (value.mode === 'axis' || value.mode === 'custom' || value.mode === 'radial') return value.mode
+  if (value.mode === 'axis' || value.mode === 'custom' || value.mode === 'radial' || value.mode === 'stack') {
+    return value.mode
+  }
   return value.direction ? 'axis' : 'radial'
 })
 
@@ -133,6 +135,22 @@ const explodeDistance = computed({
   set: (next: number | undefined) => patchExplode({ distance: next ?? 0.55 }),
 })
 
+const explodeGap = computed({
+  get: () => {
+    const value = (draft.value.explode ?? {}) as Record<string, unknown>
+    return typeof value.gap === 'number' ? value.gap : 0.08
+  },
+  set: (next: number | undefined) => patchExplode({ gap: next ?? 0.08 }),
+})
+
+const explodeStaggerStep = computed({
+  get: () => {
+    const value = (draft.value.explode ?? {}) as Record<string, unknown>
+    return typeof value.staggerStep === 'number' ? value.staggerStep : 0
+  },
+  set: (next: number | undefined) => patchExplode({ staggerStep: next ?? 0 }),
+})
+
 const customRows = computed<ExplodeRow[]>(() => {
   const value = (draft.value.explode ?? {}) as Record<string, unknown>
   const nodes = (value.nodes ?? {}) as Record<string, Record<string, unknown>>
@@ -163,11 +181,15 @@ function patchExplode(patch: Record<string, unknown>): void {
   commit()
 }
 
-function setMode(mode: 'radial' | 'axis' | 'custom'): void {
+function setMode(mode: 'radial' | 'axis' | 'custom' | 'stack'): void {
   const current = (draft.value.explode ?? {}) as Record<string, unknown>
   const next: Record<string, unknown> = { ...current, mode }
   if (!next.distance) next.distance = 0.55
   if (!next.direction) next.direction = 'y'
+  if (mode === 'stack') {
+    if (typeof next.gap !== 'number') next.gap = 0.08
+    if (typeof next.staggerStep !== 'number') next.staggerStep = 0
+  }
   draft.value.explode = next
   commit()
 }
@@ -220,8 +242,11 @@ function removeNode(name: string): void {
   const explode = (draft.value.explode ?? {}) as Record<string, unknown>
   if (Array.isArray(explode.nodes)) {
     explode.nodes = (explode.nodes as string[]).filter((item) => item !== name)
-    draft.value.explode = explode
   }
+  if (Array.isArray(explode.order)) {
+    explode.order = (explode.order as string[]).filter((item) => item !== name)
+  }
+  draft.value.explode = explode
   commit()
 }
 
@@ -405,13 +430,14 @@ function passthroughSummary(): string {
       <el-collapse-item title="爆炸视图" name="explode">
         <el-form label-width="96px" size="small">
           <el-form-item label="模式">
-            <el-radio-group :model-value="explodeMode" @update:model-value="(v: string | number | boolean | undefined) => setMode(v === 'axis' ? 'axis' : v === 'custom' ? 'custom' : 'radial')">
+            <el-radio-group :model-value="explodeMode" @update:model-value="(v: string | number | boolean | undefined) => setMode(v === 'stack' ? 'stack' : v === 'axis' ? 'axis' : v === 'custom' ? 'custom' : 'radial')">
               <el-radio-button value="radial">径向</el-radio-button>
               <el-radio-button value="axis">轴向</el-radio-button>
               <el-radio-button value="custom">逐零件</el-radio-button>
+              <el-radio-button value="stack">分层</el-radio-button>
             </el-radio-group>
           </el-form-item>
-          <el-form-item v-if="explodeMode === 'axis'" label="方向轴">
+          <el-form-item v-if="explodeMode === 'axis' || explodeMode === 'stack'" label="方向轴">
             <el-select
               v-model="explodeDirection"
               style="width: 140px"
@@ -423,7 +449,7 @@ function passthroughSummary(): string {
               <el-option label="Z 轴" value="z" />
             </el-select>
           </el-form-item>
-          <el-form-item label="爆炸距离">
+          <el-form-item v-if="explodeMode !== 'stack'" label="爆炸距离">
             <el-input-number
               v-model="explodeDistance"
               :min="0"
@@ -434,6 +460,16 @@ function passthroughSummary(): string {
             />
             <span class="hint inline">模型长边的倍数</span>
           </el-form-item>
+          <template v-if="explodeMode === 'stack'">
+            <el-form-item label="层间距">
+              <el-input-number v-model="explodeGap" :min="0" :max="1" :step="0.01" :precision="2" size="small" />
+              <span class="hint inline">模型长边的倍数</span>
+            </el-form-item>
+            <el-form-item label="左右错位">
+              <el-input-number v-model="explodeStaggerStep" :min="0" :max="1" :step="0.01" :precision="2" size="small" />
+              <span class="hint inline">相邻层沿 X/Y 平面错开</span>
+            </el-form-item>
+          </template>
         </el-form>
 
         <div v-if="explodeMode === 'custom'" class="custom">

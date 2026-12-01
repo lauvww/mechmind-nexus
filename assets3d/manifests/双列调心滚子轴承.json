@@ -5,26 +5,47 @@
     200.0
   ],
   "nodes": {
-    "双列调心滚子轴承": {
-      "label": "双列调心滚子轴承"
-    }
-  },
-  "motions": [],
-  "explode": {
-    "mode": "custom",
-    "distance": 0.55,
-    "nodes": {
-      "双列调心滚子轴承": {
-        "direction": [
-          0,
-          0,
-          0
-        ],
-        "distance": 0
-      }
+    "内圈": {
+      "label": "内圈"
+    },
+    "滚动体": {
+      "label": "滚动体"
+    },
+    "外圈": {
+      "label": "外圈"
     }
   },
   "assembly_steps": [
-    "双列调心滚子轴承"
-  ]
+    "内圈",
+    "滚动体",
+    "外圈"
+  ],
+  "motions": [
+    {
+      "type": "rotate",
+      "node": "内圈",
+      "axis": "x",
+      "rpm": 20
+    },
+    {
+      "type": "rotate",
+      "node": "滚动体",
+      "axis": "x",
+      "rpm": 10
+    }
+  ],
+  "explode": {
+    "mode": "stack",
+    "direction": [
+      1,
+      0,
+      0
+    ],
+    "order": [
+      "外圈",
+      "滚动体",
+      "内圈"
+    ],
+    "gap": 0.12
+  }
 }

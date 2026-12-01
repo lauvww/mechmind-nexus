@@ -59,50 +59,20 @@
   },
   "motions": [],
   "explode": {
-    "mode": "custom",
-    "distance": 0.55,
-    "nodes": {
-      "轴套": {
-        "direction": [
-          0,
-          0,
-          0
-        ],
-        "distance": 0
-      },
-      "旋转组件": {
-        "direction": [
-          0,
-          0,
-          -1
-        ],
-        "distance": 0.55
-      },
-      "静止组件": {
-        "direction": [
-          0,
-          0,
-          -1
-        ],
-        "distance": 0.25
-      },
-      "弹簧与压盖": {
-        "direction": [
-          0,
-          0,
-          1
-        ],
-        "distance": 0.45
-      },
-      "驱动与紧固": {
-        "direction": [
-          0,
-          0,
-          1
-        ],
-        "distance": 0.85
-      }
-    }
+    "mode": "stack",
+    "direction": [
+      0,
+      0,
+      1
+    ],
+    "order": [
+      "驱动与紧固",
+      "弹簧与压盖",
+      "静止组件",
+      "旋转组件",
+      "轴套"
+    ],
+    "gap": 0.08
   },
   "assembly_steps": [
     "轴套",
