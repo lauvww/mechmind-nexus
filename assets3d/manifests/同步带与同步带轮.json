@@ -1,0 +1,67 @@
+{
+  "dimensions_mm": [
+    1301.828,
+    610.912,
+    152.4
+  ],
+  "nodes": {
+    "大同步带轮": {
+      "label": "大同步带轮"
+    },
+    "小同步带轮": {
+      "label": "小同步带轮"
+    },
+    "同步带": {
+      "label": "同步带"
+    }
+  },
+  "motions": [
+    {
+      "type": "rotate",
+      "node": "大同步带轮",
+      "axis": "z",
+      "rpm": 20
+    },
+    {
+      "type": "rotate",
+      "node": "小同步带轮",
+      "axis": "z",
+      "rpm": 56.9
+    }
+  ],
+  "explode": {
+    "mode": "custom",
+    "distance": 0.55,
+    "nodes": {
+      "大同步带轮": {
+        "direction": [
+          -1,
+          0,
+          0
+        ],
+        "distance": 0.25
+      },
+      "小同步带轮": {
+        "direction": [
+          1,
+          0,
+          0
+        ],
+        "distance": 0.25
+      },
+      "同步带": {
+        "direction": [
+          0,
+          1,
+          0
+        ],
+        "distance": 0.35
+      }
+    }
+  },
+  "assembly_steps": [
+    "大同步带轮",
+    "小同步带轮",
+    "同步带"
+  ]
+}
