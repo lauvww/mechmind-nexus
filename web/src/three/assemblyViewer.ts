@@ -76,10 +76,12 @@ interface PathComponentState {
   basePositions: Float32Array
   baseNormals: Float32Array | null
   center: THREE.Vector3
-  /** 分量中心在闭环路径上的初始弧长与投影点 */
+  /** 分量中心在闭环路径上的初始弧长与投影点（世界坐标） */
   s0: number
-  path0: THREE.Vector3
-  tangent0: THREE.Vector3
+  /** 网格世界矩阵的逆，用于把世界路径换算回该网格的局部坐标 */
+  worldToLocal: THREE.Matrix4
+  path0Local: THREE.Vector3
+  tangent0Local: THREE.Vector3
 }
 
 interface PathMotionState {
@@ -1009,10 +1011,7 @@ export class AssemblyViewer {
       const sum = list.reduce((acc, item) => acc.add(item), new THREE.Vector3())
       groupCenters.set(groupName, sum.multiplyScalar(1 / list.length))
     }
-    const unitKey = (name: string) => {
-      const groupName = groupOf.get(name)
-      return groupName ? `group:${groupName}` : `node:${name}`
-    }
+    const unitKey = (name: string) => this.resolveUnitKey(name, groupOf)
     const unitCenters = new Map<string, THREE.Vector3>()
     groups.forEach((node, index) => {
       const key = unitKey(node.name)
@@ -1110,15 +1109,23 @@ export class AssemblyViewer {
    * 层间距按该单元在轴上的真实投影宽度计算，因此不会互相穿模；secondary
    * 方向只做左右错位，不参与防重叠判定。
    */
+  /** 统一解析爆炸/装配单元键：组名本身和组成员都归到同一个组键。 */
+  private resolveUnitKey(name: string, groupOf: Map<string, string>): string {
+    const groupName = groupOf.get(name)
+    if (groupName) return `group:${groupName}`
+    // order/assembly_steps 里写的是组名本身（如「钢球组」），不是组成员
+    for (const candidate of new Set(groupOf.values())) {
+      if (candidate === name) return `group:${candidate}`
+    }
+    return `node:${name}`
+  }
+
   private layoutStackExplosion(
     groupOf: Map<string, string>,
     modelCenter: THREE.Vector3,
     maxDim: number,
   ): void {
-    const keyOf = (name: string) => {
-      const groupName = groupOf.get(name)
-      return groupName ? `group:${groupName}` : `node:${name}`
-    }
+    const keyOf = (name: string) => this.resolveUnitKey(name, groupOf)
     const boxes = new Map<string, THREE.Box3>()
     const members = new Map<string, string[]>()
     for (const unit of this.unitList) {
@@ -1137,7 +1144,11 @@ export class AssemblyViewer {
     const orderedKeys: string[] = []
     for (const name of requested) {
       const key = keyOf(name)
-      if (boxes.has(key) && !orderedKeys.includes(key)) orderedKeys.push(key)
+      if (boxes.has(key)) {
+        if (!orderedKeys.includes(key)) orderedKeys.push(key)
+      } else {
+        this.emit(`爆炸顺序里的「${name}」对不上任何零件或组`, 'warn')
+      }
     }
     for (const key of boxes.keys()) {
       if (!orderedKeys.includes(key)) orderedKeys.push(key)
@@ -1340,6 +1351,10 @@ export class AssemblyViewer {
       const mesh = object as THREE.Mesh
       if (!mesh.isMesh || !mesh.geometry?.attributes?.position) return
       mesh.frustumCulled = false
+      // 同一个 BufferGeometry 可能被多个 mesh 共用（同步带 36+36 个齿）；
+      // 路径动画会写顶点，必须让每个 mesh 拥有独立几何。
+      mesh.geometry = mesh.geometry.clone()
+      mesh.updateMatrixWorld(true)
       components.push(...this.splitPathComponents(mesh))
     })
     if (!components.length) {
@@ -1348,10 +1363,15 @@ export class AssemblyViewer {
     }
 
     for (const component of components) {
-      const projected = this.projectOnPath(component.center, path, cumulative, length)
+      const worldCenter = component.mesh.localToWorld(component.center.clone())
+      const projected = this.projectOnPath(worldCenter, path, cumulative, length)
       component.s0 = projected.s
-      component.path0 = projected.position
-      component.tangent0 = projected.tangent
+      component.worldToLocal = component.mesh.matrixWorld.clone().invert()
+      component.path0Local = projected.position.clone().applyMatrix4(component.worldToLocal)
+      component.tangent0Local = projected.tangent
+        .clone()
+        .transformDirection(component.worldToLocal)
+        .normalize()
     }
     return {
       spec,
@@ -1375,6 +1395,21 @@ export class AssemblyViewer {
       : Array.from({ length: position.count }, (_, index) => index)
     if (sourceIndex.length < 3 || sourceIndex.length % 3 !== 0) return []
 
+    // CAD 导出的 GLB 往往不焊接面壳：同一个链节/带齿的 11 个面各自有顶点副本。
+    // 先按位置量化焊接，再按焊接后的索引做连通分量，才能把一个刚体当一个分量。
+    const welded = new Int32Array(position.count)
+    const weldMap = new Map<string, number>()
+    for (let i = 0; i < position.count; i += 1) {
+      const key = `${Math.round(position.getX(i) * 1e4)},${Math.round(position.getY(i) * 1e4)},${Math.round(position.getZ(i) * 1e4)}`
+      const existing = weldMap.get(key)
+      if (existing === undefined) {
+        weldMap.set(key, i)
+        welded[i] = i
+      } else {
+        welded[i] = existing
+      }
+    }
+
     const parent = new Int32Array(position.count)
     for (let i = 0; i < parent.length; i += 1) parent[i] = i
     const find = (value: number): number => {
@@ -1393,13 +1428,13 @@ export class AssemblyViewer {
       if (ra !== rb) parent[rb] = ra
     }
     for (let i = 0; i < sourceIndex.length; i += 3) {
-      union(sourceIndex[i], sourceIndex[i + 1])
-      union(sourceIndex[i], sourceIndex[i + 2])
+      union(welded[sourceIndex[i]], welded[sourceIndex[i + 1]])
+      union(welded[sourceIndex[i]], welded[sourceIndex[i + 2]])
     }
 
     const triangles = new Map<number, number[]>()
     for (let i = 0; i < sourceIndex.length; i += 3) {
-      const root = find(sourceIndex[i])
+      const root = find(welded[sourceIndex[i]])
       const list = triangles.get(root) ?? []
       list.push(i)
       triangles.set(root, list)
@@ -1438,8 +1473,9 @@ export class AssemblyViewer {
         baseNormals,
         center: box.getCenter(new THREE.Vector3()),
         s0: 0,
-        path0: new THREE.Vector3(),
-        tangent0: new THREE.Vector3(1, 0, 0),
+        worldToLocal: new THREE.Matrix4(),
+        path0Local: new THREE.Vector3(),
+        tangent0Local: new THREE.Vector3(1, 0, 0),
       })
     }
     return result
@@ -1510,11 +1546,15 @@ export class AssemblyViewer {
           state.cumulative,
           state.length,
         )
+        const localTangent = sample.tangent
+          .clone()
+          .transformDirection(component.worldToLocal)
+          .normalize()
         const rotation = new THREE.Quaternion().setFromUnitVectors(
-          component.tangent0,
-          sample.tangent,
+          component.tangent0Local,
+          localTangent,
         )
-        const delta = sample.position.clone().sub(component.path0)
+        const delta = sample.position.clone().applyMatrix4(component.worldToLocal).sub(component.path0Local)
         const position = component.mesh.geometry.attributes.position
         const normal = component.mesh.geometry.attributes.normal as
           | THREE.BufferAttribute
@@ -1534,6 +1574,39 @@ export class AssemblyViewer {
         if (normal) normal.needsUpdate = true
       }
     }
+  }
+
+  /** 把 path 动画写过的顶点还原到加载时的原始位置，供 manifest 热更新重新计算。 */
+  private restorePathMotions(): void {
+    for (const state of this.pathMotions) {
+      for (const component of state.components) {
+        const position = component.mesh.geometry.attributes.position
+        const normal = component.mesh.geometry.attributes.normal as
+          | THREE.BufferAttribute
+          | THREE.InterleavedBufferAttribute
+          | undefined
+        for (let i = 0; i < component.indices.length; i += 1) {
+          const vertexIndex = component.indices[i]
+          position.setXYZ(
+            vertexIndex,
+            component.basePositions[i * 3],
+            component.basePositions[i * 3 + 1],
+            component.basePositions[i * 3 + 2],
+          )
+          if (normal && component.baseNormals) {
+            normal.setXYZ(
+              vertexIndex,
+              component.baseNormals[i * 3],
+              component.baseNormals[i * 3 + 1],
+              component.baseNormals[i * 3 + 2],
+            )
+          }
+        }
+        position.needsUpdate = true
+        if (normal) normal.needsUpdate = true
+      }
+    }
+    this.pathMotions = []
   }
 
   /** 节点可见几何的世界中心（无几何时退回节点原点）。 */
@@ -2176,6 +2249,7 @@ export class AssemblyViewer {
       this.manifest = manifest
       return
     }
+    this.restorePathMotions()
     this.manifest = manifest
     // 编辑器删掉某个节点后，旧高亮和旧关节缓存不能继续指向已不在清单里的对象。
     this.clearHighlight()

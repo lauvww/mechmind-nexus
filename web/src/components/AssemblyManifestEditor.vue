@@ -151,10 +151,17 @@ const explodeStaggerStep = computed({
   set: (next: number | undefined) => patchExplode({ staggerStep: next ?? 0 }),
 })
 
+const groupNames = computed<string[]>(() => {
+  const value = draft.value.groups
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return []
+  return Object.keys(value)
+})
+
 const customRows = computed<ExplodeRow[]>(() => {
   const value = (draft.value.explode ?? {}) as Record<string, unknown>
   const nodes = (value.nodes ?? {}) as Record<string, Record<string, unknown>>
-  return nodeList.value.map((name) => {
+  const names = [...new Set([...groupNames.value, ...nodeList.value])]
+  return names.map((name) => {
     const entry = nodes[name] ?? {}
     const direction = Array.isArray(entry.direction) ? (entry.direction as Vec3) : ([0, 0, 0] as Vec3)
     return {
