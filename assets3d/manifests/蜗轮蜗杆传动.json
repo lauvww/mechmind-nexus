@@ -1,0 +1,85 @@
+{
+  "dimensions_mm": [
+    286.49,
+    84.613,
+    188.363
+  ],
+  "nodes": {
+    "蜗杆": {
+      "label": "蜗杆"
+    },
+    "蜗轮": {
+      "label": "蜗轮"
+    },
+    "轴承": {
+      "label": "轴承"
+    },
+    "轴": {
+      "label": "轴"
+    }
+  },
+  "motions": [
+    {
+      "type": "rotate",
+      "node": "蜗杆",
+      "axis": "x",
+      "rpm": 30
+    },
+    {
+      "type": "rotate",
+      "node": "蜗轮",
+      "axis": "y",
+      "rpm": -1
+    },
+    {
+      "type": "rotate",
+      "node": "轴",
+      "axis": "y",
+      "rpm": -1
+    }
+  ],
+  "explode": {
+    "mode": "custom",
+    "distance": 0.55,
+    "nodes": {
+      "蜗杆": {
+        "direction": [
+          -1,
+          0,
+          0
+        ],
+        "distance": 0.4
+      },
+      "蜗轮": {
+        "direction": [
+          0,
+          1,
+          0
+        ],
+        "distance": 0.35
+      },
+      "轴承": {
+        "direction": [
+          1,
+          0,
+          0
+        ],
+        "distance": 0.55
+      },
+      "轴": {
+        "direction": [
+          0,
+          -1,
+          0
+        ],
+        "distance": 0.45
+      }
+    }
+  },
+  "assembly_steps": [
+    "轴",
+    "蜗轮",
+    "蜗杆",
+    "轴承"
+  ]
+}
