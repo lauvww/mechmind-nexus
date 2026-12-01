@@ -15,7 +15,20 @@
       "label": "外圈"
     }
   },
-  "motions": [],
+  "motions": [
+    {
+      "type": "rotate",
+      "node": "内圈",
+      "axis": "z",
+      "rpm": 30
+    },
+    {
+      "type": "rotate",
+      "node": "滚针",
+      "axis": "z",
+      "rpm": 10
+    }
+  ],
   "explode": {
     "mode": "axis",
     "direction": "z",

@@ -20,14 +20,50 @@
   },
   "motions": [],
   "explode": {
-    "mode": "axis",
-    "direction": "y",
-    "distance": 0.55
+    "mode": "custom",
+    "distance": 0.55,
+    "nodes": {
+      "机架": {
+        "direction": [
+          0,
+          -1,
+          0
+        ],
+        "distance": 0.45
+      },
+      "从动杆": {
+        "direction": [
+          0,
+          1,
+          0
+        ],
+        "distance": 0.5
+      },
+      "凸轮": {
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "distance": 0.55
+      }
+    }
   },
   "assembly_steps": [
-    "固定导套",
-    "固定件",
+    "机架",
     "凸轮",
-    "尖底从动杆"
-  ]
+    "从动杆"
+  ],
+  "groups": {
+    "机架": [
+      "固定件",
+      "固定导套"
+    ],
+    "从动杆": [
+      "尖底从动杆"
+    ],
+    "凸轮": [
+      "凸轮"
+    ]
+  }
 }

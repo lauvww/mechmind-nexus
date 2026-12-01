@@ -133,7 +133,7 @@ AI 辅导 / 练习评测 / 个性化课程学习中心（学习首页、章节�
   `pytest` **306 passed**。
 - 前端：`vue-tsc --noUnusedLocals --noUnusedParameters` 零错误，`vite build` 通过。
 - 知识库：13 门课 / 165 知识点 / 21,523 条内容 / 22,500 条关联；向量索引按需重建。
-- 3D：26 个资产（25 个 GLB + 1 个参数化图元），全部在真实 Chromium 验收。
+- 3D：25 个资产（24 个 GLB + 1 个参数化图元），全部在真实 Chromium 验收。
 - 课程学习中心：学习首页 `/courses/:uuid`、章节工作区
   `/courses/:uuid/chapters/:kpId`、课程维护 `/courses/:uuid/manage`；
   章节进度落 `mm_knowledge_point_progress`（唯一约束 user_id + knowledge_point_id），

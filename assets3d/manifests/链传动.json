@@ -26,16 +26,41 @@
   },
   "motions": [],
   "explode": {
-    "mode": "axis",
-    "direction": "x",
-    "distance": 0.55
+    "mode": "custom",
+    "distance": 0.55,
+    "nodes": {
+      "链轮": {
+        "direction": [
+          0,
+          0,
+          0
+        ],
+        "distance": 0
+      },
+      "链节": {
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "distance": 0.65
+      }
+    }
   },
   "assembly_steps": [
-    "滚子",
-    "内链板",
-    "衬套",
-    "销",
-    "外链板",
-    "链轮"
-  ]
+    "链轮",
+    "链节"
+  ],
+  "groups": {
+    "链轮": [
+      "链轮"
+    ],
+    "链节": [
+      "外链板",
+      "内链板",
+      "滚子",
+      "销",
+      "衬套"
+    ]
+  }
 }

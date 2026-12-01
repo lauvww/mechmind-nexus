@@ -49,8 +49,29 @@ const messageKind = ref<'info' | 'warn' | 'error'>('info')
 const manifestError = ref('')
 
 const parts = ref<string[]>([])
-/** el-tree 需要带 key 的对象数组；这里只是把节点名包一层，没有层级 */
-const partRows = computed(() => parts.value.map((name) => ({ name })))
+type PartRow = { name: string; label: string; isGroup?: boolean; children?: PartRow[] }
+/** 零件树：manifest.groups 里的零件挂在同一父级下，其余保持平铺 */
+const partRows = computed<PartRow[]>(() => {
+  const groups = parsedManifest.value?.groups ?? {}
+  const existing = new Set(parts.value)
+  const grouped = new Set<string>()
+  const rows: PartRow[] = []
+  for (const [groupName, members] of Object.entries(groups)) {
+    const children = members
+      .filter((name) => existing.has(name))
+      .map((name) => {
+        grouped.add(name)
+        return { name, label: nodeIndex.value.get(name) || name }
+      })
+    if (children.length) {
+      rows.push({ name: `group:${groupName}`, label: groupName, isGroup: true, children })
+    }
+  }
+  for (const name of parts.value) {
+    if (!grouped.has(name)) rows.push({ name, label: nodeIndex.value.get(name) || name })
+  }
+  return rows
+})
 const activeNode = ref('')
 /** 画布上点中零件时的小气泡（相对画布左上角） */
 const pickBubble = ref<{ name: string; label: string; x: number; y: number } | null>(null)
@@ -261,7 +282,8 @@ async function load(): Promise<void> {
   }
 }
 
-function onRowClick(row: { name: string }): void {
+function onRowClick(row: { name: string; isGroup?: boolean }): void {
+  if (row.isGroup) return
   selectNode(row.name)
 }
 
@@ -618,11 +640,12 @@ onBeforeUnmount(() => {
           node-key="name"
           :props="{ label: 'name' }"
           :expand-on-click-node="false"
+          default-expand-all
           @node-click="onRowClick"
         >
           <template #default="{ data }">
             <span class="tree-node" :class="{ active: data.name === activeNode }">
-              <span class="tree-label">{{ nodeIndex.get(data.name) || data.name }}</span>
+              <span class="tree-label">{{ data.label }}</span>
             </span>
           </template>
         </el-tree>

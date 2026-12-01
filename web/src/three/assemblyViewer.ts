@@ -90,6 +90,11 @@ interface MotionState {
   homePosition: THREE.Vector3
   /** 公转产生的父空间位移增量（叠加到爆炸位移上，而不是覆盖 position） */
   orbitOffset: THREE.Vector3
+  /** 平移动作产生的父空间位移增量 */
+  translateOffset: THREE.Vector3
+  /** 平移位移曲线（毫米）与毫米→场景单位换算 */
+  profile: number[] | null
+  unitScale: number
 }
 
 export interface ViewerOptions {
@@ -143,7 +148,7 @@ export class AssemblyViewer {
   private units = new Map<string, ExplodeUnit>()
   private unitList: ExplodeUnit[] = []
   private motions: MotionState[] = []
-  private assemblyQueue: string[] = []
+  private assemblyQueue: Array<{ label: string; names: string[] }> = []
   private assembled = 0
   /** 图元资产的构建结果（含归一化 scale），运动学换算用 */
   private primitiveBuild: PrimitiveBuildResult | null = null
@@ -953,28 +958,60 @@ export class AssemblyViewer {
         : nodeBox.getCenter(new THREE.Vector3())
     })
 
-    // 轴向爆炸：按零件中心在轴上的投影排名，沿轴"层层排开"。
+    // 分组：同一组的零件在树里同父级、爆炸时同方向同距离，作为一个装配单元移动。
+    const groupOf = new Map<string, string>()
+    const memberCenters = new Map<string, THREE.Vector3[]>()
+    for (const [groupName, members] of Object.entries(this.manifest?.groups ?? {})) {
+      for (const member of members) {
+        groupOf.set(member, groupName)
+        const index = groups.findIndex((node) => node.name === member)
+        if (index >= 0) {
+          const list = memberCenters.get(groupName) ?? []
+          list.push(centers[index])
+          memberCenters.set(groupName, list)
+        }
+      }
+    }
+    const groupCenters = new Map<string, THREE.Vector3>()
+    for (const [groupName, list] of memberCenters) {
+      const sum = list.reduce((acc, item) => acc.add(item), new THREE.Vector3())
+      groupCenters.set(groupName, sum.multiplyScalar(1 / list.length))
+    }
+    const unitKey = (name: string) => {
+      const groupName = groupOf.get(name)
+      return groupName ? `group:${groupName}` : `node:${name}`
+    }
+    const unitCenters = new Map<string, THREE.Vector3>()
+    groups.forEach((node, index) => {
+      const key = unitKey(node.name)
+      if (!unitCenters.has(key)) {
+        unitCenters.set(key, groupOf.get(node.name) ? groupCenters.get(groupOf.get(node.name)!)! : centers[index])
+      }
+    })
+
+    // 轴向爆炸：按装配单元中心在轴上的投影排名，沿轴"层层排开"。
     // 只用正负号会出现"共面装配体全都往同一边飞、互相重叠"的问题（实测复现），
-    // 排名法对同轴叠放与共面排布都成立。
-    const axisRanks = new Map<number, number>()
-    if (this.explodeMode === 'axis' && groups.length > 1) {
+    // 排名法对同轴叠放与共面排布都成立；同组零件共用一个排名。
+    const axisRanks = new Map<string, number>()
+    if (this.explodeMode === 'axis' && unitCenters.size > 1) {
       const axis = new THREE.Vector3(...familyAxis)
-      const order = centers
-        .map((center, index) => ({ index, projection: center.dot(axis) }))
+      const order = [...unitCenters.entries()]
+        .map(([key, center]) => ({ key, projection: center.dot(axis) }))
         .sort((a, b) => a.projection - b.projection)
-      order.forEach((item, rank) => axisRanks.set(item.index, rank))
+      order.forEach((item, rank) => axisRanks.set(item.key, rank))
     }
 
     const missingDirection: string[] = []
     groups.forEach((node, index) => {
-      const center = centers[index]
+      const groupName = groupOf.get(node.name)
+      const center = groupName ? groupCenters.get(groupName)! : centers[index]
       const radial = center.clone().sub(modelCenter)
       let direction: THREE.Vector3
       let distance = maxDim * this.explodeDistanceRatio
       let pinned = false
 
       if (this.explodeMode === 'custom') {
-        const custom = this.explodeCustom[node.name]
+        const custom = this.explodeCustom[groupName ?? node.name] ?? this.explodeCustom[node.name]
         if (custom) {
           direction = new THREE.Vector3(...custom.direction)
           if (isZero(direction)) {
@@ -992,8 +1029,8 @@ export class AssemblyViewer {
         // rank 归一化到 [-0.5, 0.5]：符号决定方向，绝对值决定距离。
         // 下限 0.55 保证"共面装配体"（轴向投影几乎相同）也能明显排开，
         // 否则中间几件的 rank≈0，看起来像没爆炸。
-        const rank = axisRanks.get(index) ?? 0
-        const normalized = rank / (groups.length - 1) - 0.5
+        const rank = axisRanks.get(unitKey(node.name)) ?? 0
+        const normalized = rank / (axisRanks.size - 1) - 0.5
         const magnitude = 0.55 + 1.1 * Math.abs(normalized) * 2
         direction = new THREE.Vector3(...familyAxis).multiplyScalar(normalized >= 0 ? 1 : -1)
         distance = maxDim * this.explodeDistanceRatio * magnitude
@@ -1043,10 +1080,16 @@ export class AssemblyViewer {
   /** 装配步骤：manifest 顺序 → 只保留能对上爆炸单位的。 */
   private buildAssemblyQueue(): void {
     const steps = this.manifest?.assembly_steps ?? []
+    const groups = this.manifest?.groups ?? {}
     this.assemblyQueue = []
     for (const step of steps) {
+      const grouped = (groups[step] ?? []).filter((name) => this.units.has(name))
+      if (grouped.length) {
+        this.assemblyQueue.push({ label: step, names: grouped })
+        continue
+      }
       if (this.units.has(step)) {
-        this.assemblyQueue.push(step)
+        this.assemblyQueue.push({ label: this.manifest?.nodes?.[step]?.label || step, names: [step] })
         continue
       }
       // 步骤可能指向一个组：映射到它的第一个爆炸单位
@@ -1067,16 +1110,12 @@ export class AssemblyViewer {
         }
         if (mapped) break
       }
-      if (mapped) this.assemblyQueue.push(mapped)
+      if (mapped) this.assemblyQueue.push({ label: step, names: [mapped] })
       else this.emit(`装配步骤「${step}」对不上任何零件`, 'warn')
     }
     this.assembled = 0
-    // 装配演示是「逐个零件回位」：步骤没覆盖的零件会一直停在爆炸位置，
-    // 动画跑到「全部零件已装配完成」时机型却是散的。这里在装载期就报出来，
-    // 别等用户点完才发现（行星齿轮机构曾因此漏掉 4 根轴）。
-    // 空 assembly_steps 是合法状态（只展示、不演示装配），不告警；
-    // 只有「声明了步骤却漏了零件」才是数据错误。
-    const covered = new Set(this.assemblyQueue)
+    // 装配演示按组回位；步骤没覆盖的零件会一直停在爆炸位置，装载期就报出来。
+    const covered = new Set(this.assemblyQueue.flatMap((item) => item.names))
     const uncovered =
       this.assemblyQueue.length === 0
         ? []
@@ -1099,11 +1138,17 @@ export class AssemblyViewer {
     if (!this.root || !this.manifest) return
     this.root.updateMatrixWorld(true)
 
+    const dims = this.manifest.dimensions_mm
+    const unitScale = dims && dims.length ? 1 / Math.max(...dims) : (this.manifest.scale_to_unit ?? 1)
     for (const spec of this.manifest.motions) {
       if (spec.type === 'fixed') continue
       const node = this.root.getObjectByName(spec.node)
       if (!node) {
         this.emit(`未找到节点「${spec.node}」（motions 声明）`, 'warn')
+        continue
+      }
+      if (spec.type === 'translate' && (!spec.profile || spec.profile.length < 2)) {
+        this.emit(`节点「${spec.node}」的平移动作缺少 profile（位移曲线）`, 'warn')
         continue
       }
       const axis = new THREE.Vector3(...axisVector(spec.axis ?? 'z', [0, 0, 1]))
@@ -1147,6 +1192,9 @@ export class AssemblyViewer {
           : this.visualCenterWorld(node),
         homePosition: node.position.clone(),
         orbitOffset: new THREE.Vector3(),
+        translateOffset: new THREE.Vector3(),
+        profile: spec.type === 'translate' ? spec.profile ?? null : null,
+        unitScale,
       })
     }
   }
@@ -1408,8 +1456,31 @@ export class AssemblyViewer {
   // 爆炸 / 装配
   // ------------------------------------------------------------------
 
+  /** 全部散开后按爆炸范围重新取景，避免零件飞出画面（尤其轴向很长的装配体）。 */
+  private fitExplodedView(): void {
+    if (!this.root || !this.unitList.length) return
+    const box = new THREE.Box3()
+    for (const unit of this.unitList) {
+      const center = unit.node.getWorldPosition(new THREE.Vector3()).addScaledVector(unit.directionWorld, unit.distance)
+      box.expandByPoint(center)
+    }
+    const size = this.modelBox.getSize(new THREE.Vector3())
+    box.expandByVector(size.multiplyScalar(0.5))
+    const center = box.getCenter(new THREE.Vector3())
+    const direction = this.camera.position.clone().sub(this.controls.target).normalize()
+    const distance = this.fitDistanceForBox(box, direction, 1.16)
+    this.camTween = {
+      from: this.camera.position.clone(),
+      to: center.clone().add(direction.multiplyScalar(distance)),
+      fromTarget: this.controls.target.clone(),
+      toTarget: center,
+      start: performance.now(),
+    }
+  }
+
   setExplode(value: number): void {
     this.explodeTarget = THREE.MathUtils.clamp(value, 0, 1)
+    if (this.explodeTarget >= 0.99) this.fitExplodedView()
     // 手动拖滑块即退出装配演示的"已装好"状态，避免两个来源打架
     for (const unit of this.unitList) {
       unit.tween = null
@@ -1439,23 +1510,24 @@ export class AssemblyViewer {
       this.emit('全部零件已装配完成', 'info')
       return null
     }
-    const name = this.assemblyQueue[this.assembled]
-    const unit = this.units.get(name)
-    if (!unit) {
-      this.emit(`未找到节点「${name}」`, 'warn')
+    const step = this.assemblyQueue[this.assembled]
+    const units = step.names.map((name) => this.units.get(name)).filter((unit) => unit !== undefined)
+    if (!units.length) {
+      this.emit(`未找到节点「${step.names[0]}」`, 'warn')
       return null
     }
-    unit.tween = {
-      from: unit.factor,
-      to: 0,
-      start: performance.now(),
-      duration: ASSEMBLY_TWEEN_MS,
+    for (const unit of units) {
+      unit.tween = {
+        from: unit.factor,
+        to: 0,
+        start: performance.now(),
+        duration: ASSEMBLY_TWEEN_MS,
+      }
     }
     this.assembled += 1
-    this.highlight(name)
-    const labelName = this.manifest?.nodes?.[name]?.label || name
-    this.emit(`装配：${labelName}`, 'info')
-    return { node: name, label: labelName }
+    this.highlight(step.names[0])
+    this.emit(`装配：${step.label}`, 'info')
+    return { node: step.names[0], label: step.label }
   }
 
   assemblyProgress(): { done: number; total: number } {
@@ -1670,6 +1742,18 @@ export class AssemblyViewer {
     // 先写所有自转；公转补偿读的是载体 matrixWorld，必须等载体本帧的
     // quaternion 已经刷新到矩阵，否则行星轮会比行星架慢一帧（掉帧时更明显）。
     for (const state of this.motions) {
+      if (state.spec.type === 'translate') {
+        const profile = state.profile
+        if (!profile) continue
+        const cycles = (state.rpm / 60) * seconds + (state.spec.phase ?? 0)
+        const wrapped = ((cycles % 1) + 1) % 1
+        const at = wrapped * profile.length
+        const i0 = Math.floor(at) % profile.length
+        const i1 = (i0 + 1) % profile.length
+        const value = profile[i0] + (profile[i1] - profile[i0]) * (at - Math.floor(at))
+        state.translateOffset.copy(state.axis).multiplyScalar(value * state.unitScale)
+        continue
+      }
       const angle = (state.rpm / 60) * Math.PI * 2 * seconds
       const quaternion = new THREE.Quaternion().setFromAxisAngle(state.axis, angle)
       // 父空间轴：premultiply，零件绕"装配上的轴"转，而不是绕自身局部轴
@@ -1709,7 +1793,12 @@ export class AssemblyViewer {
   private applyPositions(): void {
     const written = new Set<THREE.Object3D>()
     const orbitByNode = new Map<THREE.Object3D, THREE.Vector3>()
-    for (const state of this.motions) orbitByNode.set(state.node, state.orbitOffset)
+    for (const state of this.motions) {
+      orbitByNode.set(
+        state.node,
+        state.orbitOffset.clone().add(state.translateOffset),
+      )
+    }
     for (const unit of this.unitList) {
       const offset = orbitByNode.get(unit.node)
       // 基准位置：有运动学的机构取解出的纯净位姿，其余资产取加载时的 home。
@@ -1729,9 +1818,9 @@ export class AssemblyViewer {
       if (written.has(state.node)) continue
       const home = state.homePosition
       state.node.position.set(
-        home.x + state.orbitOffset.x,
-        home.y + state.orbitOffset.y,
-        home.z + state.orbitOffset.z,
+        home.x + state.orbitOffset.x + state.translateOffset.x,
+        home.y + state.orbitOffset.y + state.translateOffset.y,
+        home.z + state.orbitOffset.z + state.translateOffset.z,
       )
     }
   }

@@ -18,7 +18,26 @@
       "label": "内圈"
     }
   },
-  "motions": [],
+  "motions": [
+    {
+      "type": "rotate",
+      "node": "内圈",
+      "axis": "z",
+      "rpm": 30
+    },
+    {
+      "type": "rotate",
+      "node": "保持架",
+      "axis": "z",
+      "rpm": 10
+    },
+    {
+      "type": "rotate",
+      "node": "钢球",
+      "axis": "z",
+      "rpm": 10
+    }
+  ],
   "explode": {
     "mode": "axis",
     "direction": "z",

@@ -126,7 +126,7 @@
   依赖多出 1.2 GB。建模软件里的零件合并、原点修正由建模者在导出前完成。
 - 一个零件一个节点：同一刚体被拆成多个 solid 会让求解器当成两个构件。回转件的节点原点要
   落在自身回转轴上，否则零件绕错误中心甩。
-- 单模型 ≤5 MB；材质统一钢灰金属（`metalness 0.72 / roughness 0.3`）。**必须有环境反射**：
+- 单模型 ≤50 MB（与媒体上传上限一致）；材质统一钢灰金属（`metalness 0.72 / roughness 0.3`）。**必须有环境反射**：
   场景用 `RoomEnvironment` + `PMREMGenerator` 生成程序化环境贴图（不加载 HDR 文件），
   渲染器开 ACES 色调映射。金属表面没有 environment 时只剩黑色。几何没有 UV 却带贴图时
   先清贴图，否则采样点恒为 (0,0)，模型全黑。
@@ -140,7 +140,7 @@
 - **坐标**：GLB 内最大边归一到 1.0；`dimensions_mm` 是原始毫米尺寸，用于运动学换算与核对。
   节点位姿以根节点坐标系为准（`getWorldPosition` → `root.worldToLocal`）。
 - **manifest**：`assets3d/manifests/<中文模型名>.json`，只保留 `dimensions_mm`、`nodes`、
-  `motions`、`explode`、`assembly_steps`、`primitive`、`kinematics`；节点只有一个 `label`。
+  `groups`、`motions`、`explode`、`assembly_steps`、`primitive`、`kinematics`；节点只有一个 `label`。
   来源、许可、转换工具、三角面数不写进 manifest，也不进数据库。
 
 ## 6. 运动
@@ -148,12 +148,16 @@
 两条独立通路，由 manifest 声明决定：
 
 1. **声明式 `motions`**（齿轮类）：`{type, node, axis, rpm, parent?}`，按传动比转，
-   不逐齿模拟啮合，允许齿廓几何穿透。
+   不逐齿模拟啮合，允许齿廓几何穿透。`type: translate` 用 `profile`（毫米位移采样）驱动
+   从动件，`rpm` 表示每分钟走几个周期；不为单个模型写专用动画代码。
 2. **约束图 `kinematics`**（连杆/滑块类）：`bodies / points / constraints / drivers`，
    逐帧解几何约束；解析雅可比 + LM 阻尼，加载期做自由度校核与 360° 预扫，无解报可读错误。
 
 支持 `revolute / prismatic / distance / gear / belt / screw / cam / fixed`。
 **不支持空间机构**：锥齿轮继续用 `motions`。新增机构 = 新增约束图 JSON，不改求解器。
+`groups` 把同一类连接件归为一个装配单元：零件树同父级，爆炸同方向同距离，装配一次回位一组；
+`explode.mode: custom` 按组给不同方向，让箱体、端盖、轴系、齿轮分别让开，避免全部沿一个方向
+简单拆开、看不到内部。
 
 ## 7. 权限与数据
 

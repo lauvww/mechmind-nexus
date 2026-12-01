@@ -18,7 +18,7 @@ export interface MotionOrbit {
 }
 
 export interface MotionSpec {
-  type: 'rotate' | 'fixed'
+  type: 'rotate' | 'translate' | 'fixed'
   node: string
   axis?: AxisSpec
   rpm?: number
@@ -28,6 +28,13 @@ export interface MotionSpec {
   orbit?: MotionOrbit & { node?: string }
   /** 转动方向倍数，兼容负 rpm 的旧写法 */
   scale?: number
+  /**
+   * 平移位移曲线（毫米），等间隔覆盖一个完整周期，首尾相接。
+   * `rpm` 表示每分钟走完几个周期；从动件升程直接写实际位移，不做正弦近似。
+   */
+  profile?: number[]
+  /** 平移曲线的相位偏移，单位周期（0–1） */
+  phase?: number
 }
 
 export interface ExplodeCustomPart {
@@ -55,6 +62,8 @@ export interface AssemblyManifest {
   dimensions_mm?: Vec3
   scale_to_unit?: number
   nodes: Record<string, ManifestNode>
+  /** 零件分组：树里归为一组、爆炸时作为一个整体移动 */
+  groups?: Record<string, string[]>
   motions: MotionSpec[]
   explode: ExplodeSpec
   assembly_steps: string[]
@@ -108,11 +117,19 @@ function normalizeMotions(value: unknown): MotionSpec[] {
     if (!node) continue
     // 'spin' 是 'rotate' 的历史别名（现役 spur_helical_gears / spur_gear_train 仍写 spin），
     // 二者都归到 rotate；其余未知 type 同样按 rotate 处理，避免写错就静默停摆。
-    const type: MotionSpec['type'] = record.type === 'fixed' ? 'fixed' : 'rotate'
+    const type: MotionSpec['type'] =
+      record.type === 'fixed' ? 'fixed' : record.type === 'translate' ? 'translate' : 'rotate'
     const motion: MotionSpec = { type, node }
     if (typeof record.axis === 'string' || isVec3(record.axis)) motion.axis = record.axis as AxisSpec
     if (typeof record.rpm === 'number' && Number.isFinite(record.rpm)) motion.rpm = record.rpm
     if (typeof record.scale === 'number' && Number.isFinite(record.scale)) motion.scale = record.scale
+    if (Array.isArray(record.profile)) {
+      const profile = record.profile.filter(
+        (item): item is number => typeof item === 'number' && Number.isFinite(item),
+      )
+      if (profile.length >= 2) motion.profile = profile
+    }
+    if (typeof record.phase === 'number' && Number.isFinite(record.phase)) motion.phase = record.phase
     if (typeof record.parent === 'string') motion.parent = record.parent
     if (record.orbit && typeof record.orbit === 'object') {
       const orbit = record.orbit as Record<string, unknown>
@@ -128,6 +145,22 @@ function normalizeMotions(value: unknown): MotionSpec[] {
     motions.push(motion)
   }
   return motions
+}
+
+function normalizeGroups(value: unknown, nodes: Record<string, ManifestNode>): Record<string, string[]> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const out: Record<string, string[]> = {}
+  const claimed = new Set<string>()
+  for (const [name, list] of Object.entries(value as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue
+    const members = list.filter(
+      (item): item is string => typeof item === 'string' && item in nodes && !claimed.has(item),
+    )
+    if (!members.length) continue
+    members.forEach((item) => claimed.add(item))
+    out[name] = members
+  }
+  return Object.keys(out).length ? out : undefined
 }
 
 function normalizeExplode(value: unknown): ExplodeSpec {
@@ -214,6 +247,7 @@ export function parseManifest(raw: unknown): AssemblyManifest {
         ? record.scale_to_unit
         : undefined,
     nodes,
+    groups: normalizeGroups(record.groups, nodes),
     motions: normalizeMotions(record.motions),
     explode: normalizeExplode(record.explode),
     assembly_steps: assemblySteps,

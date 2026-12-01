@@ -17,13 +17,38 @@
   },
   "motions": [],
   "explode": {
-    "mode": "axis",
-    "direction": "z",
-    "distance": 0.55
+    "mode": "custom",
+    "distance": 0.55,
+    "nodes": {
+      "丝杠": {
+        "direction": [
+          0,
+          0,
+          -1
+        ],
+        "distance": 0.5
+      },
+      "滑块组件": {
+        "direction": [
+          1,
+          0,
+          0
+        ],
+        "distance": 0.6
+      }
+    }
   },
   "assembly_steps": [
     "丝杠",
-    "滑块",
-    "连接件"
-  ]
+    "滑块组件"
+  ],
+  "groups": {
+    "丝杠": [
+      "丝杠"
+    ],
+    "滑块组件": [
+      "连接件",
+      "滑块"
+    ]
+  }
 }

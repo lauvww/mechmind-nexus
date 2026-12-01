@@ -11,11 +11,24 @@
     "内圈": {
       "label": "内圈"
     },
-    "调心球轴承": {
-      "label": "调心球轴承"
+    "钢球": {
+      "label": "钢球"
     }
   },
-  "motions": [],
+  "motions": [
+    {
+      "type": "rotate",
+      "node": "内圈",
+      "axis": "z",
+      "rpm": 30
+    },
+    {
+      "type": "rotate",
+      "node": "钢球",
+      "axis": "z",
+      "rpm": 10
+    }
+  ],
   "explode": {
     "mode": "axis",
     "direction": "z",
@@ -24,6 +37,6 @@
   "assembly_steps": [
     "内圈",
     "外圈",
-    "调心球轴承"
+    "钢球"
   ]
 }
