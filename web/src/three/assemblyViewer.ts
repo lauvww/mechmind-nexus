@@ -68,6 +68,31 @@ interface ExplodeUnit {
   tween: { from: number; to: number; start: number; duration: number } | null
 }
 
+interface PathComponentState {
+  mesh: THREE.Mesh
+  /** 该连通分量在原始 position 属性中的顶点索引 */
+  indices: number[]
+  /** 原始顶点坐标（每帧从这里重置，避免误差累积） */
+  basePositions: Float32Array
+  baseNormals: Float32Array | null
+  center: THREE.Vector3
+  /** 分量中心在闭环路径上的初始弧长与投影点 */
+  s0: number
+  path0: THREE.Vector3
+  tangent0: THREE.Vector3
+}
+
+interface PathMotionState {
+  spec: MotionSpec
+  node: THREE.Object3D
+  path: THREE.Vector3[]
+  cumulative: number[]
+  length: number
+  components: PathComponentState[]
+  speed: number
+  direction: number
+}
+
 interface MotionState {
   spec: MotionSpec
   node: THREE.Object3D
@@ -150,6 +175,7 @@ export class AssemblyViewer {
   private units = new Map<string, ExplodeUnit>()
   private unitList: ExplodeUnit[] = []
   private motions: MotionState[] = []
+  private pathMotions: PathMotionState[] = []
   private assemblyQueue: Array<{ label: string; names: string[] }> = []
   private assembled = 0
   /** 图元资产的构建结果（含归一化 scale），运动学换算用 */
@@ -1138,6 +1164,7 @@ export class AssemblyViewer {
 
   private collectMotions(): void {
     this.motions = []
+    this.pathMotions = []
     if (!this.root || !this.manifest) return
     this.root.updateMatrixWorld(true)
 
@@ -1148,6 +1175,15 @@ export class AssemblyViewer {
       const node = this.root.getObjectByName(spec.node)
       if (!node) {
         this.emit(`未找到节点「${spec.node}」（motions 声明）`, 'warn')
+        continue
+      }
+      if (spec.type === 'path') {
+        if (!spec.path || spec.path.length < 3) {
+          this.emit(`节点「${spec.node}」的路径动作缺少 path（至少 3 个点）`, 'warn')
+          continue
+        }
+        const state = this.buildPathMotion(spec, node)
+        if (state) this.pathMotions.push(state)
         continue
       }
       if (spec.type === 'translate' && (!spec.profile || spec.profile.length < 2)) {
@@ -1199,6 +1235,220 @@ export class AssemblyViewer {
         profile: spec.type === 'translate' ? spec.profile ?? null : null,
         unitScale,
       })
+    }
+  }
+
+  /** 把闭环路径动作拆成网格连通分量：链节、同步带齿都是同节点下的多个刚体。 */
+  private buildPathMotion(spec: MotionSpec, node: THREE.Object3D): PathMotionState | null {
+    const path = (spec.path ?? []).map((point) => new THREE.Vector3(...point))
+    const cumulative = [0]
+    for (let i = 0; i < path.length; i += 1) {
+      cumulative.push(cumulative[i] + path[i].distanceTo(path[(i + 1) % path.length]))
+    }
+    const length = cumulative[cumulative.length - 1]
+    if (!Number.isFinite(length) || length < 1e-6) {
+      this.emit(`节点「${spec.node}」的路径长度为 0`, 'warn')
+      return null
+    }
+
+    const components: PathComponentState[] = []
+    node.traverse((object) => {
+      const mesh = object as THREE.Mesh
+      if (!mesh.isMesh || !mesh.geometry?.attributes?.position) return
+      mesh.frustumCulled = false
+      components.push(...this.splitPathComponents(mesh))
+    })
+    if (!components.length) {
+      this.emit(`节点「${spec.node}」没有可用于路径动画的网格`, 'warn')
+      return null
+    }
+
+    for (const component of components) {
+      const projected = this.projectOnPath(component.center, path, cumulative, length)
+      component.s0 = projected.s
+      component.path0 = projected.position
+      component.tangent0 = projected.tangent
+    }
+    return {
+      spec,
+      node,
+      path,
+      cumulative,
+      length,
+      components,
+      speed: spec.speed ?? 0,
+      direction: spec.direction ?? 1,
+    }
+  }
+
+  /** 按共享顶点把 mesh 拆成连通分量；不改写原 geometry，只缓存每帧需要的原始坐标。 */
+  private splitPathComponents(mesh: THREE.Mesh): PathComponentState[] {
+    const geometry = mesh.geometry
+    const position = geometry.attributes.position
+    const normal = geometry.attributes.normal as THREE.BufferAttribute | THREE.InterleavedBufferAttribute | undefined
+    const sourceIndex = geometry.index
+      ? Array.from(geometry.index.array)
+      : Array.from({ length: position.count }, (_, index) => index)
+    if (sourceIndex.length < 3 || sourceIndex.length % 3 !== 0) return []
+
+    const parent = new Int32Array(position.count)
+    for (let i = 0; i < parent.length; i += 1) parent[i] = i
+    const find = (value: number): number => {
+      let root = value
+      while (parent[root] !== root) root = parent[root]
+      while (parent[value] !== value) {
+        const next = parent[value]
+        parent[value] = root
+        value = next
+      }
+      return root
+    }
+    const union = (a: number, b: number): void => {
+      const ra = find(a)
+      const rb = find(b)
+      if (ra !== rb) parent[rb] = ra
+    }
+    for (let i = 0; i < sourceIndex.length; i += 3) {
+      union(sourceIndex[i], sourceIndex[i + 1])
+      union(sourceIndex[i], sourceIndex[i + 2])
+    }
+
+    const triangles = new Map<number, number[]>()
+    for (let i = 0; i < sourceIndex.length; i += 3) {
+      const root = find(sourceIndex[i])
+      const list = triangles.get(root) ?? []
+      list.push(i)
+      triangles.set(root, list)
+    }
+
+    const point = new THREE.Vector3()
+    const result: PathComponentState[] = []
+    for (const triangleStarts of triangles.values()) {
+      const unique = new Set<number>()
+      for (const start of triangleStarts) {
+        unique.add(sourceIndex[start])
+        unique.add(sourceIndex[start + 1])
+        unique.add(sourceIndex[start + 2])
+      }
+      const indices = [...unique]
+      const basePositions = new Float32Array(indices.length * 3)
+      const baseNormals = normal ? new Float32Array(indices.length * 3) : null
+      const box = new THREE.Box3()
+      indices.forEach((vertexIndex, offset) => {
+        point.fromBufferAttribute(position, vertexIndex)
+        basePositions[offset * 3] = point.x
+        basePositions[offset * 3 + 1] = point.y
+        basePositions[offset * 3 + 2] = point.z
+        box.expandByPoint(point)
+        if (normal && baseNormals) {
+          point.fromBufferAttribute(normal, vertexIndex)
+          baseNormals[offset * 3] = point.x
+          baseNormals[offset * 3 + 1] = point.y
+          baseNormals[offset * 3 + 2] = point.z
+        }
+      })
+      result.push({
+        mesh,
+        indices,
+        basePositions,
+        baseNormals,
+        center: box.getCenter(new THREE.Vector3()),
+        s0: 0,
+        path0: new THREE.Vector3(),
+        tangent0: new THREE.Vector3(1, 0, 0),
+      })
+    }
+    return result
+  }
+
+  /** 点上路径的最近投影，返回弧长、投影点与切向。 */
+  private projectOnPath(
+    point: THREE.Vector3,
+    path: THREE.Vector3[],
+    cumulative: number[],
+    length: number,
+  ): { s: number; position: THREE.Vector3; tangent: THREE.Vector3 } {
+    let bestDistance = Infinity
+    let bestS = 0
+    let bestPosition = path[0].clone()
+    let bestTangent = new THREE.Vector3(1, 0, 0)
+    const segment = new THREE.Vector3()
+    const relative = new THREE.Vector3()
+    const projected = new THREE.Vector3()
+    for (let i = 0; i < path.length; i += 1) {
+      const a = path[i]
+      const b = path[(i + 1) % path.length]
+      segment.subVectors(b, a)
+      const segmentLength = segment.length()
+      if (segmentLength < 1e-9) continue
+      relative.subVectors(point, a)
+      const t = THREE.MathUtils.clamp(relative.dot(segment) / (segmentLength * segmentLength), 0, 1)
+      projected.copy(a).addScaledVector(segment, t)
+      const distance = projected.distanceToSquared(point)
+      if (distance < bestDistance) {
+        bestDistance = distance
+        bestS = (cumulative[i] + segmentLength * t) % length
+        bestPosition = projected.clone()
+        bestTangent = segment.clone().normalize()
+      }
+    }
+    return { s: bestS, position: bestPosition, tangent: bestTangent }
+  }
+
+  /** 闭环路径按弧长采样，自动绕回起点。 */
+  private samplePath(
+    s: number,
+    path: THREE.Vector3[],
+    cumulative: number[],
+    length: number,
+  ): { position: THREE.Vector3; tangent: THREE.Vector3 } {
+    const wrapped = ((s % length) + length) % length
+    let index = 0
+    while (index < path.length - 1 && cumulative[index + 1] <= wrapped) index += 1
+    const a = path[index]
+    const b = path[(index + 1) % path.length]
+    const segmentLength = cumulative[index + 1] - cumulative[index]
+    const t = segmentLength > 1e-9 ? (wrapped - cumulative[index]) / segmentLength : 0
+    return {
+      position: a.clone().lerp(b, t),
+      tangent: b.clone().sub(a).normalize(),
+    }
+  }
+
+  /** 每个连通分量沿闭环路径移动，并绕自身中心转向，保持链节/带齿的姿态。 */
+  private applyPathMotions(seconds: number): void {
+    for (const state of this.pathMotions) {
+      const phase = state.speed * seconds * state.direction
+      for (const component of state.components) {
+        const sample = this.samplePath(
+          component.s0 + phase,
+          state.path,
+          state.cumulative,
+          state.length,
+        )
+        const rotation = new THREE.Quaternion().setFromUnitVectors(
+          component.tangent0,
+          sample.tangent,
+        )
+        const delta = sample.position.clone().sub(component.path0)
+        const position = component.mesh.geometry.attributes.position
+        const normal = component.mesh.geometry.attributes.normal as
+          | THREE.BufferAttribute
+          | THREE.InterleavedBufferAttribute
+          | undefined
+        const point = new THREE.Vector3()
+        for (let i = 0; i < component.indices.length; i += 1) {
+          point.fromArray(component.basePositions, i * 3)
+          point.sub(component.center).applyQuaternion(rotation).add(component.center).add(delta)
+          position.setXYZ(component.indices[i], point.x, point.y, point.z)
+          if (normal && component.baseNormals) {
+            point.fromArray(component.baseNormals, i * 3).applyQuaternion(rotation)
+            normal.setXYZ(component.indices[i], point.x, point.y, point.z)
+          }
+        }
+        position.needsUpdate = true
+        if (normal) normal.needsUpdate = true
+      }
     }
   }
 
@@ -1738,8 +1988,9 @@ export class AssemblyViewer {
       return
     }
 
-    if (!this.motions.length) return
     const seconds = this.motionTime
+    this.applyPathMotions(seconds)
+    if (!this.motions.length) return
     // 先写所有自转；公转补偿读的是载体 matrixWorld，必须等载体本帧的
     // quaternion 已经刷新到矩阵，否则行星轮会比行星架慢一帧（掉帧时更明显）。
     for (const state of this.motions) {

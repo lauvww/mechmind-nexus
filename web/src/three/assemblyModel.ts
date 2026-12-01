@@ -18,7 +18,7 @@ export interface MotionOrbit {
 }
 
 export interface MotionSpec {
-  type: 'rotate' | 'translate' | 'fixed'
+  type: 'rotate' | 'translate' | 'path' | 'fixed'
   node: string
   axis?: AxisSpec
   rpm?: number
@@ -35,6 +35,12 @@ export interface MotionSpec {
   profile?: number[]
   /** 平移曲线的相位偏移，单位周期（0–1） */
   phase?: number
+  /** 闭环路径动画的路径点（场景单位，首尾自动闭合） */
+  path?: Vec3[]
+  /** 闭环路径动画的线速度（场景单位/秒） */
+  speed?: number
+  /** 闭环路径运动方向，1 或 -1 */
+  direction?: number
 }
 
 export interface ExplodeCustomPart {
@@ -118,7 +124,13 @@ function normalizeMotions(value: unknown): MotionSpec[] {
     // 'spin' 是 'rotate' 的历史别名（现役 spur_helical_gears / spur_gear_train 仍写 spin），
     // 二者都归到 rotate；其余未知 type 同样按 rotate 处理，避免写错就静默停摆。
     const type: MotionSpec['type'] =
-      record.type === 'fixed' ? 'fixed' : record.type === 'translate' ? 'translate' : 'rotate'
+      record.type === 'fixed'
+        ? 'fixed'
+        : record.type === 'translate'
+          ? 'translate'
+          : record.type === 'path'
+            ? 'path'
+            : 'rotate'
     const motion: MotionSpec = { type, node }
     if (typeof record.axis === 'string' || isVec3(record.axis)) motion.axis = record.axis as AxisSpec
     if (typeof record.rpm === 'number' && Number.isFinite(record.rpm)) motion.rpm = record.rpm
@@ -130,6 +142,12 @@ function normalizeMotions(value: unknown): MotionSpec[] {
       if (profile.length >= 2) motion.profile = profile
     }
     if (typeof record.phase === 'number' && Number.isFinite(record.phase)) motion.phase = record.phase
+    if (Array.isArray(record.path)) {
+      const path = record.path.filter(isVec3)
+      if (path.length >= 3) motion.path = path
+    }
+    if (typeof record.speed === 'number' && Number.isFinite(record.speed)) motion.speed = record.speed
+    if (record.direction === 1 || record.direction === -1) motion.direction = record.direction
     if (typeof record.parent === 'string') motion.parent = record.parent
     if (record.orbit && typeof record.orbit === 'object') {
       const orbit = record.orbit as Record<string, unknown>
