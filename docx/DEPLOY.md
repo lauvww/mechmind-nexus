@@ -111,7 +111,13 @@ docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 
 无任何 LLM 配置时进入**降级模式**：页面全部可用，资源生成走知识库原文模板并标注。
 
-## 6. 向量索引
+## 6. 三维资产恢复
+
+仓库只保存 `assets3d/models` 与 `assets3d/manifests`，资产元数据在数据库里。换库后可用
+`python scripts/ops/import_assets.py --dry-run` 预演，`--apply` 按 `assets3d/seed.json` 幂等导入；
+已存在同名资产会跳过，不覆盖教师后续修改。开发叠加 `compose.dev.yaml` 已把 `assets3d/` 只读挂进容器。
+
+## 7. 向量索引
 
 ```bash
 # 下载模型（约 118 MB，带 sha256 校验）；模型目录挂卷，下载会落到宿主 ./models
@@ -167,7 +173,7 @@ rm server/data/mechmind_dev.db
 容器内的 `/tmp` 和 `/app/data` 都不在挂载卷里，所以副本与输出一律写在 `server/data/` 下
 （容器里是 `data/`）；`evidence-scan` 不依赖服务在跑。
 
-## 7. 运维注意
+## 8. 运维注意
 
 - 知识内容只接受 Markdown / 纯文本：`POST /api/v1/mechmind/knowledge/chunks/upload`。
   **PDF 需离线转 Markdown 并清理页眉页脚与 OCR 噪声**，前后端都拒绝直接入库。正文按标题
@@ -185,7 +191,7 @@ rm server/data/mechmind_dev.db
 - `env_file` 注入的变量在容器环境里是明文：`docker inspect` 与 `docker compose config` 都能
   看到 JWT 密钥和管理员口令。不要把这两条命令的输出贴到公开渠道；`server/.env` 保持 0600。
 
-## 8. 目录约定
+## 9. 目录约定
 
 ```text
 Dockerfile · compose.yaml · .dockerignore   部署入口

@@ -887,7 +887,7 @@ def test_assets3d_accepts_uploaded_media_uuid(
     """真实上传一个 GLB（按 octet-stream），把它作为 glb_path 应成功且可下载。"""
     uploaded = client.post(
         "/api/media",
-        files={"file": ("robot.glb", b"glTF\x02\x00\x00\x00", "application/octet-stream")},
+        files={"file": ("robot.glb", b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00", "application/octet-stream")},
         headers=teacher_headers,
     )
     assert uploaded.status_code == 200, uploaded.text
@@ -919,6 +919,27 @@ def test_assets3d_accepts_uploaded_media_uuid(
         f"/api/v1/mechmind/assets3d?course_uuid={course.course_uuid}", headers=student_headers
     ).json()
     assert any(item["id"] == asset["id"] for item in listing["assets"])
+
+
+def test_assets3d_rejects_non_glb_bytes(client: TestClient, teacher_headers, course):
+    """扩展名是 .glb 不代表内容是 GLB：必须在入库时校验 magic。"""
+    uploaded = client.post(
+        "/api/media",
+        files={"file": ("fake.glb", b"not a glb file", "model/gltf-binary")},
+        headers=teacher_headers,
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    created = client.post(
+        "/api/v1/mechmind/assets3d",
+        json={
+            "course_uuid": course.course_uuid,
+            "name": "伪 GLB",
+            "glb_path": uploaded.json()["media_uuid"],
+            "status": "draft",
+        },
+        headers=teacher_headers,
+    )
+    assert created.status_code == 422
 
 
 def test_assets3d_rejects_external_url(
@@ -1069,7 +1090,7 @@ def test_media_delete_blocked_when_asset_references_it(
     """被 3D 资产引用的媒体不能删（旧实现删了记录，资产变成悬空 uuid）。"""
     uploaded = client.post(
         "/api/media",
-        files={"file": ("p.glb", b"glTF\x02\x00\x00\x00ref", "application/octet-stream")},
+        files={"file": ("p.glb", b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00", "application/octet-stream")},
         headers=teacher_headers,
     ).json()
     course_uuid = course.course_uuid

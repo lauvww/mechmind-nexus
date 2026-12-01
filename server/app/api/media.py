@@ -131,14 +131,28 @@ async def store_media_bytes(
     Session 不进入线程池。
     """
     stored_path, size = await run_in_threadpool(_write_blob, data, filename)
-    return _create_media_record(
-        session,
-        stored_path=stored_path,
-        size=size,
-        filename=filename,
-        mime=mime,
-        uploader_id=uploader_id,
-    )
+    try:
+        return _create_media_record(
+            session,
+            stored_path=stored_path,
+            size=size,
+            filename=filename,
+            mime=mime,
+            uploader_id=uploader_id,
+        )
+    except Exception:
+        # 元数据 commit 失败时，落盘文件不能留成孤儿；相同内容可能已被别的
+        # MediaFile 引用，只有确认无人引用才删磁盘。
+        session.rollback()
+        try:
+            referenced = session.exec(
+                select(MediaFile.id).where(MediaFile.stored_path == stored_path)
+            ).first()
+            if referenced is None:
+                (settings.upload_path / stored_path).unlink(missing_ok=True)
+        except Exception:
+            logger.exception('清理失败上传的媒体文件失败：%s', stored_path)
+        raise
 
 
 @router.post("/media", summary="上传文件")

@@ -1,20 +1,16 @@
 {
   "nodes": {
     "link1": {
-      "label": "主动曲柄",
-      "kp_id": 326
+      "label": "主动曲柄"
     },
     "link2": {
-      "label": "连杆",
-      "kp_id": 326
+      "label": "连杆"
     },
     "link3": {
-      "label": "从动曲柄",
-      "kp_id": 326
+      "label": "从动曲柄"
     },
     "frame": {
-      "label": "机架",
-      "kp_id": 326
+      "label": "机架"
     }
   },
   "motions": [],

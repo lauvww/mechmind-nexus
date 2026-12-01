@@ -38,6 +38,11 @@ export async function uploadMedia(file: File): Promise<MediaUpload> {
   return result
 }
 
+/** 删除媒体文件；被资产引用时后端返回 409。 */
+export async function deleteMedia(media_uuid: string): Promise<void> {
+  await http.delete(`/media/${media_uuid}`)
+}
+
 // ---------------------------------------------------------------------------
 // 知识库
 // ---------------------------------------------------------------------------

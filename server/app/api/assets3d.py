@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
+from app.config import settings
 from app.core.deps import (
     can_edit,
     can_view as can_view_course,
@@ -148,8 +149,37 @@ def _validate_glb(session: Session, glb_path: str, user: User) -> None:
         )
     if media.mime != "model/gltf-binary" and not media.filename.lower().endswith(".glb"):
         raise HTTPException(status_code=422, detail="该媒体不是 GLB 模型")
+    # 只看 mime/后缀会把“改了扩展名的文本文件”放进库，直到 viewer 解析失败。
+    # GLB 头 12 字节：magic=glTF、version=2。
+    try:
+        with (settings.upload_path / media.stored_path).open("rb") as handle:
+            header = handle.read(12)
+    except OSError as exc:
+        raise HTTPException(status_code=422, detail="GLB 文件不存在或无法读取") from exc
+    if len(header) < 12 or header[:4] != b"glTF" or int.from_bytes(header[4:8], "little") != 2:
+        raise HTTPException(status_code=422, detail="文件不是有效的 GLB 模型")
     if user.role != UserRole.ADMIN and media.uploader_id != user.id:
         raise HTTPException(status_code=403, detail="不能引用其他用户上传的模型文件")
+
+
+def _delete_media_if_unused(session: Session, media_uuid: Optional[str]) -> None:
+    """资产删除/换 GLB 后，旧媒体若无人引用就一并删掉，避免孤儿。"""
+    if not media_uuid:
+        return
+    if session.exec(select(Asset3D.id).where(Asset3D.glb_path == media_uuid)).first():
+        return
+    media = session.exec(select(MediaFile).where(MediaFile.media_uuid == media_uuid)).first()
+    if media is None:
+        return
+    stored_path = media.stored_path
+    session.delete(media)
+    session.commit()
+    shared = session.exec(select(MediaFile.id).where(MediaFile.stored_path == stored_path)).first()
+    if shared is None:
+        try:
+            (settings.upload_path / stored_path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("删除旧媒体文件失败：%s", stored_path, exc_info=True)
 
 
 def _validate_category(session: Session, category_id: Optional[int]) -> None:
@@ -355,6 +385,7 @@ def update_asset(
         raise HTTPException(status_code=403, detail="只能修改自己上传的模型")
 
     data = body.model_dump(exclude_unset=True)
+    old_glb_path = asset.glb_path
     if "kp_id" in data:
         _validate_kp(session, data["kp_id"], asset.course_uuid)
     if "category_id" in data:
@@ -368,6 +399,8 @@ def update_asset(
     session.add(asset)
     session.commit()
     session.refresh(asset)
+    if old_glb_path and old_glb_path != asset.glb_path:
+        _delete_media_if_unused(session, old_glb_path)
     return payload(asset, user)
 
 
@@ -388,8 +421,10 @@ def delete_asset(
         raise HTTPException(status_code=403, detail="只有教师或管理员可以维护 3D 资源")
     if not can_manage(asset, user):
         raise HTTPException(status_code=403, detail="只能删除自己上传的模型")
+    media_uuid = asset.glb_path
     session.delete(asset)
     session.commit()
+    _delete_media_if_unused(session, media_uuid)
     return {"deleted": asset_id}
 
 

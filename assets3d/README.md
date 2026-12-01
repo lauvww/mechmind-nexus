@@ -126,6 +126,11 @@ manifest 带 `primitive` 字段时不需要 GLB，几何由 `web/src/three/primi
 | 链传动 | 链传动 | 7 | 双链轮 20 rpm，链节沿闭环路径运动 |
 | 同步带与同步带轮 | 带传动 | 3 | 大轮 20 / 小轮 56.88 rpm，同步带沿闭环路径运动 |
 
+## 资产恢复
+
+`seed.json` 记录 27 个资产所属课程/知识点/目录与源 GLB；换库后用
+`scripts/ops/import_assets.py --dry-run` 预演、`--apply` 导入，已存在同名资产跳过。
+
 ## 分类目录
 
 分类是数据（`mm_asset_category` 表，由 `app/services/assets3d/catalog.py` 的 `CATEGORY_TREE` 播种），没有资产的目录也保留：

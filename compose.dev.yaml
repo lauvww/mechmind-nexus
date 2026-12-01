@@ -24,6 +24,7 @@ services:
       - ./server/pytest.ini:/app/server/pytest.ini:ro
       - ./server/data:/app/server/data
       - ./models:/app/models:ro
+      - ./assets3d:/app/assets3d:ro
     # 挂载后 uvicorn 直接跑宿主代码，--reload 让后端改动即时生效
     command:
       - python

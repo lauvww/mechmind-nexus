@@ -1,0 +1,218 @@
+[
+  {
+    "name": "对心曲柄滑块机构",
+    "course": "机械原理",
+    "kp_code": "mp08",
+    "category": "平面四杆机构",
+    "status": "published",
+    "glb": "常用机构/平面四杆机构/曲柄滑块机构.glb"
+  },
+  {
+    "name": "双曲柄机构",
+    "course": "机械原理",
+    "kp_code": "mp08",
+    "category": "平面四杆机构",
+    "status": "published",
+    "glb": "常用机构/平面四杆机构/双曲柄机构.glb"
+  },
+  {
+    "name": "圆柱齿轮与锥齿轮传动",
+    "course": "机械原理",
+    "kp_code": "mp10",
+    "category": "齿轮传动",
+    "status": "published",
+    "glb": "机械传动/齿轮传动/圆柱齿轮与圆锥齿轮.glb"
+  },
+  {
+    "name": "平行四边形机构",
+    "course": "机械原理",
+    "kp_code": "mp08",
+    "category": "平面四杆机构",
+    "status": "published",
+    "glb": null
+  },
+  {
+    "name": "曲柄摇杆机构",
+    "course": "机械原理",
+    "kp_code": "mp08",
+    "category": "平面四杆机构",
+    "status": "published",
+    "glb": "常用机构/平面四杆机构/曲柄摇杆机构.glb"
+  },
+  {
+    "name": "行星齿轮机构",
+    "course": "机械原理",
+    "kp_code": "mp11",
+    "category": "齿轮系和减速器",
+    "status": "published",
+    "glb": "机械传动/齿轮传动/行星齿轮机构.glb"
+  },
+  {
+    "name": "深沟球轴承 6308",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/深沟球轴承 6308.glb"
+  },
+  {
+    "name": "双列角接触球轴承 BR5210",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/双列角接触球轴承 BR5210.glb"
+  },
+  {
+    "name": "双列调心滚子轴承",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/双列调心滚子轴承.glb"
+  },
+  {
+    "name": "圆柱滚子轴承",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/圆柱滚子轴承.glb"
+  },
+  {
+    "name": "推力滚子轴承 81222",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/推力滚子轴承 81222.glb"
+  },
+  {
+    "name": "推力球轴承",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/推力球轴承.glb"
+  },
+  {
+    "name": "滚针轴承",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/滚针轴承.glb"
+  },
+  {
+    "name": "角接触球轴承",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/角接触球轴承.glb"
+  },
+  {
+    "name": "调心球轴承",
+    "course": "机械设计",
+    "kp_code": "md13",
+    "category": "滚动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滚动轴承/调心球轴承.glb"
+  },
+  {
+    "name": "机械密封",
+    "course": "液压与气动",
+    "kp_code": "hy04",
+    "category": "密封",
+    "status": "published",
+    "glb": "支撑零部件/密封/机械密封.glb"
+  },
+  {
+    "name": "滑动轴承",
+    "course": "机械设计",
+    "kp_code": "md12",
+    "category": "滑动轴承",
+    "status": "published",
+    "glb": "支撑零部件/滑动轴承/滑动轴承.glb"
+  },
+  {
+    "name": "轴承座",
+    "course": "机械设计",
+    "kp_code": "md12",
+    "category": "轴承座",
+    "status": "published",
+    "glb": "支撑零部件/轴承座/轴承座.glb"
+  },
+  {
+    "name": "轴",
+    "course": "机械设计",
+    "kp_code": "md15",
+    "category": "轴",
+    "status": "published",
+    "glb": "支撑零部件/轴/轴.glb"
+  },
+  {
+    "name": "齿轮液压泵",
+    "course": "液压与气动",
+    "kp_code": "hy04",
+    "category": "液压元件",
+    "status": "published",
+    "glb": "支撑零部件/液压元件/齿轮液压泵.glb"
+  },
+  {
+    "name": "减速器",
+    "course": "机械设计",
+    "kp_code": "md18",
+    "category": "齿轮系和减速器",
+    "status": "published",
+    "glb": "机械传动/齿轮系和减速器/减速器.glb"
+  },
+  {
+    "name": "顶针凸轮",
+    "course": "机械原理",
+    "kp_code": "mp09",
+    "category": "凸轮机构",
+    "status": "published",
+    "glb": "常用机构/凸轮机构/顶针凸轮.glb"
+  },
+  {
+    "name": "滚子凸轮机构",
+    "course": "机械原理",
+    "kp_code": "mp09",
+    "category": "凸轮机构",
+    "status": "published",
+    "glb": "常用机构/凸轮机构/滚子凸轮机构.glb"
+  },
+  {
+    "name": "螺旋传动滑动滑块",
+    "course": "机械设计",
+    "kp_code": "md05",
+    "category": "螺旋传动",
+    "status": "published",
+    "glb": "机械传动/螺旋传动/螺旋传动滑动滑块.glb"
+  },
+  {
+    "name": "链传动",
+    "course": "机械设计",
+    "kp_code": "md09",
+    "category": "链传动",
+    "status": "published",
+    "glb": "机械传动/链传动/链传动.glb"
+  },
+  {
+    "name": "蜗轮蜗杆传动",
+    "course": "机械设计",
+    "kp_code": "md11",
+    "category": "蜗杆传动",
+    "status": "published",
+    "glb": "机械传动/蜗杆传动/蜗轮蜗杆传动.glb"
+  },
+  {
+    "name": "同步带与同步带轮",
+    "course": "机械设计",
+    "kp_code": "md08",
+    "category": "带传动",
+    "status": "published",
+    "glb": "机械传动/带传动/同步带与同步带轮.glb"
+  }
+]

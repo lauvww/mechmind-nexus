@@ -149,6 +149,10 @@ const glbNodeNames = ref<string[]>([])
 
 const dialog = ref(false)
 const editingId = ref<number | null>(null)
+/** 本次弹窗里新上传、尚未保存的媒体；取消/关闭时清理 */
+const pendingMedia = ref<string[]>([])
+/** 编辑前资产原来的 GLB，保存成功且换了文件时清理旧媒体 */
+const editingOriginalGlb = ref('')
 /** hotspots 的编辑草稿：输入过程中不解析，保存时校验；非法 JSON 直接拦下 */
 const hotspotsText = ref('[]')
 const form = reactive({
@@ -222,6 +226,21 @@ onMounted(refresh)
 
 const uploadingGlb = ref(false)
 
+async function readGlbNodeNames(file: File): Promise<string[]> {
+  try {
+    const buffer = await file.arrayBuffer()
+    if (buffer.byteLength < 20) return []
+    const view = new DataView(buffer)
+    if (view.getUint32(0, true) !== 0x46546c67) return []
+    const jsonLength = view.getUint32(12, true)
+    const jsonText = new TextDecoder().decode(new Uint8Array(buffer, 20, jsonLength))
+    const json = JSON.parse(jsonText) as { nodes?: Array<{ name?: string }> }
+    return (json.nodes ?? []).map((node) => node.name ?? '').filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
 async function uploadGlb(uploadFile: { raw?: File }): Promise<void> {
   const file = uploadFile.raw
   if (!file) return
@@ -229,6 +248,9 @@ async function uploadGlb(uploadFile: { raw?: File }): Promise<void> {
   try {
     const media = await mech.uploadMedia(file)
     form.glb_path = media.media_uuid
+    pendingMedia.value.push(media.media_uuid)
+    const names = await readGlbNodeNames(file)
+    if (names.length) glbNodeNames.value = names
     ElMessage.success('模型已上传')
   } catch (error) {
     ElMessage.error(`上传失败：${(error as Error).message}`)
@@ -271,6 +293,8 @@ async function openCreate(): Promise<void> {
     }
   }
   editingId.value = null
+  editingOriginalGlb.value = ''
+  pendingMedia.value = []
   form.name = ''
   form.category_id = selectedCategoryId.value
   form.course_uuid = auth.canEditCourse(store.current?.course ?? null)
@@ -281,7 +305,6 @@ async function openCreate(): Promise<void> {
   form.kp_id = null
   form.status = 'draft'
   form.manifest = {
-    model_id: '',
     nodes: {},
     motions: [],
     explode: { mode: 'radial', distance: 0.55 },
@@ -295,6 +318,8 @@ async function openCreate(): Promise<void> {
 
 function openEdit(asset: Asset3D): void {
   editingId.value = asset.id
+  editingOriginalGlb.value = asset.glb_path
+  pendingMedia.value = []
   form.name = asset.name
   form.category_id = asset.category_id
   form.course_uuid = asset.course_uuid ?? ''
@@ -316,6 +341,18 @@ function onViewerLoaded(parts: string[]): void {
 function startEditActive(): void {
   if (!active.value) return
   openEdit(active.value)
+}
+
+async function cleanupPendingMedia(): Promise<void> {
+  const pending = pendingMedia.value
+  pendingMedia.value = []
+  for (const media of pending) {
+    try {
+      await mech.deleteMedia(media)
+    } catch {
+      // 已被资产引用或已删除：忽略，不让关闭弹窗失败
+    }
+  }
 }
 
 async function save(): Promise<void> {
@@ -362,8 +399,13 @@ async function save(): Promise<void> {
         hotspots: form.hotspots,
       })
     }
+    const oldGlb = editingOriginalGlb.value
+    pendingMedia.value = []
     ElMessage.success('已保存')
     dialog.value = false
+    if (oldGlb && oldGlb !== form.glb_path) {
+      mech.deleteMedia(oldGlb).catch(() => undefined)
+    }
     await refresh()
   } catch {
     // 失败原因由 http 拦截器统一提示；这里只结束按钮 loading。
@@ -380,6 +422,7 @@ async function remove(asset: Asset3D): Promise<void> {
   }
   try {
     await mech.deleteAsset(asset.id)
+    // 后端删除资产时会清理无人引用的旧媒体；这里不再重复删，避免 404 提示
     if (active.value?.id === asset.id) active.value = null
     ElMessage.success('已删除')
     await refresh()
@@ -495,6 +538,7 @@ watch(
       v-model="dialog"
       class="asset-editor-dialog"
       :title="editingId ? '编辑三维模型' : '新增三维模型'"
+      @closed="cleanupPendingMedia"
       width="760px"
       top="6vh"
     >

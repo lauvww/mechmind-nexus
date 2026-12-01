@@ -231,12 +231,12 @@ async function load(): Promise<void> {
       syncSection()
       status.value = 'ready'
       message.value = manifestError.value
-      emit('loaded', parts.value)
+      emit('loaded', instance.allNodeNames())
     } catch (error) {
       if (request !== loadSeq) return
       console.error('参数化模型加载失败', error)
       status.value = 'error'
-      message.value = '模型加载失败，请稍后重试'
+      message.value = `模型加载失败：${(error as Error).message || '请稍后重试'}`
       messageKind.value = 'error'
       loadedGlbPath = ''
       parts.value = []
@@ -267,17 +267,18 @@ async function load(): Promise<void> {
       messageKind.value = 'warn'
       ElMessage.warning(manifestError.value)
     }
-    emit('loaded', parts.value)
+    emit('loaded', instance.allNodeNames())
   } catch (error) {
     if (request !== loadSeq) return
     console.error('模型加载失败', error)
     status.value = 'error'
     loadedGlbPath = ''
-    message.value = '模型加载失败，请稍后重试'
+    message.value = `模型加载失败：${(error as Error).message || '请稍后重试'}`
     messageKind.value = 'error'
     parts.value = []
     assemblyTotal.value = 0
     activeNode.value = ''
+    pickBubble.value = null
     emit('loaded', [])
   }
 }
@@ -490,6 +491,7 @@ watch(
     if (props.glbPath !== loadedGlbPath) return
     instance.updateManifest(next)
     activeNode.value = ''
+    pickBubble.value = null
     explode.value = 0
     playing.value = false
     assemblyDone.value = 0

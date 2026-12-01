@@ -129,14 +129,25 @@ function normalizeMotions(value: unknown): MotionSpec[] {
     const record = item as Record<string, unknown>
     const node = typeof record.node === 'string' ? record.node : ''
     if (!node) continue
-    // 'spin' 是 'rotate' 的历史别名（现役 spur_helical_gears / spur_gear_train 仍写 spin），
-    // 二者都归到 rotate；其余未知 type 同样按 rotate 处理，避免写错就静默停摆。
+    // 'spin' 是 'rotate' 的历史别名（现役 spur_helical_gears / spur_gear_train 仍写 spin）。
+    // 未知 type（transalte/pathh 这类拼写错误）直接跳过，不能静默变成自转。
+    const rawType = record.type
+    if (
+      rawType !== undefined &&
+      rawType !== 'rotate' &&
+      rawType !== 'spin' &&
+      rawType !== 'translate' &&
+      rawType !== 'path' &&
+      rawType !== 'fixed'
+    ) {
+      continue
+    }
     const type: MotionSpec['type'] =
-      record.type === 'fixed'
+      rawType === 'fixed'
         ? 'fixed'
-        : record.type === 'translate'
+        : rawType === 'translate'
           ? 'translate'
-          : record.type === 'path'
+          : rawType === 'path'
             ? 'path'
             : 'rotate'
     const motion: MotionSpec = { type, node }
@@ -179,11 +190,13 @@ function normalizeGroups(value: unknown, nodes: Record<string, ManifestNode>): R
   const claimed = new Set<string>()
   for (const [name, list] of Object.entries(value as Record<string, unknown>)) {
     if (!Array.isArray(list)) continue
-    const members = list.filter(
-      (item): item is string => typeof item === 'string' && item in nodes && !claimed.has(item),
-    )
+    const members: string[] = []
+    for (const item of list) {
+      if (typeof item !== 'string' || !(item in nodes) || claimed.has(item)) continue
+      claimed.add(item)
+      members.push(item)
+    }
     if (!members.length) continue
-    members.forEach((item) => claimed.add(item))
     out[name] = members
   }
   return Object.keys(out).length ? out : undefined

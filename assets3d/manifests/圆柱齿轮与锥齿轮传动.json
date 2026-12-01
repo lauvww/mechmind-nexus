@@ -6,20 +6,16 @@
   ],
   "nodes": {
     "straight_bevel_pinion_48t": {
-      "label": "小锥齿轮（48 齿）",
-      "kp_id": 345
+      "label": "小锥齿轮（48 齿）"
     },
     "straight_bevel_gear_48t": {
-      "label": "大锥齿轮（48 齿）",
-      "kp_id": 345
+      "label": "大锥齿轮（48 齿）"
     },
     "spur_gear_20t": {
-      "label": "直齿圆柱齿轮（20 齿）",
-      "kp_id": 338
+      "label": "直齿圆柱齿轮（20 齿）"
     },
     "spur_gear_40t": {
-      "label": "直齿圆柱齿轮（40 齿）",
-      "kp_id": 338
+      "label": "直齿圆柱齿轮（40 齿）"
     }
   },
   "motions": [
@@ -27,29 +23,25 @@
       "type": "spin",
       "node": "straight_bevel_pinion_48t",
       "axis": "x",
-      "rpm": 60,
-      "label": "主动锥齿轮 48 齿（轴沿 X）"
+      "rpm": 60
     },
     {
       "type": "spin",
       "node": "straight_bevel_gear_48t",
       "axis": "z",
-      "rpm": 60,
-      "label": "从动锥齿轮 48 齿（轴沿 Z，与主动轴交 90°，i=1）"
+      "rpm": 60
     },
     {
       "type": "spin",
       "node": "spur_gear_20t",
       "axis": "z",
-      "rpm": 60,
-      "label": "主动圆柱齿轮 20 齿（轴沿 Z）"
+      "rpm": 60
     },
     {
       "type": "spin",
       "node": "spur_gear_40t",
       "axis": "z",
-      "rpm": -30,
-      "label": "从动圆柱齿轮 40 齿（轴沿 Z，i=2，反向）"
+      "rpm": -30
     }
   ],
   "explode": {

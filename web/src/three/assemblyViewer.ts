@@ -82,11 +82,11 @@ interface PathComponentState {
   worldToLocal: THREE.Matrix4
   path0Local: THREE.Vector3
   tangent0Local: THREE.Vector3
+  /** 路径所在平面的法线（局部坐标），处理 180° 对跖翻转时用 */
+  planeNormalLocal: THREE.Vector3
 }
 
 interface PathMotionState {
-  spec: MotionSpec
-  node: THREE.Object3D
   path: THREE.Vector3[]
   cumulative: number[]
   length: number
@@ -944,6 +944,17 @@ export class AssemblyViewer {
     return this.unitList.map((unit) => unit.name)
   }
 
+  /** GLB 里所有带 mesh 的节点名：编辑器下拉用，不受 manifest.nodes 限制。 */
+  allNodeNames(): string[] {
+    if (!this.root) return []
+    const names = new Set<string>()
+    this.root.traverse((object) => {
+      const mesh = object as THREE.Mesh
+      if (mesh.isMesh && mesh.name && !HELPER_NAME.test(mesh.name)) names.add(mesh.name)
+    })
+    return [...names]
+  }
+
   /**
    * 爆炸单位：
    * 1. manifest.nodes 里点名且真实存在的节点（推荐，精确到零件）；
@@ -1099,6 +1110,12 @@ export class AssemblyViewer {
       )
     }
     this.unitList = [...this.units.values()]
+    const groupNames = new Set(groupOf.values())
+    for (const name of Object.keys(this.manifest?.explode?.nodes ?? {})) {
+      if (!this.units.has(name) && !groupNames.has(name)) {
+        this.emit(`爆炸方向里的「${name}」对不上任何零件或组`, 'warn')
+      }
+    }
     if (this.explodeMode === 'stack') {
       this.layoutStackExplosion(groupOf, modelCenter, maxDim)
     }
@@ -1216,25 +1233,25 @@ export class AssemblyViewer {
         this.assemblyQueue.push({ label: this.manifest?.nodes?.[step]?.label || step, names: [step] })
         continue
       }
-      // 步骤可能指向一个组：映射到它的第一个爆炸单位
+      // 步骤可能指向一个 GLB 父节点：回退时收集它下面的全部爆炸单位，
+      // 不能只取第一个，否则同一父节点下的其余零件不会归位。
       const node = this.root?.getObjectByName(step)
       if (!node) {
         this.emit(`未找到节点「${step}」（assembly_steps 声明）`, 'warn')
         continue
       }
-      let mapped = ''
+      const mapped: string[] = []
       for (const unit of this.unitList) {
         let parent: THREE.Object3D | null = unit.node
         while (parent) {
           if (parent === node) {
-            mapped = unit.name
+            mapped.push(unit.name)
             break
           }
           parent = parent.parent
         }
-        if (mapped) break
       }
-      if (mapped) this.assemblyQueue.push({ label: step, names: [mapped] })
+      if (mapped.length) this.assemblyQueue.push({ label: step, names: mapped })
       else this.emit(`装配步骤「${step}」对不上任何零件`, 'warn')
     }
     this.assembled = 0
@@ -1313,6 +1330,14 @@ export class AssemblyViewer {
         }
       }
 
+      if (orbit?.center && !this.modelBox.clone().expandByScalar(0.25).containsPoint(orbit.center)) {
+        this.emit(
+          `节点「${spec.node}」的公转圆心 ${orbit.center.toArray().map((v) => v.toFixed(2)).join(',')} ` +
+            '超出当前模型范围，可能对应旧版 GLB',
+          'warn',
+        )
+      }
+      const visualCenter = this.visualCenterWorld(node)
       this.motions.push({
         spec,
         node,
@@ -1320,10 +1345,10 @@ export class AssemblyViewer {
         axis,
         rpm,
         orbit,
-        homeWorld: this.visualCenterWorld(node),
+        homeWorld: visualCenter.clone(),
         homeLocalCenter: node.parent
-          ? node.parent.worldToLocal(this.visualCenterWorld(node))
-          : this.visualCenterWorld(node),
+          ? node.parent.worldToLocal(visualCenter.clone())
+          : visualCenter.clone(),
         homePosition: node.position.clone(),
         orbitOffset: new THREE.Vector3(),
         translateOffset: new THREE.Vector3(),
@@ -1331,6 +1356,19 @@ export class AssemblyViewer {
         unitScale,
       })
     }
+  }
+
+  /** 估计闭环路径所在平面法线；路径退化时退回 Z。 */
+  private pathPlaneNormal(path: THREE.Vector3[]): THREE.Vector3 {
+    const a = path[0] ?? new THREE.Vector3()
+    const b = path[1] ?? a
+    const first = b.clone().sub(a)
+    for (let i = 2; i < path.length; i += 1) {
+      const second = path[i].clone().sub(a)
+      const normal = new THREE.Vector3().crossVectors(first, second)
+      if (normal.lengthSq() > 1e-12) return normal.normalize()
+    }
+    return new THREE.Vector3(0, 0, 1)
   }
 
   /** 把闭环路径动作拆成网格连通分量：链节、同步带齿都是同节点下的多个刚体。 */
@@ -1346,6 +1384,7 @@ export class AssemblyViewer {
       return null
     }
 
+    const planeNormal = this.pathPlaneNormal(path)
     const components: PathComponentState[] = []
     node.traverse((object) => {
       const mesh = object as THREE.Mesh
@@ -1362,9 +1401,11 @@ export class AssemblyViewer {
       return null
     }
 
+    let worstDistance = 0
     for (const component of components) {
       const worldCenter = component.mesh.localToWorld(component.center.clone())
       const projected = this.projectOnPath(worldCenter, path, cumulative, length)
+      worstDistance = Math.max(worstDistance, worldCenter.distanceTo(projected.position))
       component.s0 = projected.s
       component.worldToLocal = component.mesh.matrixWorld.clone().invert()
       component.path0Local = projected.position.clone().applyMatrix4(component.worldToLocal)
@@ -1372,10 +1413,21 @@ export class AssemblyViewer {
         .clone()
         .transformDirection(component.worldToLocal)
         .normalize()
+      component.planeNormalLocal = planeNormal
+        .clone()
+        .transformDirection(component.worldToLocal)
+        .normalize()
+    }
+    const boxSize = this.modelBox.getSize(new THREE.Vector3())
+    const tolerance = Math.max(Math.max(boxSize.x, boxSize.y, boxSize.z) * 0.12, 0.01)
+    if (worstDistance > tolerance) {
+      this.emit(
+        `节点「${spec.node}」的 path 与当前 GLB 偏差 ${worstDistance.toFixed(3)}，` +
+          '可能对应旧版模型，请重新生成路径',
+        'warn',
+      )
     }
     return {
-      spec,
-      node,
       path,
       cumulative,
       length,
@@ -1476,6 +1528,7 @@ export class AssemblyViewer {
         worldToLocal: new THREE.Matrix4(),
         path0Local: new THREE.Vector3(),
         tangent0Local: new THREE.Vector3(1, 0, 0),
+        planeNormalLocal: new THREE.Vector3(0, 0, 1),
       })
     }
     return result
@@ -1550,10 +1603,11 @@ export class AssemblyViewer {
           .clone()
           .transformDirection(component.worldToLocal)
           .normalize()
-        const rotation = new THREE.Quaternion().setFromUnitVectors(
-          component.tangent0Local,
-          localTangent,
-        )
+        const dot = component.tangent0Local.dot(localTangent)
+        const rotation =
+          dot < -0.999999
+            ? new THREE.Quaternion().setFromAxisAngle(component.planeNormalLocal, Math.PI)
+            : new THREE.Quaternion().setFromUnitVectors(component.tangent0Local, localTangent)
         const delta = sample.position.clone().applyMatrix4(component.worldToLocal).sub(component.path0Local)
         const position = component.mesh.geometry.attributes.position
         const normal = component.mesh.geometry.attributes.normal as
@@ -2203,10 +2257,9 @@ export class AssemblyViewer {
     const written = new Set<THREE.Object3D>()
     const orbitByNode = new Map<THREE.Object3D, THREE.Vector3>()
     for (const state of this.motions) {
-      orbitByNode.set(
-        state.node,
-        state.orbitOffset.clone().add(state.translateOffset),
-      )
+      const current = orbitByNode.get(state.node) ?? new THREE.Vector3()
+      current.add(state.orbitOffset).add(state.translateOffset)
+      orbitByNode.set(state.node, current)
     }
     for (const unit of this.unitList) {
       const offset = orbitByNode.get(unit.node)
@@ -2223,14 +2276,13 @@ export class AssemblyViewer {
       written.add(unit.node)
     }
     // 只参与运动、不在爆炸单位里的节点（如运动节点本身是组）
+    const writtenMotions = new Set<THREE.Object3D>()
     for (const state of this.motions) {
-      if (written.has(state.node)) continue
+      if (written.has(state.node) || writtenMotions.has(state.node)) continue
+      writtenMotions.add(state.node)
       const home = state.homePosition
-      state.node.position.set(
-        home.x + state.orbitOffset.x + state.translateOffset.x,
-        home.y + state.orbitOffset.y + state.translateOffset.y,
-        home.z + state.orbitOffset.z + state.translateOffset.z,
-      )
+      const offset = orbitByNode.get(state.node) ?? new THREE.Vector3()
+      state.node.position.set(home.x + offset.x, home.y + offset.y, home.z + offset.z)
     }
   }
 
@@ -2413,7 +2465,6 @@ export class AssemblyViewer {
     // 3) 每个零件的爆炸系数（含装配 tween）
     let needsExplode = false
     for (const unit of this.unitList) {
-      if (this.explodeCurrent !== 0) needsExplode = true
       if (unit.tween) {
         const progress = Math.min(1, (now - unit.tween.start) / unit.tween.duration)
         unit.factor = unit.tween.from + (unit.tween.to - unit.tween.from) * easeInOut(progress)
@@ -2566,6 +2617,7 @@ export class AssemblyViewer {
   private disposeModel(): void {
     this.clearHighlight()
     this.motions = []
+    this.pathMotions = []
     this.units.clear()
     this.unitList = []
     this.assemblyQueue = []

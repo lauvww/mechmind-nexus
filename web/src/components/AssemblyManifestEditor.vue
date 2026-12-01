@@ -85,12 +85,19 @@ const motions = computed<MotionRow[]>(() => {
   return value.map((item) => {
     const record = (item ?? {}) as Record<string, unknown>
     const axis = record.axis
+    const orbit = (record.orbit ?? {}) as Record<string, unknown>
     return {
       type: record.type === 'fixed' ? 'fixed' : 'rotate',
       node: typeof record.node === 'string' ? record.node : '',
       axis: typeof axis === 'string' ? axis : Array.isArray(axis) ? 'custom' : 'z',
       rpm: typeof record.rpm === 'number' ? record.rpm : 0,
-      parent: typeof record.parent === 'string' ? record.parent : '',
+      // orbit.node 优先于 parent，编辑器必须显示运行时真正使用的载体
+      parent:
+        typeof orbit.node === 'string'
+          ? orbit.node
+          : typeof record.parent === 'string'
+            ? record.parent
+            : '',
       raw: record,
     }
   })
@@ -246,14 +253,38 @@ function removeNode(name: string): void {
       (motion) => motion.node !== name && motion.parent !== name && motion.orbit?.node !== name,
     )
   }
-  const explode = (draft.value.explode ?? {}) as Record<string, unknown>
-  if (Array.isArray(explode.nodes)) {
-    explode.nodes = (explode.nodes as string[]).filter((item) => item !== name)
+  const explode = { ...((draft.value.explode ?? {}) as Record<string, unknown>) }
+  if (explode.nodes && typeof explode.nodes === 'object' && !Array.isArray(explode.nodes)) {
+    const custom = { ...(explode.nodes as Record<string, unknown>) }
+    delete custom[name]
+    explode.nodes = custom
   }
   if (Array.isArray(explode.order)) {
     explode.order = (explode.order as string[]).filter((item) => item !== name)
   }
   draft.value.explode = explode
+  // groups 里也要移除，否则 JSON 会留悬空成员，重新加回同名节点会“自动回组”
+  if (draft.value.groups && typeof draft.value.groups === 'object' && !Array.isArray(draft.value.groups)) {
+    const groups = { ...(draft.value.groups as Record<string, string[]>) }
+    for (const [groupName, members] of Object.entries(groups)) {
+      if (!Array.isArray(members)) continue
+      const next = members.filter((item) => item !== name)
+      if (next.length) groups[groupName] = next
+      else delete groups[groupName]
+    }
+    draft.value.groups = groups
+  }
+  commit()
+}
+
+function clearOrbit(index: number): void {
+  const list = Array.isArray(draft.value.motions)
+    ? ([...draft.value.motions] as Record<string, unknown>[])
+    : []
+  const next = list[index]
+  if (!next) return
+  delete next.orbit
+  draft.value.motions = list
   commit()
 }
 
@@ -268,11 +299,20 @@ function setMotion(index: number, patch: Partial<Omit<MotionRow, 'raw'>>): void 
   if (patch.axis !== undefined && patch.axis !== 'custom') next.axis = patch.axis
   if (patch.rpm !== undefined) next.rpm = Number(patch.rpm) || 0
   if (patch.parent !== undefined) {
-    if (patch.parent) next.parent = patch.parent
-    else {
+    const orbit = next.orbit && typeof next.orbit === 'object'
+      ? { ...(next.orbit as Record<string, unknown>) }
+      : null
+    if (patch.parent) {
+      // 已有 orbit 时改 orbit.node，否则写 parent；orbit.node 优先于 parent
+      if (orbit) next.orbit = { ...orbit, node: patch.parent }
+      else next.parent = patch.parent
+    } else {
       delete next.parent
-      // 清空公转载体时同时清掉 orbit，否则运行时仍按 orbit 公转。
-      delete next.orbit
+      // 只清载体，不删除 orbit 的 center/axis/rpm；避免一次点击丢掉整条公转配置
+      if (orbit) {
+        delete orbit.node
+        next.orbit = orbit
+      }
     }
   }
   if (next.type === 'fixed') {
@@ -345,12 +385,16 @@ function setCustomDirection(node: string, axisIndex: number, value: number): voi
 function setCustomDistance(node: string, value: number | null): void {
   const explode = { ...((draft.value.explode ?? {}) as Record<string, unknown>) }
   const nodes = { ...((explode.nodes ?? {}) as Record<string, Record<string, unknown>>) }
-  const entry: Record<string, unknown> = {
-    ...(nodes[node] ?? {}),
-    direction: nodes[node]?.direction ?? [0, 0, 0],
+  const entry: Record<string, unknown> = { ...(nodes[node] ?? {}) }
+  if (value == null || !Number.isFinite(value)) {
+    delete entry.distance
+  } else {
+    if (!Array.isArray(entry.direction)) {
+      ElMessage.warning('先给这个零件/组设置爆炸方向，再设距离')
+      return
+    }
+    entry.distance = value
   }
-  if (value == null || !Number.isFinite(value)) delete entry.distance
-  else entry.distance = value
   nodes[node] = entry
   explode.nodes = nodes
   draft.value.explode = explode
@@ -576,7 +620,13 @@ function passthroughSummary(): string {
             </template>
           </el-table-column>
           <el-table-column width="72" align="right">
-            <template #default="{ $index }">
+            <template #default="{ row, $index }">
+              <el-button
+                v-if="row.raw.orbit"
+                text
+                size="small"
+                @click="clearOrbit($index)"
+              >清公转</el-button>
               <el-button text type="danger" size="small" @click="removeMotion($index)">移除</el-button>
             </template>
           </el-table-column>
