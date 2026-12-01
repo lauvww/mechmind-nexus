@@ -1,0 +1,33 @@
+{
+  "dimensions_mm": [
+    160.0,
+    160.0,
+    38.0
+  ],
+  "nodes": {
+    "滚子": {
+      "label": "滚子"
+    },
+    "上滚道圈": {
+      "label": "上滚道圈"
+    },
+    "保持架": {
+      "label": "保持架"
+    },
+    "下滚道圈": {
+      "label": "下滚道圈"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "保持架",
+    "下滚道圈",
+    "上滚道圈",
+    "滚子"
+  ]
+}

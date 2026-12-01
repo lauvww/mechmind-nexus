@@ -1,0 +1,21 @@
+{
+  "dimensions_mm": [
+    90.0,
+    90.0,
+    30.2
+  ],
+  "nodes": {
+    "双列角接触球轴承": {
+      "label": "双列角接触球轴承"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "双列角接触球轴承"
+  ]
+}

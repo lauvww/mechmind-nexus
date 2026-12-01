@@ -1,0 +1,29 @@
+{
+  "dimensions_mm": [
+    127.0,
+    127.0,
+    25.4
+  ],
+  "nodes": {
+    "滚针": {
+      "label": "滚针"
+    },
+    "内圈": {
+      "label": "内圈"
+    },
+    "外圈": {
+      "label": "外圈"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "外圈",
+    "内圈",
+    "滚针"
+  ]
+}

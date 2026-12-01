@@ -1,0 +1,29 @@
+{
+  "dimensions_mm": [
+    85.0,
+    85.0,
+    23.0
+  ],
+  "nodes": {
+    "外圈": {
+      "label": "外圈"
+    },
+    "内圈": {
+      "label": "内圈"
+    },
+    "调心球轴承": {
+      "label": "调心球轴承"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "内圈",
+    "外圈",
+    "调心球轴承"
+  ]
+}

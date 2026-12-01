@@ -1,0 +1,21 @@
+{
+  "dimensions_mm": [
+    129.79,
+    113.67,
+    142.49
+  ],
+  "nodes": {
+    "齿轮液压泵": {
+      "label": "齿轮液压泵"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "齿轮液压泵"
+  ]
+}

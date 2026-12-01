@@ -1,0 +1,29 @@
+{
+  "dimensions_mm": [
+    130.0,
+    48.0,
+    334.0
+  ],
+  "nodes": {
+    "丝杠": {
+      "label": "丝杠"
+    },
+    "连接件": {
+      "label": "连接件"
+    },
+    "滑块": {
+      "label": "滑块"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "丝杠",
+    "滑块",
+    "连接件"
+  ]
+}

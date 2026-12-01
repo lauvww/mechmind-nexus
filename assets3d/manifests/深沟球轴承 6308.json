@@ -1,0 +1,33 @@
+{
+  "dimensions_mm": [
+    90.0,
+    90.0,
+    23.0
+  ],
+  "nodes": {
+    "外圈": {
+      "label": "外圈"
+    },
+    "钢球": {
+      "label": "钢球"
+    },
+    "保持架": {
+      "label": "保持架"
+    },
+    "内圈": {
+      "label": "内圈"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "保持架",
+    "内圈",
+    "钢球",
+    "外圈"
+  ]
+}

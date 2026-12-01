@@ -1,0 +1,21 @@
+{
+  "dimensions_mm": [
+    107.95,
+    107.95,
+    28.58
+  ],
+  "nodes": {
+    "推力球轴承": {
+      "label": "推力球轴承"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "推力球轴承"
+  ]
+}

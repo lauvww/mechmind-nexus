@@ -1,0 +1,21 @@
+{
+  "dimensions_mm": [
+    600.0,
+    600.0,
+    200.0
+  ],
+  "nodes": {
+    "双列调心滚子轴承": {
+      "label": "双列调心滚子轴承"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "axis",
+    "direction": "z",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "双列调心滚子轴承"
+  ]
+}
