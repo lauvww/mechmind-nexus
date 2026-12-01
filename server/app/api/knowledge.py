@@ -42,7 +42,7 @@ from app.models import (
     UserRole,
 )
 from app.models.user import utcnow
-from app.services.knowledge import ingestion, retrieval, scope
+from app.services.knowledge import fts_index, ingestion, retrieval, scope
 from app.services.knowledge.cache import invalidate_retrieval
 
 logger = logging.getLogger(__name__)
@@ -156,17 +156,20 @@ def index_status(
 
 def _index_brief(session: Session, index_type: str) -> Optional[dict]:
     if index_type == "bm25":
-        # BM25 是进程内索引，没有“一次构建”的概念：总量即当前内容数，
-        # 不写台账行，避免课程级导入把全库状态覆盖成单门课的数字。
-        total = session.exec(select(func.count()).select_from(KnowledgeChunk)).one()
+        # 词法索引已持久化到 SQLite FTS5：这里直接报实际条数，不再假装
+        # “进程内索引没有一次构建”。缺失条数即尚未回填/同步的内容。
+        state = fts_index.status(session)
+        total = state["chunk_count"]
+        # search 行存在不等于 FTS 倒排可用：FTS 为空时 built_count 必须是 0。
+        built = min(state["search_count"], state["fts_count"])
         return {
             "id": None,
-            "model_name": "",
-            "model_version": "",
+            "model_name": "fts5",
+            "model_version": "unicode61",
             "corpus_revision": f"chunks-{total}",
             "total_count": total,
-            "built_count": total,
-            "failed_count": 0,
+            "built_count": built,
+            "failed_count": max(0, total - built),
             "activated_at": None,
         }
     row = ingestion.current_index(session, index_type)
@@ -190,10 +193,11 @@ def rebuild_index(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """让课程的知识内容重新参与检索（只清 BM25 + 向量矩阵缓存）。
+    """让课程的知识内容重新参与检索（只清 FTS 统计与向量 scope 视图）。
 
-    不写索引台账：BM25 是进程内索引，没有“一次构建”的版本；向量索引由
-    ``python scripts/ops/cli.py index-build`` 独立增量构建，台账由那条命令维护。
+    FTS5 索引随内容写入同事务同步，不需要“重建”；这里只清进程内统计缓存。
+    向量索引由 ``python scripts/ops/cli.py index-build`` 独立增量构建，
+    台账由那条命令维护。
     """
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
@@ -204,9 +208,9 @@ def rebuild_index(
     from app.services.knowledge import embedding
 
     if not embedding.available():
-        note = "本地向量模型不可用，当前只走 BM25"
+        note = "本地向量模型不可用，当前只走词法检索"
     else:
-        note = "仅刷新了检索缓存；向量索引未重建，如需补齐请运行 python scripts/ops/cli.py index-build --all"
+        note = "仅刷新了检索统计缓存；向量索引未重建，如需补齐请运行 python scripts/ops/cli.py index-build --all"
     return {"course_uuid": course.course_uuid, "state": state, "note": note}
 
 
@@ -398,9 +402,8 @@ def _store_chunks(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    # BM25 是进程内索引，内容落库即生效：清缓存后下一次检索自然重建。
-    # 向量由 scripts/ops/cli.py index-build 独立增量构建；这里一并清掉
-    # 向量矩阵缓存，避免旧矩阵与新内容混用。
+    # FTS5 索引与正文同事务写入，内容落库即可检索；这里清掉统计/向量 scope
+    # 缓存，避免旧可见集合与新内容混用。
     # 草稿课的资料不进全库可见范围，别为一次备课把全库索引打掉。
     invalidate_retrieval(
         [course.course_uuid],
@@ -530,7 +533,7 @@ def update_chunk(
 ) -> dict:
     """更新正文/类型/状态，或改挂知识点。
 
-    只改正文不会自动重建向量：BM25 即时生效，语义检索仍是旧向量，
+    只改正文不会自动重建向量：词法索引即时同步，语义检索仍是旧向量，
     需要运行 ``python scripts/ops/cli.py index-build``。响应里的
     ``reindex_required`` 提示前端/运维。
     """
@@ -633,6 +636,11 @@ def update_chunk(
                 )
             )
     session.add(row)
+    # FTS5 行与正文同事务：正文改了必须重算 search_text/doc_len。
+    if "content" in data:
+        fts_index.upsert_chunk_session(session, chunk_id, str(row.content))
+    else:
+        fts_index.ensure_chunk_session(session, chunk_id, str(row.content))
     session.commit()
     session.refresh(row)
     fresh_links = _links_for(session, [chunk_id]).get(chunk_id, [])
@@ -723,9 +731,14 @@ def delete_chunk(
     session.exec(
         delete(ChunkVector).where(ChunkVector.chunk_id == chunk_id)  # type: ignore[attr-defined]
     )
+    # FTS5 行显式删除（DELETE 触发器同步 FTS）；外键 CASCADE 是第二道保险。
+    fts_index.delete_chunk_session(session, chunk_id)
     session.delete(row)
     session.commit()
-    invalidate_retrieval(affected_courses, affects_global=published)
+    # 这次写操作删了 ChunkVector：必须清全库矩阵，不能只清 scope 视图。
+    invalidate_retrieval(
+        affected_courses, affects_global=published, vectors_changed=True
+    )
     return {"deleted": chunk_id}
 
 

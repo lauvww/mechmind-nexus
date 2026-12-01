@@ -123,9 +123,9 @@ def test_global_scope_sees_published_courses_only(
     other_course.status = CourseStatus.DRAFT
     session.add(other_course)
     session.commit()
-    from app.services.knowledge import retrieval
+    from app.services.knowledge import fts_index
 
-    retrieval.invalidate_cache()
+    fts_index.invalidate_cache()
     prepared = tutor_agent.prepare_context(
         session, question="液压泵怎么选型？", scope=scope.GLOBAL_VISIBLE
     )

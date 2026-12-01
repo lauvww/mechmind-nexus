@@ -34,7 +34,7 @@ from sqlmodel import Session, delete, select
 from app.core.time import iso_utc
 from app.models import ChunkVector, EmbeddingMeta, KnowledgeChunk
 from app.models.user import utcnow
-from app.services.knowledge import embedding
+from app.services.knowledge import embedding, fts_index
 from app.services.knowledge import scope as scope_mod
 
 logger = logging.getLogger(__name__)
@@ -47,40 +47,55 @@ MODEL_VERSION = "r2"
 
 
 @dataclass(slots=True)
-class _VectorMatrix:
-    """一片范围的向量矩阵快照（纯数据，脱离 ORM 会话）。"""
+class _GlobalMatrix:
+    """全库唯一一份当前模型向量矩阵（进程内）。"""
 
-    chunk_ids: np.ndarray  # (n,) int64，与 rows 一一对应
+    chunk_ids: np.ndarray  # (n,) int64，升序
     matrix: np.ndarray  # (n, dim) float32，行已 L2 归一化
+    id_to_row: dict[int, int]
     dim: int
     model: str
 
 
-_cache: dict[str, _VectorMatrix] = {}
+@dataclass(slots=True)
+class _VectorMatrix:
+    """一个 scope 的只读视图：行索引指向全库矩阵，不复制矩阵。"""
+
+    chunk_ids: np.ndarray  # (m,) int64，该 scope 可见且有向量的 chunk
+    rows: np.ndarray  # (m,) int64，指向 global_matrix 的行
+    global_matrix: np.ndarray  # 全库矩阵（共享，不复制）
+    dim: int
+    model: str
+
+    def scores(self, query_vec: np.ndarray) -> np.ndarray:
+        """余弦分数（两端已归一化，点积即余弦）；只取本 scope 的行。"""
+        return self.global_matrix @ query_vec
+
+    def scope_scores(self, query_vec: np.ndarray) -> np.ndarray:
+        return self.scores(query_vec)[self.rows]
+
+
+_global_cache: _GlobalMatrix | None = None
+_global_version = 0
+# scope 视图只存 chunk_ids + 行索引（每行 8 字节），不复制 33 MB 矩阵。
+_scope_cache: dict[str, _VectorMatrix] = {}
+_scope_bytes = 0
+# 缓存按字节与生命周期控制：scope 视图只存行索引，远小于一份矩阵；
+# 上限 32 MB 是防止异常 scope 数量把行索引累积成新的内存问题。
+_MAX_SCOPE_BYTES = 32 * 1024 * 1024
+_MAX_CACHED_SCOPES = 64
 _cache_lock = threading.Lock()
-_version = 0
-# 章节学习会按知识点制造大量 scope（165 章），无界缓存会累积数百 MB；
-# 上限只保留最近使用的 16 个范围。
-_MAX_CACHED_SCOPES = 16
-# 每个范围一把构建锁（单飞），与 retrieval 同一思路：避免并发首次访问
-# 各自从库里读一遍同一批向量。
-_build_locks: dict[str, threading.Lock] = {}
-_build_locks_guard = threading.Lock()
-
-
-def _build_lock(key: str) -> threading.Lock:
-    with _build_locks_guard:
-        lock = _build_locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _build_locks[key] = lock
-        return lock
+_build_lock_global = threading.Lock()
 
 
 def _split_key(key: str) -> tuple[str, str]:
     """缓存键 → (范围类型, 课程 uuid)。``global`` 没有 uuid。"""
     kind, _, rest = key.partition(":")
     return kind, rest.split(":", 1)[0]
+
+
+def _view_bytes(view: _VectorMatrix) -> int:
+    return int(view.chunk_ids.nbytes + view.rows.nbytes)
 
 
 def invalidate_cache(
@@ -90,31 +105,39 @@ def invalidate_cache(
 ) -> None:
     """使向量矩阵缓存失效（写向量/删分块后调用）。
 
-    参数语义与 :func:`app.services.knowledge.retrieval.invalidate_cache` 一致：
-    不给集合时全清，给出集合时只清这些课程（以及可选的 global）与全部知识点范围。
+    - ``course_uuids is None``：全清，包括全库矩阵（向量本身变了）；
+    - 给出集合：只清这些课程、全部知识点范围，以及可选的 global scope 视图。
+      全库矩阵不重建——内容可见性变化不改向量，只改 scope 的行掩码。
     """
-    global _version
+    global _global_cache, _global_version, _scope_bytes
     with _cache_lock:
-        _version += 1
         if course_uuids is None:
-            _cache.clear()
+            _global_version += 1
+            _global_cache = None
+            _scope_cache.clear()
+            _scope_bytes = 0
             return
         uuids = {str(uuid) for uuid in course_uuids}
-        for key in list(_cache):
+        for key in list(_scope_cache):
             kind, uuid = _split_key(key)
             if kind == scope_mod.SCOPE_GLOBAL:
                 if affects_global:
-                    _cache.pop(key, None)
+                    _scope_cache.pop(key, None)
             elif kind == scope_mod.SCOPE_POINT:
-                _cache.pop(key, None)
+                _scope_cache.pop(key, None)
             elif uuid in uuids:
-                _cache.pop(key, None)
+                _scope_cache.pop(key, None)
+        _scope_bytes = sum(_view_bytes(view) for view in _scope_cache.values())
 
 
 def _trim_cache_locked() -> None:
-    """缓存上限内保留最近使用的范围（调用方已持有锁）。"""
-    while len(_cache) > _MAX_CACHED_SCOPES:
-        _cache.pop(next(iter(_cache)))
+    """按字节与 scope 数双重上限回收（调用方已持有锁）。"""
+    global _scope_bytes
+    while _scope_cache and (
+        len(_scope_cache) > _MAX_CACHED_SCOPES or _scope_bytes > _MAX_SCOPE_BYTES
+    ):
+        _, view = _scope_cache.popitem()
+        _scope_bytes -= _view_bytes(view)
 
 
 def _to_blob(vec: np.ndarray) -> bytes:
@@ -471,87 +494,104 @@ def delete_vectors(session: Session, chunk_ids: Iterable[int]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def load_matrix(session: Session, scope) -> _VectorMatrix:
-    """加载（或复用）一片范围的向量矩阵。
-
-    只取 ``model_name`` / ``model_version`` / ``dimension`` 与当前模型一致的行：
-    换模型后旧向量会被自然忽略，而不是混进同一个余弦空间（那等于用随机数排序）。
-
-    范围过滤走 :func:`app.services.knowledge.scope.scope_links`：内容没有课程字段，
-    可见性来自"内容 → 知识点 → 课程"；全库范围只取已发布课程，
-    课程/知识点范围取该范围关联到的全部内容。
-    """
-    key = scope.cache_key
+def _load_global_matrix(session: Session) -> _GlobalMatrix:
+    """加载（或复用）全库唯一一份当前模型向量矩阵。"""
+    global _global_cache
     with _cache_lock:
-        cached = _cache.get(key)
+        cached = _global_cache
     if cached is not None:
         return cached
-
-    with _build_lock(key):
-        # 双检：等锁期间可能已经有别的线程装好了同一片矩阵
+    with _build_lock_global:
         with _cache_lock:
-            cached = _cache.get(key)
+            cached = _global_cache
         if cached is not None:
             return cached
-        snap = _build_matrix(session, scope)
+        snap = _build_global_matrix(session)
         with _cache_lock:
-            _cache[key] = snap
-            _trim_cache_locked()
+            _global_cache = snap
         return snap
 
 
-def _build_matrix(session: Session, scope) -> _VectorMatrix:
-    """从库里读一片范围的向量（冷启动路径，调用方已持有构建锁）。"""
-    chunk_ids = scope_mod.visible_chunk_ids(session, scope) or set()
-    if not chunk_ids:
-        return _VectorMatrix(
-            chunk_ids=np.zeros((0,), dtype=np.int64),
-            matrix=np.zeros((0, embedding.EMBEDDING_DIM), dtype=np.float32),
-            dim=embedding.EMBEDDING_DIM,
-            model=embedding.MODEL_NAME,
+def _build_global_matrix(session: Session) -> _GlobalMatrix:
+    """从库里读当前模型的全部向量（全库一份，不再按 scope 复制）。"""
+    rows = session.exec(
+        select(ChunkVector.chunk_id, ChunkVector.vector_data)
+        .where(
+            ChunkVector.model_name == embedding.MODEL_NAME,
+            ChunkVector.model_version == MODEL_VERSION,
+            ChunkVector.dimension == embedding.EMBEDDING_DIM,
         )
-
-    # SQLite 变量上限 32766：分批取，避免全库 29k+ 块时 IN 直接失败
-    ids = sorted(chunk_ids)
-    rows = []
-    for start in range(0, len(ids), 5000):
-        stmt = (
-            select(ChunkVector.chunk_id, ChunkVector.vector_data)
-            .where(
-                ChunkVector.model_name == embedding.MODEL_NAME,
-                ChunkVector.model_version == MODEL_VERSION,
-                ChunkVector.dimension == embedding.EMBEDDING_DIM,
-                ChunkVector.chunk_id.in_(ids[start : start + 5000]),  # type: ignore[attr-defined]
-            )
-            .order_by(ChunkVector.chunk_id.asc())  # type: ignore[attr-defined]
-        )
-        rows.extend(session.exec(stmt).all())
-    rows.sort(key=lambda row: int(row[0]))
-
+        .order_by(ChunkVector.chunk_id.asc())  # type: ignore[attr-defined]
+    ).all()
     if not rows:
-        snap = _VectorMatrix(
+        return _GlobalMatrix(
             chunk_ids=np.zeros((0,), dtype=np.int64),
             matrix=np.zeros((0, embedding.EMBEDDING_DIM), dtype=np.float32),
+            id_to_row={},
             dim=embedding.EMBEDDING_DIM,
             model=embedding.MODEL_NAME,
         )
-    else:
-        ids = np.fromiter((int(row[0]) for row in rows), dtype=np.int64, count=len(rows))
-        matrix = np.empty((len(rows), embedding.EMBEDDING_DIM), dtype=np.float32)
-        for position, row in enumerate(rows):
-            matrix[position] = _from_blob(row[1], embedding.EMBEDDING_DIM)
-        # 归一化兜底：历史数据/手工写入的向量可能未归一化
-        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        matrix /= norms
-        snap = _VectorMatrix(
-            chunk_ids=ids,
-            matrix=matrix,
-            dim=embedding.EMBEDDING_DIM,
-            model=embedding.MODEL_NAME,
-        )
+    chunk_ids = np.fromiter((int(row[0]) for row in rows), dtype=np.int64, count=len(rows))
+    matrix = np.empty((len(rows), embedding.EMBEDDING_DIM), dtype=np.float32)
+    for position, row in enumerate(rows):
+        matrix[position] = _from_blob(row[1], embedding.EMBEDDING_DIM)
+    # 归一化兜底：历史数据/手工写入的向量可能未归一化
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    matrix /= norms
+    return _GlobalMatrix(
+        chunk_ids=chunk_ids,
+        matrix=matrix,
+        id_to_row={int(cid): index for index, cid in enumerate(chunk_ids)},
+        dim=embedding.EMBEDDING_DIM,
+        model=embedding.MODEL_NAME,
+    )
 
-    return snap
+
+def load_matrix(session: Session, scope) -> _VectorMatrix:
+    """加载（或复用）一个 scope 的只读视图（不复制全库矩阵）。
+
+    可见性走 :func:`app.services.knowledge.fts_index.visible_chunk_ids`，
+    与 FTS5 召回共用同一份 scope 缓存；全库矩阵只保留一份。
+    """
+    global _scope_bytes
+    global_snap = _load_global_matrix(session)
+    key = scope.cache_key
+    with _cache_lock:
+        cached = _scope_cache.get(key)
+    if cached is not None and cached.global_matrix is global_snap.matrix:
+        return cached
+
+    visible = fts_index.visible_chunk_ids(session, scope)
+    rows = np.fromiter(
+        (
+            global_snap.id_to_row[int(cid)]
+            for cid in visible
+            if int(cid) in global_snap.id_to_row
+        ),
+        dtype=np.int64,
+    )
+    chunk_ids = (
+        global_snap.chunk_ids[rows] if rows.size else np.zeros((0,), dtype=np.int64)
+    )
+    view = _VectorMatrix(
+        chunk_ids=chunk_ids,
+        rows=rows,
+        global_matrix=global_snap.matrix,
+        dim=global_snap.dim,
+        model=global_snap.model,
+    )
+    with _cache_lock:
+        cached = _scope_cache.get(key)
+        if cached is not None and cached.global_matrix is global_snap.matrix:
+            return cached
+        previous = _scope_cache.get(key)
+        if previous is not None:
+            _scope_bytes -= _view_bytes(previous)
+        _scope_cache[key] = view
+        _scope_bytes += _view_bytes(view)
+        _trim_cache_locked()
+        return view
 
 
 def search_vectors(
@@ -585,13 +625,16 @@ def search_vectors(
         return []
     query = query / norm
 
-    scores = snap.matrix @ query  # (n,) 余弦（两端都已归一化）
+    # 先算全库一份矩阵，再按 scope 行索引取值；绝不 matrix[mask] 复制整份矩阵。
+    scores = snap.scope_scores(query)
 
     if candidate_ids is not None:
-        allowed = np.fromiter((int(cid) for cid in candidate_ids), dtype=np.int64)
-        if allowed.size == 0:
+        allowed = {int(cid) for cid in candidate_ids}
+        if not allowed:
             return []
-        mask = np.isin(snap.chunk_ids, allowed)
+        mask = np.fromiter(
+            (int(cid) in allowed for cid in snap.chunk_ids), dtype=bool, count=scores.size
+        )
         if not mask.any():
             return []
         scores = np.where(mask, scores, -np.inf)
@@ -599,7 +642,7 @@ def search_vectors(
     k = min(int(top_k), scores.shape[0])
     if k <= 0:
         return []
-    # argpartition 取 top-k，再对 k 个元素排序：29k 条比全排序快一个量级
+    # argpartition 取 top-k，再对 k 个元素排序
     top_idx = np.argpartition(-scores, k - 1)[:k]
     top_idx = top_idx[np.argsort(-scores[top_idx])]
     return [
@@ -627,15 +670,18 @@ def matrix_stats(session: Session, scope=None) -> dict:
         from app.services.knowledge.scope import GLOBAL_VISIBLE
 
         scope = GLOBAL_VISIBLE
+    global_snap = _load_global_matrix(session)
     snap = load_matrix(session, scope)
     return {
         "rows": int(snap.chunk_ids.size),
+        "global_rows": int(global_snap.chunk_ids.size),
         "dim": snap.dim,
         "model": snap.model,
         "model_version": MODEL_VERSION,
-        "bytes": int(snap.matrix.nbytes),
-        "cached_scopes": len(_cache),
-        "version": _version,
+        "bytes": int(global_snap.matrix.nbytes),
+        "scope_bytes": _scope_bytes,
+        "cached_scopes": len(_scope_cache),
+        "version": _global_version,
     }
 
 

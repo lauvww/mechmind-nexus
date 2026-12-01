@@ -17,7 +17,7 @@
 | 后端 | FastAPI + SQLModel + SQLite，单进程 uvicorn |
 | 前端 | Vue 3 + TypeScript + Element Plus + Vite |
 | 3D | Three.js（GLTFLoader）+ 自写装配查看器 |
-| 检索 | rank-bm25（字符二元组）+ 本地 Granite 向量融合 |
+| 检索 | SQLite FTS5（字符二元组磁盘倒排）+ BM25Plus 精确重排 ∪ 本地 Granite 向量 |
 | 导图 | markmap |
 | LLM | 统一 Gateway：OpenAI 兼容多供应商，Fernet 加密存 key，无 key 降级 |
 
@@ -26,17 +26,18 @@
   `.jwt_secret` 与 118 MB 向量模型全部挂卷，重建镜像不丢数据。宿主机不需要 Python 或 Node。
 - **开发就是同一个镜像**：改完代码 `docker compose up -d --build`（依赖层有缓存，约 20 秒），
   测试在容器里跑。前端类型检查在镜像构建阶段（`vue-tsc` 失败即构建失败）。
-- **单进程，不设多 worker**：BM25 索引与向量矩阵是进程内缓存，一片课程范围约 1.3 GB；
-  多 worker 会让内存成倍、索引重建后各 worker 各自持有旧矩阵。并发靠单进程的线程池足够。
+- **单进程，不设多 worker**：FTS5 倒排在 SQLite 磁盘上，进程内只保留可见 id/统计缓存
+  与一份 33 MB 全库向量矩阵（实测峰值约 0.57 GB）；多 worker 仍会让 ONNX 模型与矩阵成倍。
+  并发靠单进程的线程池足够。
 - Gateway 必须容错：部分网关即使 `stream: false` 也返回 SSE，非流式路径要能聚合 `data:` 行。
 - 生产由 FastAPI 托管 `web/dist`，单端口 8000。
 
 ## 3. 知识库与检索
 
-- 检索 = **BM25 ∪ 向量**，全部本机完成。
+- 检索 = **FTS5 召回 + BM25Plus 精确重排 ∪ 向量**，全部本机完成。
 - **范围显式建模**：`services/knowledge/scope.py` 的 `RetrievalScope` —— `GLOBAL_VISIBLE`
   （学习助手，只含已发布课程）/ `for_course`（课程资料页）/ `for_points`（资源生成、路径）。
-  BM25、向量矩阵、向量检索共用同一份 scope；不用 `course_uuid=None` 隐式表示全库。
+  FTS5 过滤、向量矩阵、向量检索共用同一份 scope；不用 `course_uuid=None` 隐式表示全库。
 - 资源生成限定在知识点范围（种子 + related/extension，可跨课）；一条都没命中时
   **不退回整门课**——跨章串味比少召回更糟。
 - **结构 v2**：没有独立的「资料」与「章」表。正文在 `mm_knowledge_chunk`，只存正文/哈希/
@@ -58,11 +59,12 @@
   范围 + 全部知识点范围（知识点范围按关系扩展、可能跨课，逐个判断不划算）；
   草稿课导入传 `affects_global=False`——全库范围只含已发布课程。说不清影响谁时（索引重建、
   批量导入）才全清。
-- **索引构建是单飞的**：每个范围一把构建锁，同一范围同一时刻只有一个线程去库里读正文并建
-  倒排。没有它，并发首次访问会各建一份 1.3 GB 的索引。
+- **FTS5 倒排不占进程内存**：倒排在 SQLite 磁盘上，查询只按 scope 读候选；进程内缓存
+  可见 chunk id 与查询词统计。全库向量矩阵只有一份（33 MB），加载走一把全局构建锁，
+  scope 只存行索引，不再按课程各建一份完整矩阵。
 - **查询编码 1 线程、建索引 8 线程**：服务进程一次只编码一条查询，ONNX 多线程没有并行收益，
   8 线程时还会在两次推理之间自旋烧掉约 0.24 核；批量建索引是独立进程
-  （`index-build --threads 8`）。同理 `OPENBLAS_NUM_THREADS=1`——矩阵乘只有 9,844×384 量级。
+  （`index-build --threads 8`）。同理 `OPENBLAS_NUM_THREADS=1`——矩阵乘只有 21,523×384 量级。
 - **共享内容的写权限**：一段正文可被多门课关联；修改或删除必须能编辑**所有**关联课程，
   否则 403。不按「第一条关联」判权限。
 - **知识点关系**：跨课程关联到草稿知识点时，目标课程必须由当前用户可编辑；删除无向关系
@@ -188,7 +190,7 @@
 
 ```text
 server/app/services/
-├── knowledge/  入库、BM25、Granite、混合检索、证据、范围、向量索引
+├── knowledge/  入库、FTS5/BM25Plus、Granite、混合检索、证据、范围、向量索引
 ├── agents/     五类 Agent + runtime（生命周期/trace）+ validators
 ├── llm/        gateway、security（Key 加密 + SSRF）、async_bridge
 ├── assets3d/   catalog（分类目录）
@@ -197,8 +199,8 @@ server/app/services/
 
 规则：
 
-1. Services 根目录只放这五个分组；BM25 / Embedding / Hybrid / Evidence / Vector Index
-   职责独立，不强行合并。
+1. Services 根目录只放这五个分组；FTS5/BM25Plus / Embedding / Hybrid / Evidence /
+   Vector Index 职责独立，不强行合并。
 2. `core/security.py` 是用户认证，`llm/security.py` 是供应商安全，不混用。
 3. **Server 可被 Scripts 调用，Server 不得导入 Scripts**；不留转发模块，不复制实现。
 4. 判据：会被教师/学生在浏览器触发 → `server/app/`；不会但要反复跑（模型下载、索引构建、
@@ -208,7 +210,8 @@ server/app/services/
 6. 结构迁移版本化在 `scripts/migrations/`（`mm_schema_migration` 记录版本，逐条事务提交，
    可重复执行）；应用启动不隐式迁移。
 7. 生产运维命令统一走 `scripts/ops/cli.py`：model-fetch / index-build / index-status /
-   evidence-scan；一律在容器里跑（`docker compose run --rm api python scripts/ops/cli.py ...`）。
+   fts（status/rebuild/check/optimize）/ evidence-scan；一律在容器里跑
+   （`docker compose run --rm api python scripts/ops/cli.py ...`）。
 
 边界：
 

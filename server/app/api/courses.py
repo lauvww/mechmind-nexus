@@ -329,7 +329,7 @@ def update_course(
     session.commit()
     session.refresh(course)
     # 课程状态/名称决定全局检索的可见集合与引用里的课程名，必须同时清
-    # BM25 与向量矩阵两份缓存；只清一份会出现"下架后仍能检索到"。
+    # FTS5 统计与向量矩阵两份缓存；只清一份会出现"下架后仍能检索到"。
     # 只清这门课 + 全库 + 知识点范围，不动其它课程的索引。
     invalidate_retrieval([course.course_uuid])
     return course_payload(course)

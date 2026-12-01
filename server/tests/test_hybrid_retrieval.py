@@ -57,7 +57,7 @@ def test_search_falls_back_to_bm25_when_no_vectors(session: Session, corpus: dic
     results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "机械臂的组成", top_k=3)
     assert results
     assert retrieval.has_evidence(results) is True
-    # 纯 BM25 路径下候选不带余弦信息
+    # 纯词法 路径下候选不带余弦信息
     assert all(row.cosine_top1 == 0.0 for row in results)
 
 
@@ -279,7 +279,7 @@ def robot_corpus(session: Session, course):
 
 
 def test_hybrid_beats_bm25_on_paraphrase(session: Session, robot_corpus: dict):
-    """同义问法：融合后正确答案的**相对名次**不劣于纯 BM25，且带余弦分。
+    """同义问法：融合后正确答案的**相对名次**不劣于纯词法，且带余弦分。
 
     为什么不再断言"top1 一定换成讲义"：
     这个小语料只有 3 个分块，"试题列表"里「失效形式」出现了 5 次，BM25 的

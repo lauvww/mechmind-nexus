@@ -164,10 +164,41 @@ def scope_point_ids(session: Session, scope: RetrievalScope) -> Optional[set[int
     return None
 
 
+def _visibility_conditions(session: Session, scope: RetrievalScope) -> list:
+    """范围可见性的 SQL 条件（``scope_links`` 与 FTS5 EXISTS 共用一套语义）。
+
+    可见性判定只有一个入口：内容必须已发布且质量已通过；知识点必须已发布；
+    关联行的 review_status 是审核流程的记录，不参与检索过滤。
+    """
+    conditions = [
+        KnowledgeChunk.status == "published",
+        KnowledgeChunk.quality_status == "approved",
+        KnowledgePoint.status == PointStatus.PUBLISHED,
+    ]
+    if scope.kind == SCOPE_GLOBAL:
+        conditions.append(Course.status == CourseStatus.PUBLISHED)
+    elif scope.kind == SCOPE_COURSE:
+        conditions.append(KnowledgePoint.course_id == _course_id(session, scope))
+        allowed_points = scope_point_ids(session, scope)
+        if allowed_points is not None:
+            conditions.append(KnowledgePoint.id.in_(allowed_points))  # type: ignore[attr-defined]
+    else:  # SCOPE_POINT
+        # 种子知识点可能属于当前课程（教师备课中的草稿课也允许）；关联扩展
+        # 只能来自已发布课程，否则会把别人草稿课程的内容带进已发布课程。
+        conditions.append(
+            KnowledgePoint.id.in_(scope_point_ids(session, scope))  # type: ignore[attr-defined]
+        )
+        conditions.append(
+            (Course.status == CourseStatus.PUBLISHED)
+            | (Course.course_uuid == scope.course_uuid)
+        )
+    return conditions
+
+
 def scope_links(session: Session, scope: RetrievalScope) -> list[tuple[int, int, str, int, str, str]]:
     """范围内可见的关联行：``(chunk_id, kp_id, relation_type, course_id, course_uuid, course_name)``。
 
-    这是"范围 → 内容"的唯一过滤入口：BM25 索引与向量矩阵都拿它算可见集合，
+    这是"范围 → 内容"的唯一过滤入口：FTS5 候选与向量矩阵都拿它算可见集合，
     两条召回路径的边界因此完全一致。
 
     知识点范围（``for_points``）按"种子知识点 + 关联知识点"过滤，**不限制课程**，
@@ -184,37 +215,84 @@ def scope_links(session: Session, scope: RetrievalScope) -> list[tuple[int, int,
         )
         .join(KnowledgePoint, KnowledgePoint.id == ChunkKnowledgePoint.kp_id)
         .join(Course, Course.id == KnowledgePoint.course_id)
-        # 可见性判定只有一个入口：内容必须已发布且质量已通过；知识点必须
-        # 已发布。关联行的 review_status 是审核流程的记录，不参与检索过滤
-        # （历史上导入的 55 条表格内容是 pending，直接过滤会让它们消失）。
         .join(KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id)
-        .where(
-            KnowledgeChunk.status == "published",
-            KnowledgeChunk.quality_status == "approved",
-            KnowledgePoint.status == PointStatus.PUBLISHED,
-        )
+        .where(*_visibility_conditions(session, scope))
     )
-    if scope.kind == SCOPE_GLOBAL:
-        statement = statement.where(
-            Course.status == CourseStatus.PUBLISHED,
-            KnowledgePoint.status == PointStatus.PUBLISHED,
+    return [tuple(row) for row in session.exec(statement).all()]
+
+
+def chunk_links(
+    session: Session,
+    scope: RetrievalScope,
+    chunk_ids: Iterable[int],
+) -> list[tuple[int, int, str, int, str, str]]:
+    """指定 chunk 在范围内可见的关联行（候选回表用，不扫全库）。"""
+    ids = sorted({int(cid) for cid in chunk_ids})
+    if not ids:
+        return []
+    rows: list[tuple] = []
+    for start in range(0, len(ids), 5000):
+        part = ids[start : start + 5000]
+        statement = (
+            select(
+                ChunkKnowledgePoint.chunk_id,
+                ChunkKnowledgePoint.kp_id,
+                ChunkKnowledgePoint.relation_type,
+                KnowledgePoint.course_id,
+                Course.course_uuid,
+                Course.name,
+            )
+            .join(KnowledgePoint, KnowledgePoint.id == ChunkKnowledgePoint.kp_id)
+            .join(Course, Course.id == KnowledgePoint.course_id)
+            .join(KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id)
+            .where(
+                ChunkKnowledgePoint.chunk_id.in_(part),  # type: ignore[attr-defined]
+                *_visibility_conditions(session, scope),
+            )
         )
+        rows.extend(tuple(row) for row in session.exec(statement).all())
+    return rows
+
+
+def scope_exists_sql(
+    session: Session,
+    scope: RetrievalScope,
+    chunk_id_expr: str,
+) -> tuple[str, list]:
+    """返回 ``EXISTS(...)`` SQL 片段与参数，供 FTS5 原始 SQL 做 scope 过滤。
+
+    ``chunk_id_expr`` 是内部可信的列表达式（如 ``mm_chunk_fts.rowid``），
+    不接受用户输入。条件与 :func:`scope_links` 完全同源，避免两条路径边界漂移。
+    """
+    base = (
+        "ch.status='published' AND ch.quality_status='approved' "
+        "AND kp.status='published'"
+    )
+    params: list = []
+    if scope.kind == SCOPE_GLOBAL:
+        base += " AND co.status='published'"
     elif scope.kind == SCOPE_COURSE:
-        statement = statement.where(KnowledgePoint.course_id == _course_id(session, scope))
+        base += " AND kp.course_id=?"
+        params.append(_course_id(session, scope))
         allowed_points = scope_point_ids(session, scope)
         if allowed_points is not None:
-            statement = statement.where(
-                KnowledgePoint.id.in_(allowed_points)  # type: ignore[attr-defined]
-            )
+            values = sorted(int(point) for point in allowed_points)
+            base += f" AND kp.id IN ({','.join('?' * len(values))})"
+            params.extend(values)
     else:  # SCOPE_POINT
-        # 种子知识点可能属于当前课程（教师备课中的草稿课也允许）；关联扩展
-        # 只能来自已发布课程，否则会把别人草稿课程的内容带进已发布课程。
-        statement = statement.where(
-            KnowledgePoint.id.in_(scope_point_ids(session, scope)),  # type: ignore[attr-defined]
-            (Course.status == CourseStatus.PUBLISHED)
-            | (Course.course_uuid == scope.course_uuid),
-        )
-    return [tuple(row) for row in session.exec(statement).all()]
+        values = sorted(int(point) for point in scope_point_ids(session, scope))
+        base += f" AND kp.id IN ({','.join('?' * len(values))})"
+        params.extend(values)
+        base += " AND (co.status='published' OR co.course_uuid=?)"
+        params.append(scope.course_uuid)
+    sql = (
+        "EXISTS (SELECT 1 FROM mm_chunk_knowledge_point l "
+        "JOIN mm_knowledge_point kp ON kp.id=l.kp_id "
+        "JOIN mm_course co ON co.id=kp.course_id "
+        "JOIN mm_knowledge_chunk ch ON ch.id=l.chunk_id "
+        f"WHERE l.chunk_id={chunk_id_expr} AND {base})"
+    )
+    return sql, params
 
 
 def visible_chunk_ids(session: Session, scope: RetrievalScope) -> Optional[set[int]]:
@@ -261,11 +339,13 @@ __all__ = [
     "SCOPE_COURSE",
     "SCOPE_GLOBAL",
     "SCOPE_POINT",
+    "chunk_links",
     "course_uuids_of_points",
     "expand_point_ids",
     "for_course",
     "for_points",
     "related_point_ids",
+    "scope_exists_sql",
     "scope_links",
     "scope_point_ids",
     "visible_chunk_ids",

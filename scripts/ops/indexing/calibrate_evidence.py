@@ -203,7 +203,7 @@ EXAM_PATTERN = re.compile(r"试题|题库|真题|练习|模拟试卷|习题集|�
 RECALL_WINDOW = 50
 
 # 同义问法配对：同一知识点的两种问法，理想情况下 top1 应落在同一块。
-# 注意这个指标的绝对值很低（纯 BM25 是 1/10）——它衡量的是"用户换个问法
+# 注意这个指标的绝对值很低（纯词法 是 1/10）——它衡量的是"用户换个问法
 # 会不会拿到另一份资料的答案"，不是正确率。
 PARAPHRASE_PAIRS: list[tuple[str, str]] = [
     ("齿轮的失效形式有哪些", "齿轮传动的失效形式"),
@@ -225,8 +225,8 @@ def _run_probe(mods, session, probe: dict) -> dict:
     hybrid = mods["hybrid"]
     vector_index = mods["vector_index"]
 
-    # --- 改前基线：纯 BM25 检索 + 旧判据（同一探针上跑一遍，供前后对比）---
-    # 用纯 BM25 而不是"融合后只取 BM25 分量"：缺陷 1/2 的原始表现就是旧管线，
+    # --- 改前基线：纯词法 检索 + 旧判据（同一探针上跑一遍，供前后对比）---
+    # 用纯词法 而不是"融合后只取 BM25 分量"：缺陷 1/2 的原始表现就是旧管线，
     # 只有重跑旧管线才能给出诚实的"改前"数字（含 top1 文档与是否误拒）。
     legacy = hybrid.bm25_only(session, SCOPE, probe["q"], top_k=10)
     legacy_passed = evidence.decide_legacy(legacy)
@@ -274,7 +274,7 @@ def _run_probe(mods, session, probe: dict) -> dict:
         "reason": reason,
         "latency_ms": round(elapsed, 1),
         "vector_used": used_vector,
-        # 改前基线（纯 BM25 + 旧判据），用于报告里的"改前 vs 改后"
+        # 改前基线（纯词法 + 旧判据），用于报告里的"改前 vs 改后"
         "legacy": {
             "top1_doc": legacy_top1,
             "passed": legacy_passed,
@@ -605,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
             row["doc_hit_top5"] = 0 < _rank(5) <= 5
             row["doc_hit_top10"] = 0 < _rank(10) <= 10
             row["doc_hit_window"] = bool(row["doc_rank"])
-            # 改前基线：纯 BM25（同窗口）能不能召回这条英文资料
+            # 改前基线：纯词法（同窗口）能不能召回这条英文资料
             legacy_ranked = hybrid.bm25_only(
                 session, SCOPE, probe["q"], top_k=RECALL_WINDOW
             )
@@ -679,7 +679,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "crosslingual_ranks": [r["doc_rank"] for r in cross_rows],
             "crosslingual_legacy_ranks": [r["legacy_doc_rank"] for r in cross_rows],
-            # ---- 改前基线（纯 BM25 + 旧判据），同探针同口径 ----
+            # ---- 改前基线（纯词法 + 旧判据），同探针同口径 ----
             "legacy": {
                 "inside_pass_rate": _pass_rate(inside_rows, "legacy"),
                 "outside_refuse_rate": _refuse_rate(outside_rows, "legacy"),

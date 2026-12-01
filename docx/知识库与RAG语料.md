@@ -69,8 +69,11 @@ related 21 / extension 7。向量模型 `ibm-granite/granite-embedding-97m-multi
 
 ## 5. 检索
 
-- **BM25 ∪ 向量**：BM25 用 rank-bm25 + 字符二元组（中文不引 jieba）；向量用本地 Granite
-  embedding，存在 SQLite（`mm_chunk_vector`，唯一键 `(chunk_id, model_name, model_version)`）。
+- **FTS5 + BM25Plus ∪ 向量**：词法倒排在 SQLite FTS5（`mm_chunk_search` +
+  `mm_chunk_fts`），只存 `tokenize(content)` 的空格连接结果与 `doc_len`；分数仍按原
+  BM25Plus 公式（N/df/avgdl 按 scope 局部统计）精确重算。中文用字符二元组 + 单字兜底，
+  不引 jieba；希腊字母按单字符入索引，避免数学符号丢失。向量用本地 Granite embedding，存在 SQLite（`mm_chunk_vector`，唯一键
+  `(chunk_id, model_name, model_version)`）；全库只保留一份矩阵，scope 用行索引掩码。
 - 范围由 `RetrievalScope` 描述：`GLOBAL_VISIBLE`（已发布课程）/ `for_course(uuid)` /
   `for_points(uuid, kp_ids)`。课程过滤经 `mm_chunk_knowledge_point` →
   `mm_knowledge_point.course_id`；知识内容本身没有课程字段。草稿内容在一处被排除。

@@ -27,7 +27,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # 依赖单独一层：只改业务代码时不会重装
-COPY server/requirements.txt server/requirements.txt
+COPY server/requirements.txt server/requirements-test.txt server/
 RUN pip install --no-cache-dir -r server/requirements.txt
 
 # 服务端代码 + 运维脚本（结构迁移、索引构建都要在容器里跑）

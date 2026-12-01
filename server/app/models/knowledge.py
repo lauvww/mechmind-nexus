@@ -177,8 +177,9 @@ class KnowledgePointRelation(SQLModel, table=True):
 class KnowledgeIndex(SQLModel, table=True):
     """索引构建状态（BM25 / embedding 各一条"当前有效"记录）。
 
-    索引数据本体不落库（BM25 是进程内 rank-bm25，向量在 ``mm_chunk_vector``）；
-    这张表只记版本、计数与激活时间，供运维查看与失败恢复。
+    索引数据本体：BM25 倒排在 SQLite FTS5（``mm_chunk_search`` +
+    ``mm_chunk_fts``），向量在 ``mm_chunk_vector``；这张表只记版本、计数与
+    激活时间，供运维查看与失败恢复。
     """
 
     __tablename__ = "mm_knowledge_index"

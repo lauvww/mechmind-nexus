@@ -782,7 +782,7 @@ async def embed_texts(provider: ProviderConfig, texts: list[str]) -> Optional[li
         async with _client(20.0) as client:
             response = await client.post(url, headers=headers, json=payload)
         if response.status_code >= 400:
-            logger.debug("嵌入接口返回 %s，回退纯 BM25", response.status_code)
+            logger.debug("嵌入接口返回 %s，回退纯词法检索", response.status_code)
             return None
         data = response.json()
         items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
@@ -791,7 +791,7 @@ async def embed_texts(provider: ProviderConfig, texts: list[str]) -> Optional[li
             return None
         return vectors
     except (httpx.HTTPError, ValueError, KeyError, ImportError, OSError) as exc:
-        logger.debug("向量重排失败，回退纯 BM25：%s", exc)
+        logger.debug("向量重排失败，回退纯词法检索：%s", exc)
         return None
 
 

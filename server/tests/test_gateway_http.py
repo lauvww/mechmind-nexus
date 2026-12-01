@@ -344,7 +344,7 @@ def test_real_http_connectivity_check(
 def test_embedding_endpoint_returns_none_when_missing(
     session: Session, mock_server: tuple[str, FastAPI]
 ):
-    """对端没有 /embeddings（404）时，embed_texts 返回 None，由上层静默回退纯 BM25。
+    """对端没有 /embeddings（404）时，embed_texts 返回 None，由上层静默回退纯词法。
 
     注意：这里断言的是"返回 None"而不是"抛异常"——该函数的设计契约就是
     失败不抛错，避免一次嵌入故障打断整个检索。

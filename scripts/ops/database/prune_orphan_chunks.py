@@ -40,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     from app.config import settings
     from app.db import engine
     from app.models import ChunkKnowledgePoint, KnowledgeChunk
-    from app.services.knowledge import retrieval, vector_index
+    from app.services.knowledge.cache import invalidate_retrieval
 
     with Session(engine) as session:
         linked = select(ChunkKnowledgePoint.chunk_id)
@@ -65,8 +65,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         session.commit()
-        retrieval.invalidate_cache()
-        vector_index.invalidate_cache()
+        # 删除了正文与随外键级联的向量行：清全库向量矩阵与 FTS 统计。
+        invalidate_retrieval(vectors_changed=True)
         print(f"已删除 {len(orphan_ids)} 条孤儿内容（向量随外键级联）")
     return 0
 

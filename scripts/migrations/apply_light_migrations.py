@@ -99,6 +99,7 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     21: ("知识点教材分组标签 group_label", []),
     22: ("删除已废弃的内容块表 mm_content_block", []),
     23: ("删除知识点简介列 description", []),
+    24: ("FTS5 检索索引（mm_chunk_search / mm_chunk_fts）", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -285,6 +286,22 @@ def _apply_point_description_drop_migration(conn, version: int, name: str) -> li
         changed.append("drop mm_knowledge_point.description")
     _record(conn, version, name)
     return changed
+
+
+def _apply_fts5_migration(conn, version: int, name: str) -> list[str]:
+    """v24：建 FTS5 表并回填全部内容（同一事务，失败回滚）。
+
+    回填必须在迁移里完成：只建空表会让检索静默返回空结果。21k 条内容的
+    tokenize 与 FTS 写入约 20 秒，迁移是一次性运维动作。
+    """
+    if _table_columns(conn, "mm_knowledge_chunk") is None:
+        raise RuntimeError("表 mm_knowledge_chunk 不存在，请先启动应用完成建表")
+    from app.services.knowledge import fts_index
+
+    fts_index.ensure_schema(conn)
+    report = fts_index.rebuild(conn)
+    _record(conn, version, name)
+    return [f"mm_chunk_search/mm_chunk_fts 回填 {report['chunks']} 条"]
 
 
 def _apply_column_migration(conn, version: int, name: str, columns: list[tuple[str, str, str]]) -> list[str]:
@@ -576,6 +593,8 @@ def apply_migrations() -> int:
                     changed = _apply_content_block_drop_migration(conn, version, name)
                 elif version == 23:
                     changed = _apply_point_description_drop_migration(conn, version, name)
+                elif version == 24:
+                    changed = _apply_fts5_migration(conn, version, name)
                 elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:

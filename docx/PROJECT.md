@@ -17,7 +17,7 @@
 - 机械职教场景的学习多智能体系统（画像 / 资源 / 路径 / 辅导 / 评测五类 Agent）
 - 个性化课程学习中心：课程学习首页、章节学习工作区、章节进度与学习建议
 - 交互式 3D 机构动画作为「多模态教学资源」的差异点
-- 多供应商 LLM Gateway + BM25/向量检索 + 证据分层防幻觉 + 无 Key 降级
+- 多供应商 LLM Gateway + FTS5/BM25Plus/向量检索 + 证据分层防幻觉 + 无 Key 降级
 
 不做什么：
 
@@ -31,7 +31,7 @@
 - 后端：FastAPI + SQLModel，`server/`
 - 前端：Vue 3 + Element Plus + Vite + Three.js，`web/`
 - 智能体：自建五类 Agent + 顺序编排 + SSE 轨迹；不引入 LangGraph / LangChain
-- 检索：BM25（rank-bm25）+ 字符二元组 ∪ 本地 Granite 向量，多信号依据判定
+- 检索：SQLite FTS5（字符二元组）+ BM25Plus 精确重排 ∪ 本地 Granite 向量，多信号依据判定
 - LLM：统一 Gateway，多供应商 OpenAI 兼容端点，Fernet 加密存库，无 Key 自动降级
 - 运行：`docker compose up -d --build`（:8000）；开发用 `compose.dev.yaml` 叠加；生产托管 `web/dist`
 

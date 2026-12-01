@@ -213,9 +213,13 @@ def test_has_evidence_accepts_short_domain_question(session: Session, corpus: di
 
 def test_weighted_coverage_penalises_unseen_terms(session: Session, corpus: dict):
     """查询里的未登录词（语料中不存在的词）会拉低加权覆盖率。"""
-    index = retrieval.load_index(session, scope.for_course(corpus["course"].course_uuid))
-    plain = retrieval.weighted_coverage("关节", {"关节"}, index.doc_freq, len(index.chunks))
+    from app.services.knowledge import fts_index
+
+    stats = fts_index.scope_stats(
+        session, scope.for_course(corpus["course"].course_uuid), ["关节", "量子", "纠缠"]
+    )
+    plain = retrieval.weighted_coverage("关节", {"关节"}, stats.df, stats.n_docs)
     noisy = retrieval.weighted_coverage(
-        "关节量子纠缠", {"关节"}, index.doc_freq, len(index.chunks)
+        "关节量子纠缠", {"关节"}, stats.df, stats.n_docs
     )
     assert plain[0] > noisy[0]

@@ -1,24 +1,22 @@
-"""检索缓存的两条约定：单飞构建、按课程失效。
+"""FTS5 索引同步、scope 过滤与统计缓存失效的约定。
 
-背景（实测）：一片课程范围的 BM25 索引在内存里约 80 KB/条，机械设计 9,844 条
-≈ 1.3 GB。旧实现有两个问题：
+旧实现把整片范围的 BM25 倒排常驻进程，并为此维护 16 份 scope 缓存；
+现在倒排在 SQLite FTS5 里，进程内只缓存可见 chunk id 与查询词统计。
+这里的用例钉住三件事：
 
-1. ``load_index`` 先查缓存、释放锁、再建索引——冷启动时并发访问会各建一份；
-2. 任何写入都 ``_cache.clear()`` 全清，改一门课的资料会让所有课程的下一次
-   检索都重新冷启动。
-
-这里的用例把这两条钉住：同一范围并发只建一次；失效只影响受影响的课程。
+1. 内容写入/删除与 ``mm_chunk_search`` / FTS5 同事务同步；
+2. ``scope_exists_sql`` 与 ``scope.visible_chunk_ids`` 的可见集合完全一致；
+3. 缓存失效只清受影响的 scope，不把其它课程的可见集合打掉。
 """
 
 from __future__ import annotations
 
 import threading
-import time
 
 import pytest
 from sqlmodel import Session
 
-from app.services.knowledge import retrieval, scope, vector_index
+from app.services.knowledge import fts_index, retrieval, scope, vector_index
 from app.services.knowledge.cache import invalidate_retrieval
 from tests.conftest import add_document
 
@@ -26,119 +24,171 @@ from tests.conftest import add_document
 @pytest.fixture(autouse=True)
 def _clean_caches():
     """每个用例都从空缓存开始（缓存是模块级全局，会跨用例残留）。"""
-    retrieval.invalidate_cache()
+    fts_index.invalidate_cache()
     vector_index.invalidate_cache()
     yield
-    retrieval.invalidate_cache()
+    fts_index.invalidate_cache()
     vector_index.invalidate_cache()
 
 
-def test_concurrent_cold_load_builds_once(monkeypatch):
-    """5 个线程同时首次访问同一范围，只应触发一次构建，且拿到同一个对象。"""
-    calls: list[str] = []
-    guard = threading.Lock()
+def _cached(target) -> bool:
+    return any(key[1] == target.cache_key for key in fts_index._visible_cache)
 
-    def fake_build(_session, target):  # noqa: ANN001 - 替身，不碰数据库
-        with guard:
-            calls.append(target.cache_key)
-        time.sleep(0.2)  # 放大竞争窗口
-        return retrieval._CachedIndex(
-            version=str(retrieval._global_version), chunks=[], bm25=None, doc_freq={}
-        )
 
-    monkeypatch.setattr(retrieval, "_build_index", fake_build)
+def _search_row(session: Session, chunk_id: int):
+    return session.connection().exec_driver_sql(
+        "SELECT search_text, doc_len FROM mm_chunk_search WHERE chunk_id=?",
+        (int(chunk_id),),
+    ).fetchone()
 
-    target = scope.for_course("course_concurrent")
-    results: list[object] = []
-    threads = [
-        threading.Thread(target=lambda: results.append(retrieval.load_index(None, target)))
-        for _ in range(5)
+
+def test_chunk_write_syncs_search_and_fts(session: Session, corpus: dict):
+    """create_chunk 写入后，search_text/doc_len 与 tokenize 完全一致，FTS 可召回。"""
+    chunk = corpus["documents"][0]
+    row = _search_row(session, int(chunk.id))
+    assert row is not None
+    expected = " ".join(retrieval.tokenize(chunk.content))
+    assert row[0] == expected
+    assert int(row[1]) == len(retrieval.tokenize(chunk.content))
+
+    hits = fts_index.candidate_ids(
+        session,
+        scope.for_course(corpus["course"].course_uuid),
+        retrieval.tokenize("机械臂"),
+    )
+    assert int(chunk.id) in hits
+
+
+def test_chunk_delete_removes_search_and_fts(session: Session, corpus: dict):
+    """删除正文后，索引行与倒排一起消失（外键 CASCADE + DELETE 触发器）。"""
+    chunk = corpus["documents"][0]
+    chunk_id = int(chunk.id)
+    session.delete(chunk)
+    session.commit()
+    assert _search_row(session, chunk_id) is None
+    count = session.connection().exec_driver_sql(
+        "SELECT COUNT(*) FROM mm_chunk_fts WHERE mm_chunk_fts MATCH ?",
+        ('"机械臂"',),
+    ).one()[0]
+    assert int(count) == 0
+
+
+def test_scope_exists_sql_matches_visible_chunk_ids(session: Session, corpus: dict, other_course):
+    """FTS5 的 EXISTS 过滤必须与 scope.visible_chunk_ids 完全同源。"""
+    add_document(
+        session, other_course, title="别的课程", text="液压泵的选型需要确定压力与流量。"
+    )
+    targets = [
+        scope.GLOBAL_VISIBLE,
+        scope.for_course(corpus["course"].course_uuid),
+        scope.for_course(other_course.course_uuid),
+        scope.for_points(corpus["course"].course_uuid, [int(corpus["point"].id)]),
     ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    assert calls == [target.cache_key], "同一范围只应构建一次"
-    assert len(results) == 5
-    assert len({id(item) for item in results}) == 1, "所有线程应拿到同一份索引"
+    for target in targets:
+        expected = scope.visible_chunk_ids(session, target) or set()
+        sql, params = scope.scope_exists_sql(session, target, "s.chunk_id")
+        rows = session.connection().exec_driver_sql(
+            f"SELECT s.chunk_id FROM mm_chunk_search s WHERE {sql}", tuple(params)
+        ).fetchall()
+        assert {int(row[0]) for row in rows} == expected, target.cache_key
 
 
 def test_selective_invalidation_keeps_other_courses(
     session: Session, corpus: dict, other_course
 ):
-    """失效一门课，不能动另一门课已建好的索引。"""
-    mine = corpus["course"].course_uuid
-    other = other_course.course_uuid
-    retrieval.load_index(session, scope.for_course(mine))
-    retrieval.load_index(session, scope.for_course(other))
-    vector_index.load_matrix(session, scope.for_course(other))
-    assert f"course:{mine}" in retrieval._cache
-    assert f"course:{other}" in retrieval._cache
-    assert f"course:{other}" in vector_index._cache
+    """失效一门课，不能动另一门课已缓存的可见集合。"""
+    mine = scope.for_course(corpus["course"].course_uuid)
+    other = scope.for_course(other_course.course_uuid)
+    fts_index.visible_chunk_ids(session, mine)
+    fts_index.visible_chunk_ids(session, other)
+    vector_index.load_matrix(session, other)
+    assert _cached(mine) and _cached(other)
+    assert f"course:{other.course_uuid}" in vector_index._scope_cache
 
-    invalidate_retrieval([mine])
+    invalidate_retrieval([corpus["course"].course_uuid])
 
-    assert f"course:{mine}" not in retrieval._cache
-    assert f"course:{other}" in retrieval._cache, "别的课程的 BM25 索引不应被清"
-    assert f"course:{other}" in vector_index._cache, "别的课程的向量矩阵不应被清"
+    assert not _cached(mine)
+    assert _cached(other), "别的课程的可见集合不应被清"
+    assert f"course:{other.course_uuid}" in vector_index._scope_cache, (
+        "别的课程的向量 scope 视图不应被清"
+    )
 
 
-def test_global_index_survives_draft_course_import(session: Session, corpus: dict):
-    """草稿课导入资料不影响全库可见集合，不该把全库索引打掉。"""
-    retrieval.load_index(session, scope.GLOBAL_VISIBLE)
-    assert "global" in retrieval._cache
+def test_global_visibility_survives_draft_course_import(session: Session, corpus: dict):
+    """草稿课导入资料不影响全库可见集合，不该把全库可见缓存打掉。"""
+    fts_index.visible_chunk_ids(session, scope.GLOBAL_VISIBLE)
+    assert _cached(scope.GLOBAL_VISIBLE)
 
     invalidate_retrieval([corpus["course"].course_uuid], affects_global=False)
-    assert "global" in retrieval._cache
+    assert _cached(scope.GLOBAL_VISIBLE)
 
-    # 已发布课程的内容变化必须清全库索引（引用里的课程名、可见集合都会变）
+    # 已发布课程的内容变化必须清全库可见集合（引用里的课程名、可见集合都会变）
     invalidate_retrieval([corpus["course"].course_uuid])
-    assert "global" not in retrieval._cache
+    assert not _cached(scope.GLOBAL_VISIBLE)
 
 
-def test_relation_change_only_drops_point_scopes(session: Session, corpus: dict):
-    """知识点关系只影响知识点范围（scope_links 不用关系表）。"""
-    course_uuid = corpus["course"].course_uuid
-    kp_id = int(corpus["point"].id or 0)
-    retrieval.load_index(session, scope.for_course(course_uuid))
-    retrieval.load_index(session, scope.for_points(course_uuid, [kp_id]))
-
-    invalidate_retrieval([], affects_global=False)
-
-    assert f"course:{course_uuid}" in retrieval._cache
-    assert not any(key.startswith("knowledge_point:") for key in retrieval._cache)
-
-
-def test_import_into_draft_course_keeps_global_index(session: Session, corpus: dict):
-    """真实写路径：给草稿课导入资料，不重建全库索引。"""
-    from app.models import Course, CourseStatus
-
-    course = session.get(Course, corpus["course"].id)
-    course.status = CourseStatus.DRAFT
-    session.add(course)
-    session.commit()
-
-    retrieval.load_index(session, scope.GLOBAL_VISIBLE)
-    add_document(
-        session,
-        corpus["course"],
-        title="草稿课的新资料",
-        text="这是备课阶段的资料，尚未发布，不应进入全库检索范围。",
-    )
-    assert "global" in retrieval._cache, "草稿课导入不应清全库索引"
-
-
-def test_published_course_edit_drops_global_index(session: Session, corpus: dict):
-    """已发布课程的内容变化必须清全库索引，否则全库检索会漏掉新内容。"""
-    retrieval.load_index(session, scope.GLOBAL_VISIBLE)
+def test_published_course_edit_drops_global_visibility(session: Session, corpus: dict):
+    """已发布课程新增内容后，全库可见集合缓存必须失效。"""
+    fts_index.visible_chunk_ids(session, scope.GLOBAL_VISIBLE)
     add_document(
         session,
         corpus["course"],
         title="已发布课的新资料",
         text="已发布课程新增的内容，必须立即进入全库可见范围。",
     )
-    assert "global" not in retrieval._cache
+    assert not _cached(scope.GLOBAL_VISIBLE)
+
+
+def test_concurrent_scope_stats_are_consistent(session: Session, corpus: dict):
+    """多线程同时取同一 scope 的统计，结果一致且不抛错。"""
+    target = scope.for_course(corpus["course"].course_uuid)
+    results: list[tuple[int, tuple[tuple[str, int], ...]]] = []
+    guard = threading.Lock()
+
+    def worker() -> None:
+        from app.db import engine
+
+        with Session(engine) as thread_session:
+            stats = fts_index.scope_stats(thread_session, target, ["机械臂", "关节", "量子"])
+        with guard:
+            results.append((stats.n_docs, tuple(sorted(stats.df.items()))))
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(results) == 5
+    assert len({row for row in results}) == 1
+
+
+def test_vectors_changed_clears_global_matrix(session: Session, corpus: dict):
+    """删除/重建向量必须清全库矩阵；只改可见性时矩阵保留。"""
+    from app.models import ChunkVector
+    from app.services.knowledge import embedding, vector_index
+
+    chunk_id = int(corpus["documents"][0].id)
+    session.add(
+        ChunkVector(
+            chunk_id=chunk_id,
+            model_name=embedding.MODEL_NAME,
+            model_version=vector_index.MODEL_VERSION,
+            dimension=embedding.EMBEDDING_DIM,
+            vector_data=b"\x00" * (embedding.EMBEDDING_DIM * 4),
+            content_hash=corpus["documents"][0].content_hash,
+        )
+    )
+    session.commit()
+    vector_index.load_matrix(session, scope.GLOBAL_VISIBLE)
+    assert vector_index._global_cache is not None
+
+    # 只改可见性：scope 视图可以失效，但全库矩阵保留。
+    invalidate_retrieval([corpus["course"].course_uuid])
+    assert vector_index._global_cache is not None
+
+    # 向量行被删除/重建：全库矩阵必须清掉。
+    invalidate_retrieval([corpus["course"].course_uuid], vectors_changed=True)
+    assert vector_index._global_cache is None
 
 
 def test_course_uuids_of_points_reports_published(session: Session, corpus: dict):

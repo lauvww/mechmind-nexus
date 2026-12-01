@@ -6,8 +6,9 @@
 
 命令：
     model-fetch     下载 / 校验本地向量模型（装机器、模型文件缺失时）
-    index-build     重建 BM25 缓存与向量索引（导入新资料后必做）
-    index-status    查看索引状态（分块数、向量数、是否与当前内容一致）
+    index-build     重建向量索引（导入新资料后必做）
+    index-status    查看索引状态（FTS5 / 向量 / 是否与当前内容一致）
+    fts             FTS5 词法索引：status / rebuild / check / optimize
     evidence-scan   扫描证据判定阈值（语料规模大变后重新标定）
 
 这些是**生产运维动作**。Server 不反向依赖本脚本；本脚本只调用 Server 服务。
@@ -16,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import time
@@ -61,7 +63,7 @@ def _cmd_index_build(argv: list[str]) -> int:
 
     from app.config import settings
     from app.db import engine, init_db
-    from app.services.knowledge import embedding, retrieval, vector_index
+    from app.services.knowledge import embedding, fts_index, vector_index
 
     init_db(seed_admin=False)
     # 服务进程为了省 CPU 用 1 个线程；批量建索引是独立进程，这里显式调高。
@@ -84,7 +86,7 @@ def _cmd_index_build(argv: list[str]) -> int:
             batch=args.batch,
             progress=print,
         )
-        retrieval.invalidate_cache()
+        fts_index.invalidate_cache()
 
     elapsed = time.time() - started
     print("\n完成：", report.as_dict())
@@ -105,14 +107,19 @@ def _cmd_index_status(argv: list[str]) -> int:
     from app.config import settings
     from app.db import engine
     from app.models import ChunkVector, Course, KnowledgeChunk
-    from app.services.knowledge import scope, vector_index
+    from app.services.knowledge import fts_index, scope, vector_index
 
     with Session(engine) as session:
         state = vector_index.index_state(session)
         total = int(session.exec(select(func.count()).select_from(KnowledgeChunk)).one())
+        fts_state = fts_index.status(session)
         print(f"数据库：{settings.db_file}")
         print(f"模型：{state['model_name']} / {state['model_version']}")
         print(f"知识内容：{total} 条")
+        print(
+            f"FTS5 词法索引：{fts_state['search_count']}/{fts_state['chunk_count']} 条"
+            f"（缺失 {fts_state['missing']}，词表 {fts_state['vocab_terms']}）"
+        )
         print(f"已有向量：{state['vector_count']}（缺失 {state['missing']}）")
         print(f"维度：{state['dims'] or '无'}")
         fresh = vector_index.is_fresh(session) and state["missing"] == 0
@@ -135,6 +142,69 @@ def _cmd_index_status(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_fts(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fts", description="FTS5 词法索引运维（status/rebuild/check/optimize）"
+    )
+    parser.add_argument("action", choices=("status", "rebuild", "check", "optimize"))
+    parser.add_argument("--db", default=None, help="覆盖 MECHMIND_DB_PATH")
+    args = parser.parse_args(argv)
+    if args.db:
+        import os
+
+        os.environ["MECHMIND_DB_PATH"] = args.db
+
+    from sqlmodel import Session
+
+    from app.config import settings
+    from app.db import engine, init_db
+    from app.services.knowledge import fts_index, ingestion
+
+    init_db(seed_admin=False)
+    with Session(engine) as session:
+        print(f"数据库：{settings.db_file}")
+        if args.action == "status":
+            print(json.dumps(fts_index.status(session), ensure_ascii=False, indent=2))
+            return 0
+        if args.action == "rebuild":
+            try:
+                report = fts_index.rebuild(session, progress=print)
+                session.commit()
+            except Exception as exc:  # noqa: BLE001 - 运维命令必须显式失败
+                session.rollback()
+                print(f"[FAIL] FTS5 重建失败：{exc}", file=sys.stderr)
+                return 1
+            fts_index.invalidate_cache()
+            state = fts_index.status(session)
+            ingestion.record_index(
+                session,
+                index_type="bm25",
+                status="ready",
+                total_count=state["chunk_count"],
+                built_count=state["search_count"],
+                failed_count=state["missing"],
+                model_name="fts5",
+                model_version="unicode61",
+                corpus_revision=f"chunks-{state['chunk_count']}",
+            )
+            print(json.dumps(report, ensure_ascii=False))
+            print(json.dumps(state, ensure_ascii=False, indent=2))
+            return 0 if state["missing"] == 0 else 1
+        if args.action == "check":
+            report = fts_index.reconcile(session)
+            ok, reason = fts_index.integrity_check(session)
+            session.rollback()
+            report["integrity_ok"] = ok
+            report["integrity_reason"] = reason
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report["consistent"] and ok else 1
+        # optimize
+        fts_index.optimize(session)
+        session.commit()
+        print("FTS5 optimize 完成")
+        return 0
+
+
 def _cmd_evidence_scan(argv: list[str]) -> int:
     """把证据阈值的扫描/冻结验证转发到标定脚本（标定逻辑留在原处）。"""
     script = PROJ / "scripts" / "ops" / "indexing" / "calibrate_evidence.py"
@@ -152,6 +222,7 @@ COMMANDS = {
     "model-fetch": _cmd_model_fetch,
     "index-build": _cmd_index_build,
     "index-status": _cmd_index_status,
+    "fts": _cmd_fts,
     "evidence-scan": _cmd_evidence_scan,
 }
 

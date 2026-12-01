@@ -1,6 +1,6 @@
-"""机理智枢：两路召回融合（BM25 ∪ 向量）+ 依据判定的信号计算。
+"""机理智枢：两路召回融合（FTS5+BM25Plus ∪ 向量）+ 依据判定的信号计算。
 
-为什么不是"BM25 召回后再用向量重排"（旧 ``_vector_rerank`` 的做法）：
+为什么不是"词法召回后再用向量重排"（旧 ``_vector_rerank`` 的做法）：
 重排只能改变 BM25 已经召回的那几十条的顺序。实测的失败案例
 「齿轮的失效形式有哪些」里，正确答案与一段试题列表词面高度重叠、
 BM25 把试题列表排在第 1；而真正的语义近邻即使 BM25 完全没召回，
@@ -38,7 +38,7 @@ BM25 把试题列表排在第 1；而真正的语义近邻即使 BM25 完全没�
 融合分以本批最高分归一化，top1 恒为 1.0，不能用来判断"有没有依据"
 （旧代码就踩过这个坑：综合分恒 ≥0.5，0.35 的阈值拦不住任何候选）。
 
-降级：本地模型不可用 → 返回 None，调用方退回纯 BM25；
+降级：本地模型不可用 → 返回 None，调用方退回纯词法检索；
 本地向量索引为空 → 同样返回 None（不能拿"没有向量的课程"去融合）。
 """
 
@@ -53,7 +53,7 @@ from typing import Optional
 import numpy as np
 from sqlmodel import Session
 
-from app.services.knowledge import embedding, retrieval, vector_index
+from app.services.knowledge import embedding, fts_index, retrieval, vector_index
 
 logger = logging.getLogger(__name__)
 
@@ -132,30 +132,30 @@ def vector_scores(
 
     返回 ``(顶 K 命中, 统计)``；模型/索引不可用时返回 None（调用方降级）。
 
-    全库范围用整库矩阵（学习助手跨课程答疑需要它），
-    单课范围只用那门课的矩阵。
+    全库与课程/知识点范围共用**一份**全库矩阵；scope 只是行索引掩码，
+    不复制矩阵。
     """
     try:
         snap = vector_index.load_matrix(session, scope)
     except Exception as exc:  # noqa: BLE001 - 读索引失败也不能让检索挂掉
-        logger.warning("读取向量矩阵失败，退回 BM25：%s", exc)
+        logger.warning("读取向量矩阵失败，退回词法检索：%s", exc)
         return None
     if snap.chunk_ids.size == 0:
         return None
 
-    # 先确认这门课真有向量，再载入模型编码。
+    # 先确认这个范围真有向量，再载入模型编码。
     # 顺序很重要：反过来会让"没建索引的课程"每次查询都白白载入 400MB 模型
     # （测试环境与刚部署完的服务都会踩到）。
     try:
         query_vec = embedding.encode_one(query)
     except embedding.EmbeddingUnavailable as exc:
-        logger.info("向量检索不可用，退回 BM25：%s", exc)
+        logger.info("向量检索不可用，退回词法检索：%s", exc)
         return None
 
     norm = float(np.linalg.norm(query_vec))
     if norm == 0.0:
         return None
-    scores = snap.matrix @ (query_vec / norm)
+    scores = snap.scope_scores(query_vec / norm)
     stats = _stats_from_scores(scores)
 
     k = min(RECALL_K, scores.shape[0])
@@ -165,11 +165,11 @@ def vector_scores(
     return hits, stats
 
 
-def global_unseen_share(index, query: str) -> float:
+def global_unseen_share(stats, query: str) -> float:
     """查询里"整库一次都没出现"的词项占的 IDF 权重比例。
 
     与 :func:`retrieval.weighted_coverage` 的 ``unseen_share`` 不同：那个是
-    **针对单个候选分块**算的（词在该块里有没有），这里只用整库 df，与候选无关。
+    **针对单个候选分块**算的（词在该块里有没有），这里只用 scope 级 df，与候选无关。
     为什么需要它：中文查英文资料时，候选分块里一个中文词都没有，候选级的
     覆盖率与未登录率都会顶到极值，无法用来判断"这门课到底有没有这个主题"；
     而语料级 df 会告诉我们「硬度」「洛氏」「淬透性」这些中文术语在中文资料里
@@ -181,8 +181,8 @@ def global_unseen_share(index, query: str) -> float:
     total = 0.0
     seen = 0.0
     for unit in units:
-        df = index.doc_freq.get(unit, 0)
-        weight = math.log(1.0 + len(index.chunks) / (df + 1.0))
+        df = stats.df.get(unit, 0)
+        weight = math.log(1.0 + stats.n_docs / (df + 1.0))
         total += weight
         if df > 0:
             seen += weight
@@ -213,64 +213,85 @@ def search_hybrid(
     top_k: int = retrieval.DEFAULT_TOP_K,
     alpha: Optional[float] = None,
 ) -> Optional[list[retrieval.Candidate]]:
-    """两路召回融合。返回 None 表示"本地向量不可用，请退回 BM25"。
+    """两路召回融合。返回 None 表示"本地向量不可用，请退回词法检索"。
 
     ``alpha`` 只为标定脚本扫描权重保留，生产用默认 ``ALPHA``。
     两种融合都必须能在**完整并集**上排序：早期版本的权重扫描是在已经被
     截断的 50 条里重排序，结论严重失真（见 _BENCHMARK.md §4）。
 
-    与纯 BM25 的差异：
-    1. BM25 与向量各取 top-50 求并集（不是交集：任一路找到的都要保留）；
-    2. 融合分 = ALPHA × 归一化 BM25 + BETA × 余弦；
+    与纯词法检索的差异：
+    1. 词法（FTS5 召回 + BM25Plus 精确重排）与向量各取 top-50 求并集
+       （不是交集：任一路找到的都要保留）；
+    2. 融合分 = ALPHA × 归一化 BM25Plus + BETA × 余弦；
     3. 中文查询时，若结果里存在"外文块"而它没进前 ``CROSS_LINGUAL_SLOTS`` 名，
        给它留一个位置（见 :func:`reserve_cross_lingual_slot`）；
     4. 每个候选都带上词法诊断字段（覆盖率/稀有词命中）与余弦，
        供 :func:`retrieval.has_evidence` 做多信号判定。
 
     范围由 ``scope`` 显式给出（见 :mod:`app.services.knowledge.scope`）：全库时
-    BM25 与向量都取整个可见语料库，候选带 ``course_title``。
+    词法与向量都取整个可见语料库，候选带 ``course_title``。
     """
     query_terms = retrieval.tokenize(query)
     if not query_terms:
         return []
-    if retrieval.is_numeric_query(retrieval.content_units(query)):
+    query_units = retrieval.content_units(query)
+    if retrieval.is_numeric_query(query_units):
         return []
 
-    index = retrieval.load_index(session, scope)
-    if not index.chunks:
+    scope_stats = fts_index.scope_stats(
+        session, scope, set(query_terms) | set(query_units)
+    )
+    if scope_stats.n_docs <= 0:
         return []
 
-    bm25_scores = [float(score) for score in index.bm25.get_scores(query_terms)]
-    order = sorted(range(len(index.chunks)), key=lambda i: bm25_scores[i], reverse=True)
-
-    # --- 路 1：BM25 top-50 -------------------------------------------------
-    # 范围已经由 ``scope`` 在索引加载时限制（知识点范围 = 种子 + 关联知识点），
-    # 这里不再二次过滤，也不退回整门课程：跨章串味比"少召回"更糟。
-    bm25_pool = [
-        position for position in order if bm25_scores[position] > 0
-    ][:RECALL_K]
+    # --- 路 1：FTS5 召回 + BM25Plus 精确重排，取 top-50 ---------------------
+    # 范围已经由 ``scope`` 在候选查询里用 EXISTS 限制（知识点范围 = 种子 +
+    # 关联知识点），这里不再二次过滤，也不退回整门课程：跨章串味比"少召回"更糟。
+    candidate_ids = fts_index.fill_to(
+        session,
+        scope,
+        fts_index.candidate_ids(session, scope, query_terms),
+        RECALL_K,
+        query_terms,
+        scope_stats,
+    )
+    bm25_scores = fts_index.score_documents(
+        query_terms,
+        scope_stats,
+        fts_index.scoring_rows(session, candidate_ids),
+    )
+    bm25_order = sorted(candidate_ids, key=lambda cid: (-bm25_scores.get(cid, 0.0), cid))
+    bm25_pool = [cid for cid in bm25_order if bm25_scores.get(cid, 0.0) > 0][:RECALL_K]
 
     # --- 路 2：向量 top-50 ------------------------------------------------
     vector = vector_scores(session, query, scope)
     if vector is None:
         return None
-    vector_hits, stats = vector
+    vector_hits, vector_stats = vector
 
-    by_chunk_id = {chunk.id: position for position, chunk in enumerate(index.chunks)}
-    position_cosine: dict[int, float] = {}
-    for chunk_id, cosine in vector_hits:
-        position = by_chunk_id.get(chunk_id)
-        if position is None:
-            continue  # 向量行对应的内容不在本范围（其他课程/已删），跳过
-        position_cosine[position] = cosine
-
-    union = list(dict.fromkeys(bm25_pool + list(position_cosine)))
+    cosine_by_id: dict[int, float] = {
+        int(chunk_id): float(cosine) for chunk_id, cosine in vector_hits
+    }
+    union = list(dict.fromkeys(bm25_pool + list(cosine_by_id)))
     if not union:
         return []
 
-    max_bm25 = max((bm25_scores[position] for position in union), default=0.0) or 1.0
-    total_chunks = len(index.chunks)
-    query_units = retrieval.content_units(query)
+    snapshots = fts_index.load_snapshots(session, scope, union)
+    union = [cid for cid in union if cid in snapshots]
+    if not union:
+        return []
+    # 向量独有候选也要用同一套 BM25Plus 公式打分（不能给 0 分冒充）
+    missing = {
+        cid: (snapshots[cid].doc_len, snapshots[cid].terms)
+        for cid in union
+        if cid not in bm25_scores
+    }
+    if missing:
+        bm25_scores.update(
+            fts_index.score_documents(query_terms, scope_stats, missing)
+        )
+
+    max_bm25 = max((bm25_scores.get(cid, 0.0) for cid in union), default=0.0) or 1.0
     required_coverage = (
         retrieval.MIN_COVERAGE_SHORT
         if len(query_units) <= retrieval.MIN_COVERAGE_SHORT_UNITS
@@ -283,33 +304,33 @@ def search_hybrid(
         if retrieval.is_significant(term) and term not in retrieval.STOP_BIGRAMS
     }
     # 整库视角的两个信号，与候选无关，只算一次
-    unseen_global = global_unseen_share(index, query)
+    unseen_global = global_unseen_share(scope_stats, query)
     # 查询里**语料中确实存在**的词项（df>0）：跨语言时这些是判断"这门课有没有
     # 这个主题"的唯一可靠依据，因为候选分块本身是英文的、一个中文词都不含。
-    seen_units = [unit for unit in query_units if index.doc_freq.get(unit, 0) > 0]
+    seen_units = [unit for unit in query_units if scope_stats.df.get(unit, 0) > 0]
     top_hit_text = ""
     if vector_hits:
-        top_position = by_chunk_id.get(vector_hits[0][0])
-        if top_position is not None:
-            top_hit_text = index.chunks[top_position].text
+        top_snapshot = snapshots.get(int(vector_hits[0][0]))
+        if top_snapshot is not None:
+            top_hit_text = top_snapshot.text
     cross = is_cross_lingual(query, top_hit_text)
     # 候选级 unseen_share 在跨语言场景下必然接近 1（候选里没有中文词可命中），
     # 对判定没有意义，用整库视角替代，避免把"中文问英文资料"一律判死。
     unseen_for_decision = unseen_global
 
     candidates: list[retrieval.Candidate] = []
-    for position in union:
-        chunk = index.chunks[position]
-        chunk_set = set(chunk.bm25_terms)
-        cosine = position_cosine.get(position, 0.0)
-        bm25_raw = bm25_scores[position]
+    for chunk_id in union:
+        chunk = snapshots[chunk_id]
+        chunk_set = set(chunk.terms)
+        cosine = cosine_by_id.get(chunk_id, 0.0)
+        bm25_raw = bm25_scores.get(chunk_id, 0.0)
         bm25_norm = bm25_raw / max_bm25 if max_bm25 > 0 else 0.0
         alpha_used = ALPHA if alpha is None else alpha
         fused = alpha_used * bm25_norm + (1.0 - alpha_used) * max(0.0, cosine)
         display = min(1.0, max(0.0, fused))
 
-        weighted, rare_matched, unseen_share = retrieval.weighted_coverage(
-            query, chunk_set, index.doc_freq, total_chunks
+        weighted, rare_matched, _unseen_share = retrieval.weighted_coverage(
+            query, chunk_set, scope_stats.df, scope_stats.n_docs
         )
         # 只看"语料里存在"的词项被本块覆盖了多少：
         # 分子分母都剔掉 df=0 的词，否则「硬度测试的方法」这类中文查英文的
@@ -341,10 +362,10 @@ def search_hybrid(
                 cosine=round(cosine, 4),
                 bm25_raw=round(bm25_raw, 4),
                 bm25_norm=round(bm25_norm, 4),
-                cosine_top1=round(stats.top1, 4),
-                cosine_top5=round(stats.top5_avg, 4),
-                cosine_mean=round(stats.mean, 4),
-                cosine_std=round(stats.std, 4),
+                cosine_top1=round(vector_stats.top1, 4),
+                cosine_top5=round(vector_stats.top5_avg, 4),
+                cosine_mean=round(vector_stats.mean, 4),
+                cosine_std=round(vector_stats.std, 4),
                 global_unseen=unseen_global,
                 cross_lingual=cross,
                 seen_coverage=seen_cov,
@@ -413,7 +434,7 @@ def bm25_only(
     *,
     top_k: int = retrieval.DEFAULT_TOP_K,
 ) -> list[retrieval.Candidate]:
-    """纯 BM25 路径（本地向量不可用时的降级），复用 retrieval 的实现。"""
+    """纯词法路径（本地向量不可用时的降级），复用 retrieval 的实现。"""
     return retrieval.search(session, scope, query, top_k=top_k, use_vector=False)
 
 

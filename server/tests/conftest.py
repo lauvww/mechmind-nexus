@@ -52,7 +52,7 @@ from app.models import (  # noqa: E402
     User,
     UserRole,
 )
-from app.services.knowledge import ingestion, retrieval  # noqa: E402
+from app.services.knowledge import fts_index, ingestion  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -69,6 +69,11 @@ def _fresh_db() -> Iterator[None]:
     数据库是同一个临时文件，但表结构/数据逐测试重置——否则上一个用例写入的
     内容会被下一个用例检索到，造成假失败（已实测踩到）。
     """
+    # FTS5 虚拟表不在 SQLModel 元数据里，必须显式删掉；否则上一个用例的
+    # 倒排会残留，下一个用例检索到已删除的内容。先删 FTS，避免外键引用
+    # 阻止 SQLModel 删除 mm_knowledge_chunk。
+    with engine.begin() as conn:
+        fts_index.drop_schema(conn)
     SQLModel.metadata.drop_all(engine)
     init_db()
     yield
@@ -89,13 +94,13 @@ def _clear_login_failures() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _clear_index_cache() -> Iterator[None]:
-    """每个测试前后清空 BM25 与向量矩阵缓存，避免跨测试串味。"""
+    """每个测试前后清空 FTS 统计与向量 scope 视图，避免跨测试串味。"""
     from app.services.knowledge import vector_index
 
-    retrieval.invalidate_cache()
+    fts_index.invalidate_cache()
     vector_index.invalidate_cache()
     yield
-    retrieval.invalidate_cache()
+    fts_index.invalidate_cache()
     vector_index.invalidate_cache()
 
 

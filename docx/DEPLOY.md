@@ -10,7 +10,7 @@
 | 宿主机 | Linux（开发机为 WSL2）/ macOS / Windows + Docker Desktop |
 | Docker | 24+，含 `docker compose` 插件 |
 | 数据库 | SQLite 单文件，首次启动自动建表 |
-| 内存 | 建议 ≥ 4 GB（索引峰值约 1.3 GB + 模型 0.4 GB） |
+| 内存 | 建议 ≥ 2 GB（完整混合检索峰值约 0.6 GB，含 Granite 模型） |
 
 宿主机**不需要**装 Python 或 Node：两者都在镜像里，`web/dist` 由构建阶段产出。
 
@@ -38,6 +38,12 @@ docker compose down                     # 停止并移除容器（数据在挂�
 docker compose up -d --build                                # 改完代码重建（依赖层有缓存，约 20 秒）
 docker compose run --rm --no-deps api python -m pytest -q    # 跑测试
 ```
+
+`rank-bm25` 已从生产依赖移除，只作为离线一致性基准的测试依赖
+（`server/requirements-test.txt`）。镜像默认不装它，`test_fts_index.py` 会
+`importorskip` 跳过基准用例；要跑完整 338 条测试，先在容器里
+`pip install -r server/requirements-test.txt`（运行时依赖按 `requirements.txt` 已装好），
+或直接用带测试依赖的开发镜像。
 
 更快的迭代用开发叠加文件——把 `server/app`、`server/tests`、`server/data` 挂进容器，改完
 不用重建，`--reload` 直接生效：
@@ -105,7 +111,7 @@ docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 | `MECHMIND_DB_PATH` | SQLite 路径，默认 `data/mechmind.db`（相对 `server/`） |
 | `MECHMIND_UPLOAD_DIR` | 上传目录，默认 `data/uploads` |
 | `MECHMIND_ADMIN_EMAIL` / `MECHMIND_ADMIN_PASSWORD` | 首次启动创建的管理员；口令留空时生成一次性随机密码并打印到日志 |
-| `MECHMIND_EMBEDDING_ENABLED` | 本地向量检索开关，默认 `true`；`false` 退回纯 BM25 |
+| `MECHMIND_EMBEDDING_ENABLED` | 本地向量检索开关，默认 `true`；`false` 退回纯词法检索（FTS5 + BM25Plus） |
 | `MECHMIND_EMBEDDING_MODEL_DIR` | 模型目录，默认 `../models/granite-embedding-97m-multilingual-r2`（相对 `server/`） |
 | `MECHMIND_LLM_BASE_URL` / `_API_KEY` / `_MODEL_*` | LLM 兜底配置；生产建议在管理端加密入库 |
 
@@ -117,7 +123,51 @@ docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 `python scripts/ops/import_assets.py --dry-run` 预演，`--apply` 按 `assets3d/seed.json` 幂等导入；
 已存在同名资产会跳过，不覆盖教师后续修改。开发叠加 `compose.dev.yaml` 已把 `assets3d/` 只读挂进容器。
 
-## 7. 向量索引
+## 7. 词法与向量索引
+
+### FTS5 词法索引
+
+词法倒排持久化在 SQLite：`mm_chunk_search` 存 `tokenize(content)` 的空格连接结果与
+`doc_len`，`mm_chunk_fts` 是 external-content FTS5，`mm_chunk_fts_vocab` 提供词表统计。
+内容写入/更新/删除与索引行**同一事务**，由触发器同步 FTS5；启动时只建结构，不回填。
+
+```bash
+# 状态 / 对账（条数、缺失、孤儿、fts_orphan/fts_missing、stale、integrity-check）
+docker compose run --rm api python scripts/ops/cli.py fts status
+docker compose run --rm api python scripts/ops/cli.py fts check
+
+# 全量重建（迁移未跑、索引损坏或手工改库后）
+docker compose run --rm api python scripts/ops/cli.py fts rebuild
+
+# 大量增删后合并 FTS 段
+docker compose run --rm api python scripts/ops/cli.py fts optimize
+```
+
+生产库升级必须先跑结构迁移 v24（会建表并回填 21,523 条，实测约 16 秒）：
+
+```bash
+docker compose run --rm api python scripts/migrations/apply_light_migrations.py --status
+docker compose run --rm api python scripts/migrations/apply_light_migrations.py
+```
+
+若启动日志出现 `FTS5 检索索引不完整`，说明迁移/回填还没跑；此时检索会返回空结果，
+必须先执行迁移或 `fts rebuild`，不能带病上线。
+
+回滚 v24（旧版本代码不依赖 FTS5，删表即可；先备份数据库）：
+
+```sql
+DROP TRIGGER IF EXISTS mm_chunk_search_ai;
+DROP TRIGGER IF EXISTS mm_chunk_search_ad;
+DROP TRIGGER IF EXISTS mm_chunk_search_au;
+DROP TABLE IF EXISTS mm_chunk_fts_vocab;
+DROP TABLE IF EXISTS mm_chunk_fts;
+DROP TABLE IF EXISTS mm_chunk_search;
+DELETE FROM mm_schema_migration WHERE version = 24;
+```
+
+回滚只影响词法索引；正文、知识点关联、向量表都不动。
+
+### 向量索引
 
 ```bash
 # 下载模型（约 118 MB，带 sha256 校验）；模型目录挂卷，下载会落到宿主 ./models
@@ -130,33 +180,35 @@ docker compose run --rm api python scripts/ops/cli.py index-build --all
 # 全量重建（语料大改或换模型后）
 docker compose run --rm api python scripts/ops/cli.py index-build --all --rebuild
 
-# 状态：已建 / 总数 / 是否与内容一致
+# 状态：FTS5 / 向量 / 是否与内容一致
 docker compose run --rm api python scripts/ops/cli.py index-status
 ```
 
 当前 21,523 条内容。本机实测空载约 20 块/秒，与 MinerU 等重任务并发时约 3 块/秒，
-全量重建约 10–70 分钟。`mm_chunk_vector` 为空时检索退回 BM25，日志有 `向量检索不可用`。
+全量重建约 10–70 分钟。`mm_chunk_vector` 为空时检索退回纯词法检索，日志有
+`向量检索不可用`。
 
 ### 运行参数（影响内存与 CPU）
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `MECHMIND_EMBEDDING_THREADS` | 1 | 服务进程 ONNX 线程。单条查询用多线程更慢且空闲自旋，别调大；建索引用 `index-build --threads 8` |
-| `OPENBLAS_NUM_THREADS` / `OMP_NUM_THREADS` | 1（镜像里已设） | 向量矩阵乘只有 9,844×384 量级，开满核全是同步开销 |
+| `OPENBLAS_NUM_THREADS` / `OMP_NUM_THREADS` | 1（镜像里已设） | 向量矩阵乘只有 21,523×384 量级，开满核全是同步开销 |
 
-内存（2026-11-30 在本机容器里实测，不是估算）：
+内存（2026-12-01 在 21,523 条生产库副本上实测，RSS/PSS/USS）：
 
-| 场景 | RSS |
-|---|---|
-| 空闲 | 0.10 GB |
-| + 机械设计（9,829 条） | 1.31 GB |
-| + 机械原理 / 工程力学 / 机械制图 | 1.69 GB |
-| + 学习助手全库索引 | **2.81 GB** |
+| 场景 | RSS | PSS |
+|---|---|---|
+| 空闲 | 0.10 GB | 0.10 GB |
+| 纯词法（FTS5 + BM25Plus 全库） | **0.084 GB** | 0.082 GB |
+| + 全库向量矩阵（33 MB，一份） | 0.151 GB | 0.148 GB |
+| + Granite ONNX 模型后完整混合检索 | **0.57 GB** | — |
 
-单条索引约 **80 KB/条**；进程按范围缓存（上限 16 个），同一门课并发首次访问不会重复构建
-（每个范围一把构建锁），但不同课程各占一份。全库范围与「各门课各一份」是两份不同的索引，
-13 门课全开时理论上限约 3.4 GB，因此 `mem_limit` 设成 3.5 GB；超限只杀容器，不影响宿主机。
-宿主机建议 ≥5 GB 内存。
+FTS5 倒排约 **62 MB**（`dbstat`：data 61.6 MB + docsize/idx），`mm_chunk_search` 约
+**136 MB**；两者与主库同文件，备份 `mechmind.db` 即包含。进程内只保留可见 chunk id
+与查询词统计缓存（全局约 0.34 MB，5 个 scope 合计约 0.62 MB），向量矩阵全库只有一份
+33 MB，scope 只存行索引。旧实现的全库 rank-bm25 约 2.0 GB、按课程各一份最高约 2.5 GB，
+已移除；`mem_limit` 仍保留 3.5 GB 作为向量重建/异常余量，正常服务峰值约 0.6 GB。
 
 阈值（`services/knowledge/evidence.py` 的 `THRESHOLDS`）在当前语料上标定，**语料显著变化后
 必须重跑**。标定**只读数据库、只写一份校准 JSON**（不写向量表），但为了不误碰生产库，仍然
@@ -178,7 +230,7 @@ rm server/data/mechmind_dev.db
 - 知识内容只接受 Markdown / 纯文本：`POST /api/v1/mechmind/knowledge/chunks/upload`。
   **PDF 需离线转 Markdown 并清理页眉页脚与 OCR 噪声**，前后端都拒绝直接入库。正文按标题
   切块、按 `content_hash` 合并完全重复内容。只改正文不重建向量时，语义检索仍是旧向量
-  （BM25 即时生效）。
+  （FTS5 词法索引即时生效）。
 - 3D 资产只接受 GLB：先 `POST /api/media` 上传 GLB 拿到 `media_uuid`，再作为 `glb_path`
   建资产。**服务端不做 CAD 转换**，STEP/IGES/STL 需在建模软件里导出 GLB。
 - 删除媒体前系统同时检查 `MediaFile` 与 `Asset3D` 引用，被引用返回 409；内容寻址下多条

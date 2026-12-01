@@ -1,11 +1,20 @@
-"""机理智枢：知识库检索（BM25 ∪ 向量两路召回融合，BM25 为降级路径）。
+"""机理智枢：知识库检索（FTS5 召回 ∪ 向量两路融合，BM25Plus 精确重排）。
 
 检索入口 :func:`search` 优先走 :mod:`app.services.knowledge.hybrid` 的两路融合；
 本地向量索引不可用时逐级降级：远程 embedding 重排（若配了
-``provider.embedding_model``）→ 纯 BM25。降级过程都有日志，不静默。
+``provider.embedding_model``）→ 纯词法检索。降级过程都有日志，不静默。
+
+词法检索的实现（2026-12-01 重构后）
+----------------------------------
+- **倒排**在 SQLite FTS5 磁盘索引里（``mm_chunk_search`` + ``mm_chunk_fts``），
+  不再把全库 token 与 ``BM25Plus`` 常驻进程内存；
+- **分数**仍由本模块的 :func:`app.services.knowledge.fts_index.score_documents`
+  按原 BM25Plus 公式精确计算：N / df / avgdl 全部按 ``RetrievalScope`` 局部统计，
+  与旧 ``_build_index`` 的口径一致；
+- FTS5 的 ``bm25()`` 只用于挑候选，绝不直接当业务分数传给 Hybrid/Evidence。
 
 为什么不用 jieba：
-赛题限制新增依赖只能有 ``rank-bm25``。中文检索在没有分词器时，
+赛题不引入新的中文分词依赖。中文检索在没有分词器时，
 **字符二元组（bigram）+ 单字兜底** 是无监督方案里最稳的一种：
 它对未登录词稳健，不需要词典，且与 BM25 的词频统计天然兼容。
 切分规则：
@@ -17,10 +26,7 @@ Okapi 的 IDF 是 ln((N - df + 0.5)/(df + 0.5))，当语料只有 2~3 个分块�
 只出现在 1 个分块里的词项 IDF 会退化为 0，导致"明明有资料却检索不到"。
 BM25Plus 把 IDF 取为 ln((N+1)/df) 并保留 delta 项，小语料下依然有区分度。
 
-索引按「范围」缓存在进程内，并带版本号；内容增删后调用
-:func:`invalidate_cache` 使缓存失效。
-
-**多知识点**：一段知识内容可以关联多个知识点（含跨课程）。索引快照里保存
+**多知识点**：一段知识内容可以关联多个知识点（含跨课程）。候选快照里保存
 ``kp_ids``（关联的全部知识点）与 ``course_uuids``（这些知识点所属课程），
 因此一条候选可以在引用里同时标注多个知识点，也能按课程边界过滤。
 """
@@ -32,19 +38,15 @@ import logging
 from app.config import settings
 import math
 import re
-import threading
-from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Iterable, Optional
 
-from rank_bm25 import BM25Plus
-
 from app.services.llm.async_bridge import run_async
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from app.models import KnowledgeChunk
+from app.services.knowledge import fts_index
 from app.services.knowledge.scope import RetrievalScope
-from app.services.knowledge import scope as scope_mod
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +54,15 @@ logger = logging.getLogger(__name__)
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 # CJK 统一表意文字（含扩展 A）与日文假名：按字符二元组切分
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
-# 覆盖率统计用的切分器：中文段（连续）与 ASCII 词段（连续）
-_CJK_OR_WORD_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+|[A-Za-z0-9]+")
+# 希腊字母（含扩展区）：数学/力学符号，按单字符入索引。
+# 不能丢：旧实现只认 ASCII 与 CJK，``α``/``β`` 会直接消失。
+_GREEK_RE = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]+")
+# 覆盖率统计用的切分器：中文段、希腊字母段与 ASCII 词段
+_CJK_OR_WORD_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+"
+    r"|[\u0370-\u03ff\u1f00-\u1fff]+"
+    r"|[A-Za-z0-9]+"
+)
 
 # 检索默认参数
 DEFAULT_TOP_K = 5
@@ -133,7 +142,7 @@ class Candidate:
     # 关联知识点所属课程（去重后按 core 优先排序）；全库检索时用于标注来源
     course_uuids: tuple[str, ...] = ()
     course_titles: tuple[str, ...] = ()
-    # ---------- 向量信号（混合检索时填充；纯 BM25 下为 None/0） ----------
+    # ---------- 向量信号（混合检索时填充；纯词法下为 None/0） ----------
     # 该候选与查询的余弦相似度（向量已 L2 归一化，等价于点积）
     cosine: float = 0.0
     # 本候选的 BM25 原始分与"本批归一化分"（后者只用于融合排序）
@@ -172,11 +181,12 @@ class Candidate:
 
 
 def tokenize(text: str) -> list[str]:
-    """把文本切成 BM25 词项（英文词 + 中文二元组 + 中文单字）。
+    """把文本切成 BM25 词项（英文词 + 中文二元组/单字 + 希腊字母单字）。
 
     中文单字也入索引：只有二元组时，"机械臂由哪些部分组成" 这类自然问句
     与原文的重合词项太少，召回会漏；单字的 IDF 天然较低，对排序影响有限，
-    却能保证短查询/口语化提问仍能命中。英文与数字按整词处理。
+    却能保证短查询/口语化提问仍能命中。英文与数字按整词处理；希腊字母
+    （``α``/``β``/``Ω`` 等）按单字符处理，避免数学符号在 tokenize 阶段丢失。
     """
     if not text:
         return []
@@ -189,6 +199,9 @@ def tokenize(text: str) -> list[str]:
         # 二元组：长度 n 的串产生 n-1 个词项
         terms.extend(segment[i : i + 2] for i in range(len(segment) - 1))
         # 单字兜底召回
+        terms.extend(segment)
+    # 希腊字母按单字符入索引；用 lowered 保证查询与索引大小写一致。
+    for segment in _GREEK_RE.findall(lowered):
         terms.extend(segment)
     return terms
 
@@ -206,206 +219,6 @@ def count_tokens_estimate(text: str) -> int:
     cjk = sum(len(segment) for segment in _CJK_RE.findall(text))
     other = max(0, len(text) - cjk)
     return cjk + math.ceil(other / 4)
-
-
-@dataclass(slots=True)
-class _ChunkSnapshot:
-    """知识内容的纯数据快照。
-
-    索引缓存必须脱离 ORM 会话：缓存被下一个请求命中时，原始 Session 早已关闭，
-    直接持有 ``KnowledgeChunk`` 实例会抛 DetachedInstanceError（已实测）。
-    """
-
-    id: int
-    title: str
-    text: str
-    bm25_terms: list[str]
-    kp_ids: tuple[int, ...]
-    core_kp_id: Optional[int]
-    course_uuids: tuple[str, ...]
-    course_titles: tuple[str, ...]
-    content_type: str
-
-
-@dataclass
-class _CachedIndex:
-    """一片范围的进程内 BM25 索引（纯数据，不含 ORM 对象）。"""
-
-    version: str
-    chunks: list[_ChunkSnapshot]
-    bm25: BM25Plus
-    # 词项 → 包含它的分块数（document frequency），用于 IDF 加权覆盖率
-    doc_freq: dict[str, int] = field(default_factory=dict)
-
-
-_cache: dict[str, _CachedIndex] = {}
-_cache_lock = threading.Lock()
-# 全量失效时自增，让所有已缓存索引一次性过期
-_global_version = 0
-# 章节学习会按知识点制造大量 scope；无界缓存会累积数百 MB，保留最近 16 个
-_MAX_CACHED_SCOPES = 16
-# 每个范围一把构建锁（单飞）：冷启动时同一范围只让一个线程去建，其余线程等结果。
-# 没有它，10 个用户同时点开一门冷课会各建一份 9,844 条的索引（每份约 1.3 GB），
-# 直接把进程撑爆——这是单进程部署下最现实的 OOM 入口。
-_build_locks: dict[str, threading.Lock] = {}
-_build_locks_guard = threading.Lock()
-
-
-def _build_lock(key: str) -> threading.Lock:
-    with _build_locks_guard:
-        lock = _build_locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _build_locks[key] = lock
-        return lock
-
-
-def _cached_index(key: str) -> Optional["_CachedIndex"]:
-    """取缓存；版本不一致视为未命中。"""
-    with _cache_lock:
-        cached = _cache.get(key)
-        if cached is not None and cached.version == str(_global_version):
-            return cached
-        return None
-
-
-def _split_key(key: str) -> tuple[str, str]:
-    """缓存键 → (范围类型, 课程 uuid)。``global`` 没有 uuid。"""
-    kind, _, rest = key.partition(":")
-    return kind, rest.split(":", 1)[0]
-
-
-def invalidate_cache(
-    course_uuids: Iterable[str] | None = None,
-    *,
-    affects_global: bool = True,
-) -> None:
-    """让 BM25 缓存失效。
-
-    ``course_uuids is None``：全清（索引重建、批量导入、库结构变化）。
-    给出集合时只清受影响的键：
-
-    - ``global``：任何**已发布**课程的内容变化都会改变全库可见集合，必须清；
-      给草稿课备课导入时传 ``affects_global=False``，别为一次备课把全库索引打掉；
-    - ``course:{uuid}`` / ``course:{uuid}:{ids}``：只清这些课程；
-    - ``knowledge_point:*``：一律清。知识点范围按关联关系扩展、可能跨课程，
-      逐个判断不划算，而它们比整门课的索引小得多。
-    """
-    global _global_version
-    if course_uuids is None:
-        with _cache_lock:
-            _global_version += 1
-            _cache.clear()
-        return
-
-    uuids = {str(uuid) for uuid in course_uuids}
-    with _cache_lock:
-        for key in list(_cache):
-            kind, uuid = _split_key(key)
-            if kind == scope_mod.SCOPE_GLOBAL:
-                if affects_global:
-                    _cache.pop(key, None)
-            elif kind == scope_mod.SCOPE_POINT:
-                _cache.pop(key, None)
-            elif uuid in uuids:
-                _cache.pop(key, None)
-
-
-def load_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
-    """加载（或复用）索引。范围由 :class:`RetrievalScope` 显式描述。
-
-    可见集合一律由 :func:`app.services.knowledge.scope.scope_links` 给出：内容本身没有
-    课程字段，课程边界来自"内容 → 知识点 → 课程"的关联。
-
-    构建走单飞锁：同一范围同一时刻只有一个线程在库里读正文并建倒排，其余线程
-    等它建完后直接复用。冷启动本身仍要 5–8 秒（见 ``_build_index``），但不会再
-    出现"并发访问把内存撑爆"。
-    """
-    key = scope.cache_key
-    cached = _cached_index(key)
-    if cached is not None:
-        return cached
-
-    with _build_lock(key):
-        # 双检：等锁期间可能已经有别的线程建好了同一份索引
-        cached = _cached_index(key)
-        if cached is not None:
-            return cached
-        index = _build_index(session, scope)
-        with _cache_lock:
-            _cache[key] = index
-            while len(_cache) > _MAX_CACHED_SCOPES:
-                _cache.pop(next(iter(_cache)))
-        return index
-
-
-def _build_index(session: Session, scope: RetrievalScope) -> _CachedIndex:
-    """从库里读范围内正文并构建 BM25 倒排（冷启动路径，调用方已持有构建锁）。"""
-    version = str(_global_version)
-    links = scope_mod.scope_links(session, scope)
-    # chunk_id → (kp_id, relation_type, course_id, course_uuid, course_name)
-    by_chunk: dict[int, list[tuple]] = {}
-    for chunk_id, kp_id, relation_type, course_id, course_uuid, course_name in links:
-        by_chunk.setdefault(int(chunk_id), []).append(
-            (int(kp_id), relation_type, int(course_id), str(course_uuid), str(course_name))
-        )
-
-    snapshots: list[_ChunkSnapshot] = []
-    if by_chunk:
-        # SQLite 的变量上限是 32766（3.32+），全库 29k 块已接近上限；
-        # 分批查询，避免语料扩充后一次性 IN 直接失败。
-        ids = sorted(by_chunk)
-        rows = []
-        for start in range(0, len(ids), 5000):
-            rows.extend(
-                session.exec(
-                    select(KnowledgeChunk)
-                    .where(KnowledgeChunk.id.in_(ids[start : start + 5000]))  # type: ignore[attr-defined]
-                    .order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
-                ).all()
-            )
-        rows.sort(key=lambda row: int(row.id or 0))
-        for row in rows:
-            chunk_id = int(row.id or 0)
-            meta = by_chunk.get(chunk_id) or []
-            # core 优先，其次 supplementary/reference，最后按知识点 id 稳定排序
-            order = {"core": 0, "supplementary": 1, "reference": 2}
-            meta.sort(key=lambda item: (order.get(item[1], 9), item[0]))
-            kp_ids = tuple(dict.fromkeys(item[0] for item in meta))
-            core = next((item[0] for item in meta if item[1] == "core"), None)
-            courses: list[tuple[str, str]] = []
-            for item in meta:
-                pair = (item[3], item[4])
-                if pair not in courses:
-                    courses.append(pair)
-            snapshots.append(
-                _ChunkSnapshot(
-                    id=chunk_id,
-                    title=row.title,
-                    text=row.content,
-                    bm25_terms=tokenize(row.content),
-                    kp_ids=kp_ids,
-                    core_kp_id=core if core is not None else (kp_ids[0] if kp_ids else None),
-                    course_uuids=tuple(pair[0] for pair in courses),
-                    course_titles=tuple(pair[1] for pair in courses),
-                    content_type=row.content_type,
-                )
-            )
-
-    corpus = [chunk.bm25_terms for chunk in snapshots] or [["__empty__"]]
-    bm25 = BM25Plus(corpus)
-
-    doc_freq: Counter[str] = Counter()
-    for terms in corpus:
-        doc_freq.update(set(terms))
-
-    index = _CachedIndex(
-        version=version,
-        chunks=snapshots,
-        bm25=bm25,
-        doc_freq=dict(doc_freq),
-    )
-    return index
 
 
 def is_significant(term: str) -> bool:
@@ -433,6 +246,10 @@ def content_units(text: str) -> list[str]:
     # 「减速器结构」→ 切出「器结」（语料里根本不存在），覆盖率被拉到 0.16，
     # 一个完全正常的专业提问被判成"无依据"。
     for segment in _CJK_OR_WORD_RE.findall(text or ""):
+        if _GREEK_RE.match(segment[0]):
+            # 与 tokenize 的希腊字母口径一致：逐字符
+            units.extend(segment.lower())
+            continue
         if _CJK_RE.match(segment[0]):
             if len(segment) == 1:
                 if segment not in _CJK_STOP_CHARS and segment not in _CJK_INTERROGATIVE:
@@ -528,17 +345,18 @@ def search(
 ) -> list[Candidate]:
     """检索入口，返回按分数降序的候选列表。
 
-    **两路召回融合**（BM25 ∪ 向量）：
-    本地向量索引可用时交给 :mod:`app.services.knowledge.hybrid` —— BM25 与向量各取
-    top-50 求并集，按 ``α·归一化BM25 + β·余弦`` 融合。之所以不再用"BM25 召回
-    后再重排"：重排只能改变已召回那几十条的顺序，救不回 BM25 完全没召回的
-    正确答案（「齿轮的失效形式有哪些」就属于这种情况）。
+    **两路召回融合**（FTS5 词法 ∪ 向量）：
+    本地向量索引可用时交给 :mod:`app.services.knowledge.hybrid` —— FTS5 召回 +
+    BM25Plus 精确重排的 top-50 与向量 top-50 求并集，按
+    ``α·归一化BM25Plus + β·余弦`` 融合。之所以不再用"词法召回后再重排"：
+    重排只能改变已召回那几十条的顺序，救不回词法完全没召回的正确答案
+    （「齿轮的失效形式有哪些」就属于这种情况）。
 
     降级顺序（每一级都有日志，不静默）：
     1. 本地向量可用 → 两路融合；
     2. 本地不可用但供应商配了 ``embedding_model`` → 旧的 ``_vector_rerank``
        （远程 API 重排，保留为兼容路径）；
-    3. 都不行 → 纯 BM25。
+    3. 都不行 → 纯词法检索（FTS5 召回 + BM25Plus 精确重排）。
 
     范围由调用场景决定，见 :mod:`app.services.knowledge.scope`：
     学习助手 → ``GLOBAL_VISIBLE``；课程资料页 → ``for_course``；
@@ -557,7 +375,7 @@ def search(
         return []
 
     if use_vector and not settings.embedding_enabled:
-        # 运维显式关闭向量检索：直接走纯 BM25 降级路径（DEPLOY.md 的开关就是这条）
+        # 运维显式关闭向量检索：直接走纯词法降级路径（DEPLOY.md 的开关就是这条）
         use_vector = False
 
     if use_vector:
@@ -580,24 +398,41 @@ def _search_bm25(
     *,
     use_vector: bool,
 ) -> list[Candidate]:
-    """纯 BM25 检索 + 可选远程向量重排（降级路径，逻辑保持原样）。"""
+    """纯词法检索（FTS5 召回 + BM25Plus 精确重排）+ 可选远程向量重排。"""
     query_terms = tokenize(query)
     if not query_terms:
         return []
     if is_numeric_query(content_units(query)):
         return []
 
-    index = load_index(session, scope)
-    if not index.chunks:
+    query_units = content_units(query)
+    # 统计量只算查询涉及的词项；不建全量 Python 词频字典。
+    stats = fts_index.scope_stats(
+        session, scope, set(query_terms) | set(query_units)
+    )
+    if stats.n_docs <= 0:
         return []
 
-    scores = [float(score) for score in index.bm25.get_scores(query_terms)]
-    order = sorted(range(len(index.chunks)), key=lambda i: scores[i], reverse=True)
+    candidate_ids = fts_index.fill_to(
+        session,
+        scope,
+        fts_index.candidate_ids(session, scope, query_terms),
+        max(top_k * 3, top_k),
+        query_terms,
+        stats,
+    )
+    if not candidate_ids:
+        return []
+    scores = fts_index.score_documents(
+        query_terms, stats, fts_index.scoring_rows(session, candidate_ids)
+    )
+    order = sorted(candidate_ids, key=lambda cid: (-scores.get(cid, 0.0), cid))
     pool_size = max(top_k * 3, top_k)
-    pool = [i for i in order[:pool_size] if scores[i] > 0]
+    pool = [cid for cid in order[:pool_size] if scores.get(cid, 0.0) > 0]
     if not pool:
         return []
 
+    snapshots = fts_index.load_snapshots(session, scope, pool)
     query_set = set(query_terms)
     # 显著查询词项：长度 ≥2、不是疑问/功能词；英文词与中文二元组都算
     significant_query = {
@@ -605,27 +440,29 @@ def _search_bm25(
         for term in query_set
         if is_significant(term) and term not in _STOP_BIGRAMS
     }
-    total_chunks = len(index.chunks)
+    total_chunks = stats.n_docs
     # 短查询要求更高的加权覆盖率：单元越少，"蒙对一半"越容易
-    query_units = content_units(query)
     required_coverage = (
         MIN_COVERAGE_SHORT if len(query_units) <= MIN_COVERAGE_SHORT_UNITS else MIN_COVERAGE
     )
 
     candidates: list[Candidate] = []
-    for i in pool:
-        chunk = index.chunks[i]
-        chunk_set = set(chunk.bm25_terms)
+    for chunk_id in pool:
+        chunk = snapshots.get(chunk_id)
+        if chunk is None:
+            continue
+        chunk_set = set(chunk.terms)
         matched = len(query_set.intersection(chunk_set))
         significant_matched = len(significant_query.intersection(chunk_set))
         coverage = char_coverage(query, chunk_set)
         weighted, rare_matched, unseen_share = weighted_coverage(
-            query, chunk_set, index.doc_freq, total_chunks
+            query, chunk_set, stats.df, total_chunks
         )
+        raw = scores.get(chunk_id, 0.0)
         # BM25 分量用饱和函数：raw 分越高越接近 1，但**不再以"本池最高分"归一化**。
         # 旧写法 `score/max_score` 让第一名恒为 1.0，综合分恒 ≥0.5，
         # 0.35 的阈值在数学上不可能拦住任何候选。
-        saturate = scores[i] / (scores[i] + 8.0) if scores[i] > 0 else 0.0
+        saturate = raw / (raw + 8.0) if raw > 0 else 0.0
         combined = BM25_WEIGHT * saturate + OVERLAP_WEIGHT * weighted
         candidates.append(
             Candidate(
@@ -719,7 +556,7 @@ def has_evidence(candidates: list[Candidate], min_score: float = DEFAULT_MIN_SCO
     - **向量融合候选**（``cosine_top1 > 0``）→ 交给
       :func:`app.services.knowledge.evidence.decide`：强语义放行 / 中语义+词法佐证放行 /
       未登录词过多或语义过弱则拒。阈值由 85 条探针标定；
-    - **纯 BM25 降级候选** → 沿用旧三条件。旧判据要求 ``rare_matched >= 1``，
+    - **纯词法降级候选** → 沿用旧三条件。旧判据要求 ``rare_matched >= 1``，
       这正是「滚动轴承的失效形式」被误拒的根因（6 个二元组全是高频词），
       所以在有向量时必须换判据，而不是把旧判据留着当"次要条件"。
 
@@ -822,8 +659,6 @@ __all__ = [
     "char_coverage",
     "content_units",
     "index_status",
-    "invalidate_cache",
-    "load_index",
     "is_numeric_query",
     "STOP_BIGRAMS",
     "is_significant",
