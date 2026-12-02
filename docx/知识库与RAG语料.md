@@ -113,10 +113,11 @@ related 21 / extension 7。向量模型 `ibm-granite/granite-embedding-97m-multi
 docker compose run --rm api python scripts/ops/cli.py index-build --all
 # 索引状态与一致性
 docker compose run --rm api python scripts/ops/cli.py index-status
-# 证据阈值标定（语料显著变化后必须重跑；脚本会写向量表，只能指向副本）
-cp server/data/mechmind.db /tmp/mechmind_dev.db
-docker compose run --rm api python scripts/ops/cli.py evidence-scan --db /tmp/mechmind_dev.db --scan
-docker compose run --rm api python scripts/ops/cli.py evidence-scan --db /tmp/mechmind_dev.db --frozen
+# 证据阈值标定（语料显著变化后必须重跑；只读数据库、写校准 JSON，仍只指向副本）
+cp server/data/mechmind.db server/data/mechmind_dev.db
+docker compose run --rm api python scripts/ops/cli.py evidence-scan --db data/mechmind_dev.db --scan
+docker compose run --rm api python scripts/ops/cli.py evidence-scan --db data/mechmind_dev.db --frozen
+rm server/data/mechmind_dev.db
 ```
 
 - 批量教材整理：`scripts/dev/corpus/kb_v2_import.py`（解析）、`kb_v2_apply.py`（旧库一次性迁移，

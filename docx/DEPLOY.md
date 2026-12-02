@@ -205,8 +205,8 @@ FTS5 倒排约 **62 MB**（`dbstat`：data 61.6 MB + docsize/idx），`mm_chunk_
 ```bash
 cp server/data/mechmind.db server/data/mechmind_dev.db
 docker compose run --rm api python scripts/ops/cli.py evidence-scan \
-    --db data/mechmind_dev.db --out data/_CALIBRATION.json --scan
-# 结果在宿主 server/data/_CALIBRATION.json；跑完删掉副本
+    --db data/mechmind_dev.db --scan
+# 结果默认写到宿主 server/data/_CALIBRATION.json；跑完删掉副本
 rm server/data/mechmind_dev.db
 ```
 

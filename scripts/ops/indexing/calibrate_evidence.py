@@ -3,12 +3,12 @@
 
 做什么
 ------
-1. 用 60 条探针（30 条库内 + 30 条库外）逐条跑检索，输出
+1. 用 85 条探针（30 条库内 + 30 条库外 + 15 条口语化 + 10 条跨语言）逐条跑检索，输出
    query / top1 余弦 / top1 来源 / 词法信号 / 判定 / 期望 / 是否一致；
 2. 扫描 ``(STRONG_COSINE, WEAK_COSINE, WEAK_COVERAGE, UNSEEN_VETO)`` 的
    阈值网格，找出满足「库外拒答率 ≥ 90% 且 库内放行率 ≥ 90%」且余量最大的组合；
 3. 扫描融合权重 ``(ALPHA, BETA)``，用 top-1 命中率 + MRR 评价排序质量；
-4. 把全部结果写进 ``data/processed/embedding/_CALIBRATION.json``。
+4. 把全部结果写进 ``server/data/_CALIBRATION.json``。
 
 为什么必须在这个库上跑
 ----------------------
@@ -38,7 +38,7 @@ PROJ = Path(__file__).resolve().parents[3]
 SERVER = PROJ / "server"
 sys.path.insert(0, str(SERVER))
 
-OUT_DIR = PROJ / "data" / "processed" / "embedding"
+OUT_DIR = PROJ / "server" / "data"
 OUT_FILE = OUT_DIR / "_CALIBRATION.json"
 
 # ---------------------------------------------------------------------------
@@ -345,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     if not db_path.exists():
         print(
             f"数据库不存在：{db_path}\n"
-            "这个脚本会写入 mm_chunk_vector / 读全量分块，**不要直接指向主库**。\n"
+            "这个脚本只读全量分块并写校准 JSON，**不要直接指向主库**。\n"
             "先复制一份开发副本：\n"
             "  cp server/data/mechmind.db server/data/mechmind_dev.db\n"
             "（或加 --db 指到一个已有的副本）",
@@ -369,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         state = mods["vector_index"].index_state(session)
         print(f"向量索引：{state['vector_count']}/{state['chunk_count']} 块")
         if state["missing"]:
-            print(f"警告：还有 {state['missing']} 块没有向量，先跑 build_vector_index.py")
+            print(f"警告：还有 {state['missing']} 块没有向量，先跑 scripts/ops/cli.py index-build --all")
 
         # ---- 1. 逐条探针 -------------------------------------------------
         inside_rows, outside_rows = [], []

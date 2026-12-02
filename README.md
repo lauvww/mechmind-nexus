@@ -69,7 +69,11 @@ Release 页面提供可直接加载的 Docker 镜像：
 gh release download v1.0.0 \
   --repo lauvww/mechmind-nexus \
   --pattern 'mechmind-nexus-v1.0.0-image.tar.gz'
+gh release download v1.0.0 \
+  --repo lauvww/mechmind-nexus \
+  --pattern 'SHA256SUMS'
 
+sha256sum -c SHA256SUMS
 docker load -i mechmind-nexus-v1.0.0-image.tar.gz
 ```
 
