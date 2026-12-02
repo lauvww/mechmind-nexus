@@ -4,8 +4,6 @@
 
 **面向机械类专业的课程学习、知识检索与多智能体资源生成平台**
 
-中国软件杯 A 组 A3「基于大模型的个性化资源生成与学习多智能体系统」参赛作品
-
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue](https://img.shields.io/badge/Vue-3-42B883?logo=vue.js&logoColor=white)](https://vuejs.org/)
@@ -129,8 +127,6 @@ docker compose up -d --build
 | `MECHMIND_EMBEDDING_THREADS` | `1`；服务进程 ONNX 线程，不建议调大 |
 | `MECHMIND_LLM_*` | LLM 兜底配置；生产建议在管理端加密入库 |
 
-完整说明见 [`docx/DEPLOY.md`](docx/DEPLOY.md)。
-
 ## 数据与模型
 
 | 目录 | 内容 | 是否进镜像 |
@@ -192,20 +188,9 @@ mechmind-nexus/
 ├── scripts/
 │   ├── ops/                # 索引、迁移、运维
 │   └── migrations/         # 版本化结构迁移
-├── docx/                   # 技术方案、部署、决策、语料文档
 ├── Dockerfile
 └── compose.yaml
 ```
-
-## 文档
-
-| 文档 | 内容 |
-|---|---|
-| [`docx/README.md`](docx/README.md) | 技术方案（唯一真相源） |
-| [`docx/DEPLOY.md`](docx/DEPLOY.md) | 部署、迁移、索引与备份 |
-| [`docx/DECISIONS.md`](docx/DECISIONS.md) | 仍在生效的架构与工程决策 |
-| [`docx/知识库与RAG语料.md`](docx/知识库与RAG语料.md) | 语料构成、分块、去重与检索 |
-| [`docx/PROJECT.md`](docx/PROJECT.md) | 项目总览 |
 
 ## 已知边界
 
@@ -217,4 +202,4 @@ mechmind-nexus/
 
 ---
 
-比赛作品，未附开源许可证。
+未附开源许可证。
