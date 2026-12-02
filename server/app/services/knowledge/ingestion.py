@@ -1,6 +1,6 @@
 """机理智枢：知识内容入库与索引状态服务。
 
-职责（2026-11-27 重构后）：
+职责：
 
 1. **分块**：把一段原始正文按 Markdown 标题切成语义单元（:func:`split_text`）；
 2. **入库去重**：按 ``content_hash`` 合并完全重复的正文——同一段内容只存一份，
@@ -8,8 +8,6 @@
 3. **索引状态**：词法倒排在 SQLite FTS5（与正文同事务写入）；向量在
    ``mm_chunk_vector``。两者都在 :class:`app.models.KnowledgeIndex` 里登记
    构建结果，便于判断"当前有效索引是哪一版、是否构建失败"。
-
-不再有"资料（KnowledgeDocument）"这一层：上传文本直接变成规范知识内容。
 """
 
 from __future__ import annotations
