@@ -103,6 +103,11 @@ const router = createRouter({
 })
 
 router.beforeEach((to) => {
+  // 整页加载没有来源页时，入口固定课程页；应用内从侧边栏进入三维模型
+  // 时 history.state.back 已有来源，不受影响。
+  if (to.name === 'assets3d-all' && !window.history.state?.back) {
+    return { name: 'courses' }
+  }
   const auth = useAuthStore()
   if (to.meta.public) {
     return true
