@@ -1,3 +1,0 @@
-# 测试专用依赖：rank_bm25 只用于离线一致性基准（server/tests/test_fts_index.py），
-# 生产运行时不再导入或安装它。先按 requirements.txt 装好运行时依赖，再装本文件。
-rank-bm25==0.2.2

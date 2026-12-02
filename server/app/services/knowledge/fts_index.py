@@ -7,8 +7,8 @@
   ``mm_chunk_search`` 的增删改同步到 FTS5。
 - **召回**：:func:`candidate_ids` 用同一套 ``tokenize`` 构造安全 MATCH，按 FTS5
   ``bm25()`` 取候选；``bm25()`` 只用于候选排序，绝不作为业务分数。
-- **精确重排**：:func:`score_documents` 复刻 ``rank_bm25==0.2.2`` 的 BM25Plus
-  公式，N / df / avgdl 全部按 scope 统计，与旧 ``_build_index`` 口径一致。
+- **精确重排**：:func:`score_documents` 按 BM25Plus 公式计算，
+  N / df / avgdl 全部按 scope 统计。
 - **统计**：N 与 sum(doc_len) 来自可见 chunk 集合；df 来自 FTS5（全局用
   ``fts5vocab`` 减去不可见块，课程/知识点用带 EXISTS 的 MATCH count）。
 
@@ -16,14 +16,14 @@
 --------------------------------------
 ``GLOBAL_VISIBLE`` 只含已发布课程、已发布知识点、published+approved 的内容。
 生产库有 5 条 draft+pending 内容，它们仍在 FTS 里，但不在检索范围。直接拿
-``fts5vocab.doc`` 会把它们的词频算进 N/df，分数与旧实现不一致。全局范围用
+``fts5vocab.doc`` 会把它们的词频算进 N/df，导致分数偏离 scope 口径。全局范围用
 ``vocab.doc - 不可见块词频`` 修正；课程/知识点范围直接用 MATCH + EXISTS 统计。
 
 为什么 search_text 只存 token
 -----------------------------
 正文、标题、课程名都不进 FTS。FTS 只承担"哪些 chunk 含这些 token"的倒排
 职责；候选的正文与元数据在命中后按 id 回表读取。这样既避免把来源信息写进
-索引，也让 ``doc_len`` 与旧 BM25 的 ``len(tokenize(content))`` 完全一致。
+索引，也让 ``doc_len`` 与 ``len(tokenize(content))`` 完全一致。
 """
 
 from __future__ import annotations
@@ -45,9 +45,9 @@ SEARCH_TABLE = "mm_chunk_search"
 FTS_TABLE = "mm_chunk_fts"
 VOCAB_TABLE = "mm_chunk_fts_vocab"
 
-# FTS5 召回候选数。实测（85 条探针，生产库副本）：
-#   K=100 → 旧 BM25 top-50 召回 0.9993；K=150 → 1.0000；K=300/500/1000 → 1.0000。
-# 取 300 留出语料增长与查询分布变化的余量；精确重排只对候选做，不扫全库。
+# FTS5 召回候选数。85 条探针上对离线基线 top-50 的召回：
+#   K=150 及以上为 1.0000；取 300 留出语料增长与查询分布变化的余量。
+# 精确重排只对候选做，不扫全库。
 CANDIDATE_K = 300
 
 # 统计缓存上限（只缓存查询词，不建全量 Python 词频字典）
@@ -252,8 +252,8 @@ def rebuild(conn, *, progress: Optional[Callable[[str], None]] = None) -> dict:
     流程：暂停触发器 → 清空 ``mm_chunk_search`` → 重写索引行 → FTS5
     ``rebuild`` 从 content table 重建整个倒排 → 恢复触发器。
 
-    直接 DELETE 旧 FTS 行只能清掉「有 search 行」的部分；如果 FTS 自身已有
-    孤儿 rowid（手工改库、旧版本中断），必须用 FTS5 ``rebuild`` 整表重建。
+    直接 DELETE 现有 FTS 行只能清掉「有 search 行」的部分；如果 FTS 自身已有
+    孤儿 rowid（手工改库、异常中断），必须用 FTS5 ``rebuild`` 整表重建。
     当前 SQLite 3.46 支持 ``INSERT INTO fts(fts) VALUES('rebuild')``；若该命令
     失败（索引损坏），回退到 drop/recreate FTS 表后再重建，不会静默成功。
     """
@@ -453,7 +453,7 @@ def status(conn) -> dict:
                 "failed_count": row[4],
                 "activated_at": row[5],
             }
-    except Exception:  # noqa: BLE001 - 旧库可能还没有台账表
+    except Exception:  # noqa: BLE001 - 数据库可能还没有台账表
         last = None
     return {
         "chunk_count": chunk_count,
@@ -493,7 +493,7 @@ def invalidate_cache(
     *,
     affects_global: bool = True,
 ) -> None:
-    """清统计缓存；语义与旧 BM25 缓存失效保持一致。
+    """清统计缓存；与检索缓存的失效口径一致。
 
     - ``None``：全清；
     - 给出课程集合：只清这些课程与全部知识点范围的可见集合缓存，全库范围
@@ -739,12 +739,12 @@ def fill_to(
     terms: Iterable[str],
     stats: ScopeStats,
 ) -> list[int]:
-    """补齐"一个查询词都不含"的文档，复刻 BM25Plus 的 delta 常数项行为。
+    """补齐"一个查询词都不含"的文档，保持 BM25Plus 的 delta 常数项行为。
 
-    BM25Plus 对每个 df>0 的查询词都给所有文档加 ``idf*delta``，所以旧实现
-    的 top-K 在匹配文档不足 K 条时，会用"零匹配但基础分相同"的文档按 chunk_id
-    补齐。FTS5 只返回匹配文档；这里按同一规则补齐，保证候选集合与旧实现一致。
-    若所有查询词的 df=0（整库没有这些词），基础分为 0，不补。
+    BM25Plus 对每个 df>0 的查询词都给所有文档加 ``idf*delta``，所以 top-K
+    在匹配文档不足 K 条时，会用"零匹配但基础分相同"的文档按 chunk_id 补齐。
+    FTS5 只返回匹配文档；这里按同一规则补齐。若所有查询词的 df=0
+    （整库没有这些词），基础分为 0，不补。
     """
     if len(chunk_ids) >= need:
         return chunk_ids
@@ -793,7 +793,7 @@ def score_documents(
     b: float = 0.75,
     delta: float = 1.0,
 ) -> dict[int, float]:
-    """复刻 rank_bm25==0.2.2 BM25Plus 的逐文档分数。
+    """按 BM25Plus 公式计算逐文档分数。
 
     公式（源码核对）::
 

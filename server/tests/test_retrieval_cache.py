@@ -1,7 +1,7 @@
 """FTS5 索引同步、scope 过滤与统计缓存失效的约定。
 
-旧实现把整片范围的 BM25 倒排常驻进程，并为此维护 16 份 scope 缓存；
-现在倒排在 SQLite FTS5 里，进程内只缓存可见 chunk id 与查询词统计。
+倒排在 SQLite FTS5 里，进程内只缓存可见 chunk id 与查询词统计，
+scope 只保存 chunk_id 到向量矩阵行号的视图。
 这里的用例钉住三件事：
 
 1. 内容写入/删除与 ``mm_chunk_search`` / FTS5 同事务同步；

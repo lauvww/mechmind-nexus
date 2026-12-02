@@ -61,7 +61,7 @@ def test_search_falls_back_to_bm25_when_no_vectors(session: Session, corpus: dic
     assert all(row.cosine_top1 == 0.0 for row in results)
 
 
-def test_has_evidence_legacy_rule_still_rejects_of_topic(session: Session, corpus: dict):
+def test_has_evidence_lexical_rule_still_rejects_off_topic(session: Session, corpus: dict):
     """降级路径仍能拒答库外问题（防幻觉红线不能因为降级而失守）。"""
     results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "量子纠缠的退相干时间是多少", top_k=5
     )
@@ -284,11 +284,8 @@ def test_hybrid_beats_bm25_on_paraphrase(session: Session, robot_corpus: dict):
     为什么不再断言"top1 一定换成讲义"：
     这个小语料只有 3 个分块，"试题列表"里「失效形式」出现了 5 次，BM25 的
     词频优势被极度放大（实测 raw 53.9 vs 讲义 39.2），任何融合权重下它都会
-    赢。缺陷 1 的真实复现需要接近生产规模的语料：在 26,448 块的主课程上实测
-    「齿轮的失效形式有哪些」的 top1 已从旧 BM25 的试题列表
-    （机械设计综合习题集）变为讲义（机械设计考点精讲 cos=0.900），
-    数字见 ``data/processed/embedding/_CALIBRATION.json``。
-    这里只断言与语料规模无关的性质。
+    赢。真实复现需要生产规模语料：在 21,523 块上实测「齿轮的失效形式有哪些」
+    的 top1 是讲义，不是试题列表。这里只断言与语料规模无关的性质。
     """
     _skip_without_model()
     course_uuid = robot_corpus["course"].course_uuid
@@ -363,16 +360,15 @@ def test_fused_scores_are_sorted(session: Session, robot_corpus: dict):
 
 
 def test_has_evidence_accepts_high_frequency_query(session: Session, robot_corpus: dict):
-    """「滚动轴承的失效形式」——旧判据 required rare_matched≥1 必然误拒的真实案例。
+    """「滚动轴承的失效形式」——纯词法判据 required rare_matched≥1 必然误拒的真实案例。
 
     6 个查询词（滚动/动轴/轴承/承的/的失/失效/效形/形式）全是高频词，
-    在生产语料里 df 远超 2%，旧规则因此判无依据。这里断言的核心是
+    在生产语料里 df 远超 2%，纯词法规则因此判无依据。这里断言的核心是
     **新的多信号判据不再依赖 rare_matched**：同样的候选，向量融合后必须能放行。
 
-    旧判据是否在这份 3 块小语料上也判 False 不作断言：小语料里 df 天然很低，
+    纯词法判据是否在这份 3 块小语料上也判 False 不作断言：小语料里 df 天然很低，
     "失效"这类词也会被算成稀有词（语料 2% 阈值上限是 2），与生产语料的
-    统计性质完全不同。旧判据的误拒已在生产库上用 30 条库内探针复现并修复，
-    数字见 ``_CALIBRATION.json``。
+    统计性质完全不同。纯词法判据的误拒已在生产库上用 30 条库内探针复现并修复。
     """
     _skip_without_model()
     results = retrieval.search(session, scope.for_course(robot_corpus["course"].course_uuid), "滚动轴承的失效形式", top_k=5

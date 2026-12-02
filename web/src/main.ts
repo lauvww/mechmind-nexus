@@ -20,13 +20,12 @@ for (const [name, component] of Object.entries(ElementPlusIconsVue)) {
 
 app.use(createPinia())
 
-// 401 统一处理：清 Pinia → 跳登录页（带 redirect，登录后回到原页）
+// 401 统一处理：清 Pinia → 跳登录页；登录后固定回课程页。
 window.addEventListener('mechmind:unauthorized', () => {
   const auth = useAuthStore()
   auth.logout()
-  const current = router.currentRoute.value
-  if (current.name !== 'login') {
-    router.replace({ name: 'login', query: { redirect: current.fullPath } })
+  if (router.currentRoute.value.name !== 'login') {
+    router.replace({ name: 'login' })
   }
 })
 

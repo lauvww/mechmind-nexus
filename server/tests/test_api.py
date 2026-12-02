@@ -1087,7 +1087,7 @@ def test_mastery_filters_by_course(client: TestClient, student_headers, course, 
 def test_media_delete_blocked_when_asset_references_it(
     client: TestClient, teacher_headers, course
 ):
-    """被 3D 资产引用的媒体不能删（旧实现删了记录，资产变成悬空 uuid）。"""
+    """被 3D 资产引用的媒体不能删（否则资产会变成悬空 uuid）。"""
     uploaded = client.post(
         "/api/media",
         files={"file": ("p.glb", b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00", "application/octet-stream")},

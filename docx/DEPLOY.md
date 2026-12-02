@@ -39,11 +39,9 @@ docker compose up -d --build                                # 改完代码重建
 docker compose run --rm --no-deps api python -m pytest -q    # 跑测试
 ```
 
-`rank-bm25` 已从生产依赖移除，只作为离线一致性基准的测试依赖
-（`server/requirements-test.txt`）。镜像默认不装它，`test_fts_index.py` 会
-`importorskip` 跳过基准用例；要跑完整 338 条测试，先在容器里
-`pip install -r server/requirements-test.txt`（运行时依赖按 `requirements.txt` 已装好），
-或直接用带测试依赖的开发镜像。
+`rank-bm25` 只在 `server/tests/test_fts_index.py` 里作为离线一致性基准使用，
+生产代码不导入；它与其他依赖一起装在 `server/requirements.txt` 中，
+完整测试无需额外安装步骤。
 
 更快的迭代用开发叠加文件——把 `server/app`、`server/tests`、`server/data` 挂进容器，改完
 不用重建，`--reload` 直接生效：
@@ -69,18 +67,8 @@ docker compose run --rm api python scripts/migrations/apply_light_migrations.py 
 docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 ```
 
-迁移的破坏性步骤与开关：
-
-- **v13 删除旧画像对话表 `mm_profile_message`**：执行即丢弃。脚本会先把非空表导出到
-  `$MECHMIND_MIGRATION_BACKUP_DIR`（默认 `/tmp/opencode/mm_migration_backups`）；需要保留
-  时加 `--keep-profile-messages` 跳过删除。
-- **v22 删除 `mm_content_block`**：表为空直接删；非空时必须显式加 `--purge-content-blocks`
-  才会导出并删除，否则迁移明确失败。
-- **v19 / v20 / v21**（`order_index`、课程 owner、`group_label`）都是幂等数据回填，可重复执行。
-- **pre-v7 旧库**：v11 建 `content_hash` 唯一索引前会先按正文回填哈希；若仍有重复，
-  先合并或删除重复正文再重跑。
-
-全新数据库无需此步：`create_all` 会按模型建表并创建用户名唯一索引。
+迁移按版本号递增执行；当前最新版本是 v24（FTS5 词法索引）。全新数据库无需此步：
+`create_all` 会按模型建表并创建用户名唯一索引。
 
 ## 4. 挂载、权限与内存
 
@@ -95,7 +83,7 @@ docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 - LLM 供应商 Key 的加密密钥来自 `settings.jwt_secret`，**优先级是显式
   `MECHMIND_JWT_SECRET` > `server/data/.jwt_secret`**：`.env` 里填了 JWT_SECRET 时，
   落盘文件根本不会被读。备份必须覆盖**实际生效的那个**；换了密钥，管理端已存的 Key 全部解不开。
-- 容器内存上限 3 GB（`compose.yaml`）：超限只杀容器，不会把宿主机拖死。
+- 容器内存上限 1.5 GB（`compose.yaml`）：超限只杀容器，不会把宿主机拖死。
 - 端口只绑 `127.0.0.1:8000`；公网入口交给 Nginx/Caddy 反代并终止 TLS，且
   `client_max_body_size` 要 ≥ 60m（媒体上传 50 MB 上限）。
 
@@ -153,7 +141,7 @@ docker compose run --rm api python scripts/migrations/apply_light_migrations.py
 若启动日志出现 `FTS5 检索索引不完整`，说明迁移/回填还没跑；此时检索会返回空结果，
 必须先执行迁移或 `fts rebuild`，不能带病上线。
 
-回滚 v24（旧版本代码不依赖 FTS5，删表即可；先备份数据库）：
+回滚 v24（删除 FTS5 对象即可；正文、知识点关联、向量表都不动；先备份数据库）：
 
 ```sql
 DROP TRIGGER IF EXISTS mm_chunk_search_ai;
@@ -207,8 +195,8 @@ docker compose run --rm api python scripts/ops/cli.py index-status
 FTS5 倒排约 **62 MB**（`dbstat`：data 61.6 MB + docsize/idx），`mm_chunk_search` 约
 **136 MB**；两者与主库同文件，备份 `mechmind.db` 即包含。进程内只保留可见 chunk id
 与查询词统计缓存（全局约 0.34 MB，5 个 scope 合计约 0.62 MB），向量矩阵全库只有一份
-33 MB，scope 只存行索引。旧实现的全库 rank-bm25 约 2.0 GB、按课程各一份最高约 2.5 GB，
-已移除；`mem_limit` 仍保留 3.5 GB 作为向量重建/异常余量，正常服务峰值约 0.6 GB。
+33 MB，scope 只存行索引。`mem_limit` 保留 1.5 GB 作为向量重建/异常余量，
+正常服务峰值约 0.6 GB。
 
 阈值（`services/knowledge/evidence.py` 的 `THRESHOLDS`）在当前语料上标定，**语料显著变化后
 必须重跑**。标定**只读数据库、只写一份校准 JSON**（不写向量表），但为了不误碰生产库，仍然

@@ -15,7 +15,7 @@ RUN npm run build
 # ---------- 2. 运行时 ----------
 FROM python:3.12-slim
 
-# 数值库线程固定 1：向量矩阵乘只有 9,844×384 这个量级，开满核全是同步开销
+# 数值库线程固定 1：向量矩阵乘只有 21,523×384 这个量级，开满核全是同步开销
 # （实测单次查询 1,143 ms CPU → 46 ms）。见 docx/DEPLOY.md「运行参数」。
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -27,7 +27,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # 依赖单独一层：只改业务代码时不会重装
-COPY server/requirements.txt server/requirements-test.txt server/
+COPY server/requirements.txt server/
 RUN pip install --no-cache-dir -r server/requirements.txt
 
 # 服务端代码 + 运维脚本（结构迁移、索引构建都要在容器里跑）

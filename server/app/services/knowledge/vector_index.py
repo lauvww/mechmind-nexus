@@ -1,21 +1,21 @@
 """机理智枢：分块向量索引（SQLite BLOB 存储 + 进程内 numpy 矩阵缓存）。
 
 存到哪里：``mm_chunk_vector`` 一行一个「内容 × 模型版本」，``vector_data`` 是
-384 维 float32 的原始字节（1,536 B/块，全库 29k 块约 45 MB）。既不用 JSON
+384 维 float32 的原始字节（1,536 B/块，全库 21,523 块约 33 MB）。既不用 JSON
 （膨胀 3~4 倍、解析慢），也不引入 ChromaDB/FAISS（技术红线：运行时依赖保持
 轻可移植）。
 
-怎么查：把一片范围内的向量一次性读进一个连续 ``np.ndarray`` 矩阵
-（``(n, 384)``），查询向量与矩阵做一次 ``@`` 即得全部余弦
-（向量已 L2 归一化，余弦=点积）。29k×384 的点积约 1 ms，比任何"逐条 Python
-循环"快两个数量级。
+怎么查：全库只保留一份连续 ``np.ndarray`` 矩阵（``(n, 384)``），查询向量与
+矩阵做一次 ``@`` 即得全部余弦（向量已 L2 归一化，余弦=点积）。
+21,523×384 的点积约 1 ms，比任何"逐条 Python 循环"快两个数量级。
 
 **按范围过滤**：分块本身没有课程字段，"这门课有哪些向量"必须经由
 ``mm_chunk_knowledge_point`` → ``mm_knowledge_point.course_id`` 得到。
-范围解析统一在 :mod:`app.services.knowledge.scope`，本模块只消费它的可见 chunk 集合。
+范围解析统一在 :mod:`app.services.knowledge.scope`，本模块只消费它的可见 chunk 集合；
+scope 只缓存 chunk_id 到矩阵行号的视图，不复制整份矩阵。
 
-缓存失效：与 :mod:`app.services.knowledge.retrieval` 的 BM25 缓存一致，用进程内版本号。
-写向量、删分块、重建索引都会 :func:`invalidate_cache`。
+缓存失效：与 :mod:`app.services.knowledge.cache` 统一控制；写向量、删分块、
+重建索引都会 :func:`invalidate_cache`。
 """
 
 from __future__ import annotations
@@ -311,7 +311,7 @@ def build_index(
         )
         if not chunk_ids:
             return report
-        # SQLite 变量上限 32766：全库 29k+ 块时分批，避免语料扩充后一次性 IN 失败
+        # SQLite 变量上限 32766：全库两万级块时分批，避免语料扩充后一次性 IN 失败
         for start in range(0, len(chunk_ids), 5000):
             part = stmt.where(
                 KnowledgeChunk.id.in_(chunk_ids[start : start + 5000])  # type: ignore[attr-defined]
@@ -416,7 +416,7 @@ def build_index(
         ]
         # 直接 executemany + INSERT OR REPLACE（唯一键 chunk+model+version）：
         # 用 ORM 的 merge() 会把每个 ChunkVector 挂进 identity map，
-        # 29k 块会让 session 常驻 800MB+（实测被 OOM kill 过），
+        # 全量 ORM 对象会让 session 常驻数百 MB（实测被 OOM kill 过），
         # 这里只写字节、不进 ORM 身份表。
         session.execute(
             ChunkVector.__table__.insert().prefix_with("OR REPLACE"), rows_to_write

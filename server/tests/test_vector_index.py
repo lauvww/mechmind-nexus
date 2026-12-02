@@ -177,7 +177,7 @@ def test_foreign_model_rows_are_ignored(session: Session, course):
     _seed(session, course)
     vector_index.build_index(session, course.course_uuid)
     # 必须把**全部**行改成别的模型名：只改一行时，剩下的行仍然属于当前模型，
-    # 矩阵里当然还应该有它们（旧版本只改第一行却断言 rows==0，是测试自身的错）。
+    # 矩阵里当然还应该有它们；只改一行不能断言 rows==0。
     for row in session.exec(select(ChunkVector)).all():
         row.model_name = "other/model"
         session.add(row)
@@ -211,7 +211,7 @@ def test_meta_rows_written(session: Session, course):
 
 
 def test_meta_signature_detects_same_length_edit(session: Session, course):
-    """正文长度不变但内容改了，指纹也必须变化（旧实现只看 sum(length)）。"""
+    """正文长度不变但内容改了，指纹也必须变化（只看 sum(length) 不够）。"""
     _needs_model()
     ids = _seed(session, course)
     vector_index.build_index(session, course.course_uuid)

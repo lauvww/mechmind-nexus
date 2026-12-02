@@ -45,8 +45,7 @@ def _ensure(
 def seed_categories(session: Session) -> int:
     """仅在空表时播种初始目录；已有目录是用户数据，不再回填。
 
-    旧实现每次启动都按名字补齐：用户删掉/改名一个默认目录，下次启动又
-    长回来，违背“目录是数据”的约定。
+    目录是数据：只在空表时播种，用户删掉/改名的目录不会在下次启动时长回来。
     """
     if session.exec(select(AssetCategory.id).limit(1)).first() is not None:
         return 0

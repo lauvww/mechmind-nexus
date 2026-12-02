@@ -33,7 +33,7 @@
 
 ## 技术红线
 
-- 运行时保持轻依赖：禁 ChromaDB / PyMuPDF / Open3D；检索用 BM25 + 本地 ONNX 向量。
+- 运行时保持轻依赖：禁 ChromaDB / PyMuPDF / Open3D；检索用 SQLite FTS5 + BM25Plus + 本地 ONNX 向量。
 - **教材上传只接受 Markdown / 纯文本**：PDF 离线转 Markdown 并清噪，前后端都拒绝 PDF 入库。
 - 不训练模型、不自研算法：LLM 只走 OpenAI 兼容 API（统一 Gateway）。
 - 3D 资产**只接受 GLB**。服务端不做 CAD 转换：STEP/IGES/STL 由教师在三维建模
@@ -53,7 +53,7 @@
 
 ## 证据分层（防幻觉）
 
-- 检索由 BM25 ∪ 向量确定性完成，LLM 只拿候选与来源。
+- 检索由 FTS5 + BM25Plus ∪ 向量确定性完成，LLM 只拿候选与来源。
 - 资源结构由代码生成，LLM 只写文字。
 - **学习助手不拒答**：检索不到就留空参考资料，由模型用通用知识回答并声明来源性质。
 - **资源生成必须有依据**：无依据返回 `refused` 不落库；内容带引用，证据冲突降置信。

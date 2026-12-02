@@ -110,7 +110,7 @@ router.beforeEach((to) => {
   // 同时看 token：computed 不会因 localStorage 变化而重算，
   // 只依赖 auth.isLoggedIn 会让"token 已失效但缓存里还有 user"通过守卫。
   if (!auth.isLoggedIn || !getToken()) {
-    return { name: 'login', query: { redirect: to.fullPath } }
+    return { name: 'login' }
   }
   if (to.meta.admin && !auth.isAdmin) {
     return { name: 'courses' }

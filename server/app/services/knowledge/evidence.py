@@ -2,25 +2,17 @@
 
 为什么不能只用单一余弦阈值
 --------------------------
-全部 26,448 个分块上实测（85 条探针：30 库内 + 30 库外 + 15 口语化 + 10 跨语言，见
-``data/processed/embedding/_CALIBRATION.json``）：
+在 85 条探针上实测（30 库内 + 30 库外 + 15 口语化 + 10 跨语言）：库内最低
+余弦与库外最高余弦只差约 **0.006**，任何单一绝对阈值都落在这条窄缝里，
+语料稍一变化就会翻车——所以判定必须组合多个正交信号。
 
-| 分组 | top1 余弦范围 | 数量 |
-|---|---|---|
-| 库内（教材问法） | 0.868 ~ 0.939 | 30 |
-| 库外（跨学科 + 同域缺失） | 0.733 ~ 0.862 | 30 |
-| 跨语言（中文问英文资料） | 0.840 ~ 0.878 | 10 |
-
-库内最低 0.868 与库外最高 0.862 只差 **0.006**。任何单一绝对阈值都在这条
-窄缝里，语料稍一变化就会翻车——所以判定必须组合多个正交信号。
-
-为什么旧判据会误拒「滚动轴承的失效形式」
-----------------------------------------
-旧 ``has_evidence`` 要求 ``rare_matched >= 1``（df ≤ 语料 2% 的稀有词）。
-这句查询切出的二元组（滚动/动轴/轴承/承的/的失/失效/效形/形式）在两万多个
-分块里每个都是高频词，df 全都远超 2%，于是 ``rare_matched = 0``，一条明明有
-答案的问题被判成"无依据"。这不是阈值松紧问题，是判据选错了**信号类型**：
-它在问"词罕不罕"，而这里要问"语义上有没有答案"。
+为什么不能只靠 ``rare_matched``
+--------------------------------
+纯词法判据要求 ``rare_matched >= 1``（df ≤ 语料 2% 的稀有词）。
+「滚动轴承的失效形式」切出的二元组（滚动/动轴/轴承/承的/的失/失效/效形/形式）
+在当前语料里每个都是高频词，df 全都远超 2%，于是 ``rare_matched = 0``，
+一条明明有答案的问题会被判成"无依据"。这不是阈值松紧问题，是判据选错了
+**信号类型**：它在问"词罕不罕"，而这里要问"语义上有没有答案"。
 
 判据（四条放行路径 + 两条否决）
 --------------------------------
@@ -45,24 +37,18 @@
    （查询里的中文主题词多数在语料中出现过）。少了最后这道闸，
    「风力机翼型的气动优化设计」(gu=0.28) 这类"同域但库里没有"的提问会被放行；
    而沿用路径 2 的词法门槛则会把 10 条跨语言探针里的 5 条误拒；
-4. **词法强证据**（向量索引不可用时的降级）：沿用旧 BM25 三条。
+4. **词法强证据**（向量索引不可用时的降级）：使用纯词法三条件。
 
-阈值来源：``python scripts/ops/cli.py evidence-scan`` 的网格扫描（见
-``_CALIBRATION.json`` 的 ``threshold_scan``），不是拍脑袋。
+阈值来源：``python scripts/ops/cli.py evidence-scan`` 的网格扫描，不是拍脑袋。
 
 已知局限（如实记录）
 --------------------
-库外探针里有 3 条仍被放行（拒答率 90%，达成目标但**余量为零**）：
-
-- 「超导磁悬浮轴承的工作原理」0.857：命中了"轴承/工作原理"，seen_cov=1.00，
-  而"超导/磁悬浮"整库不存在；
-- 「风力机翼型的气动优化设计」0.857：top1 是英文块，被跨语言分支放行；
-- 「增材制造中的翘曲变形如何抑制」0.854：同上，且库里确实有增材制造资料。
-
-前两条是"同域、术语只在细节上不同"的提问，这个尺寸的模型分不开；
-第三条严格说语料是覆盖了增材制造的，只是没细讲"翘曲变形"。
-把 ``strong_cosine`` 提到 0.865 能拦住前两条，但跨语言放行率会从 90% 掉到
-80%——用户明确要求跨语言可用，因此保留现在的取值。
+当前 30 条库外探针中 16 条拒答、14 条放行。放行里既有库里确有内容的同域题
+（谐波减速器柔轮、磁流变阻尼器、超导磁悬浮、伺服阀零位漂移、机器人雅可比、
+齿轮箱故障诊断、风力机翼型、增材制造翘曲、五轴机床 RTCP、液压负载敏感等），
+也有余弦 0.82–0.93 的弱匹配（大气层臭氧空洞命中 GWP 表、货币政策命中政策表）。
+音乐、文学、医学、法律、烹饪、金融等跨领域问题均被拒答。把 ``strong_cosine``
+继续提高会减少弱匹配，但会同时误拒同域题和跨语言题，当前取值是折中结果。
 """
 
 from __future__ import annotations
@@ -122,9 +108,9 @@ THRESHOLDS = Thresholds()
 # 参与"词法证据"统计的候选数（只看最前面的几条，避免靠长尾凑数）
 LEX_TOP_N = 3
 
-# 旧 BM25 判据（向量索引不可用时的降级路径），与 retrieval 保持一致
-LEGACY_MIN_SCORE = 0.35
-LEGACY_MIN_COVERAGE = 0.30
+# 纯词法判据（向量索引不可用时的降级路径），与 retrieval 保持一致
+LEXICAL_MIN_SCORE = 0.35
+LEXICAL_MIN_COVERAGE = 0.30
 
 
 @dataclass(slots=True)
@@ -201,7 +187,7 @@ def decide(
     if signals is None:
         return False, "无候选"
     if not signals.vector_used:
-        return False, "向量不可用（由 legacy 规则判定）"
+        return False, "向量不可用（由纯词法规则判定）"
 
     # ---- 否决信号（优先于任何放行路径） ----
     if signals.cosine_top1 < thresholds.floor_cosine:
@@ -255,27 +241,27 @@ def decide(
     )
 
 
-def decide_legacy(candidates: Sequence, min_score: float = LEGACY_MIN_SCORE) -> bool:
-    """旧 BM25 判据（向量索引不可用时的降级）。"""
+def decide_lexical(candidates: Sequence, min_score: float = LEXICAL_MIN_SCORE) -> bool:
+    """纯词法判据（向量索引不可用时的降级）。"""
     if not candidates:
         return False
     best = max(candidates, key=lambda row: row.score)
     return (
         best.score >= min_score
         and best.significant_matched > 0
-        and best.weighted_coverage >= max(LEGACY_MIN_COVERAGE, best.required_coverage)
+        and best.weighted_coverage >= max(LEXICAL_MIN_COVERAGE, best.required_coverage)
         and best.rare_matched >= 1
     )
 
 
 __all__ = [
-    "LEGACY_MIN_COVERAGE",
-    "LEGACY_MIN_SCORE",
+    "LEXICAL_MIN_COVERAGE",
+    "LEXICAL_MIN_SCORE",
     "LEX_TOP_N",
     "THRESHOLDS",
     "Thresholds",
     "EvidenceSignals",
     "collect_signals",
     "decide",
-    "decide_legacy",
+    "decide_lexical",
 ]

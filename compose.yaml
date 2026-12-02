@@ -20,9 +20,9 @@ services:
       - ./server/data:/app/server/data
       - ./models:/app/models
     # 实测（2026-12-01，FTS5 + 单份全库向量矩阵）：完整混合检索峰值约 0.57 GB。
-    # 3.5 GB 是留给向量全量重建/异常情况的余量，不是常态占用。超限只杀容器，
+    # 1.5 GB 是留给向量全量重建/异常情况的余量，不是常态占用。超限只杀容器，
     # 不拖垮宿主机。
-    mem_limit: 3.5g
+    mem_limit: 1.5g
     healthcheck:
       test:
         - CMD

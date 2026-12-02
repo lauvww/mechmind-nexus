@@ -15,7 +15,7 @@
 
 ## 为什么是它
 
-1. **中文跨语言**：语料含英文资料，学生用中文提问。这个模型在 52 种语言上有显式跨语言检索训练，中文问能命中英文段落（纯 BM25 下这批资料对中文提问等于不存在）。
+1. **中文跨语言**：语料含英文资料，学生用中文提问。这个模型在 52 种语言上有显式跨语言检索训练，中文问能命中英文段落（纯词法检索下这批资料对中文提问等于不存在）。
 2. **尺寸合适**：384 维 × 21,523 块 ≈ 33 MB 向量；运行时 RSS 约 400 MB。
 3. **Apache-2.0**：提交与分发无授权障碍。
 
@@ -61,4 +61,5 @@ docker compose run --rm api python scripts/ops/cli.py index-status
 `services/knowledge/embedding.py` 的 `encode()`：`no_padding()` + 按 token 长度分桶 +
 生产批大小 1。batch=1 反而更快（空载 20–30 块/秒，补齐 batch=16 约 5 块/秒），单条查询约 19 ms。
 
-线程数固定 8（`config.py` 的 `embedding_threads`）；16 线程 + batch=32 会被 OOM kill。若换成全精度 ONNX，这个限制要重新实测。
+服务进程线程数默认 1（`config.py` 的 `embedding_threads`）；批量建索引用
+`index-build --threads 8`。提高线程数或批大小会显著抬高峰值，容器内有 OOM 风险。

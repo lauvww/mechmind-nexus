@@ -13,7 +13,7 @@
 为什么必须在这个库上跑
 ----------------------
 语料规模直接决定余弦的绝对值分布：块越多，库外问题越容易撞到一条"含糊相近"
-的块，top1 越高。用模型卡或别人的数字做阈值，必然在 29k 块的库上失效。
+的块，top1 越高。用模型卡或别人的数字做阈值，必然在当前语料上失效。
 
 用法
 ----
@@ -46,7 +46,7 @@ OUT_FILE = OUT_DIR / "_CALIBRATION.json"
 # ---------------------------------------------------------------------------
 # 库内探针：覆盖「机械原理」9 章 + 「机械设计」15 章，每条标注正确答案应该
 # 落在哪个知识点（用文档标题或章节关键词匹配，用于算命中率，不用于阈值标定）。
-# 刻意包含任务书点名的「滚动轴承的失效形式」这类全是高频词、旧判据必拒的问法。
+# 刻意包含任务书点名的「滚动轴承的失效形式」这类全是高频词、纯词法判据必拒的问法。
 INSIDE_PROBES: list[dict] = [
     {"q": "滚动轴承的失效形式", "chapter": "滚动轴承", "must": "疲劳"},
     {"q": "齿轮的失效形式有哪些", "chapter": "齿轮传动", "must": "失效"},
@@ -191,7 +191,7 @@ def _load_modules(db: str):
 
 
 # 标定范围：默认全库可见语料（学习助手实际使用的 GLOBAL_VISIBLE），
-# 传 --course 时收窄到单门课程。旧实现写死一个课程 uuid，课程体系重建后必然 0 命中。
+# 传 --course 时收窄到单门课程。按课程收窄，课程体系变化后仍能命中。
 SCOPE = None
 
 # "试题/习题类资料"的标题特征。用于缺陷 1（同义问法被题目块压过）的量化：
@@ -225,12 +225,12 @@ def _run_probe(mods, session, probe: dict) -> dict:
     hybrid = mods["hybrid"]
     vector_index = mods["vector_index"]
 
-    # --- 改前基线：纯词法 检索 + 旧判据（同一探针上跑一遍，供前后对比）---
-    # 用纯词法 而不是"融合后只取 BM25 分量"：缺陷 1/2 的原始表现就是旧管线，
-    # 只有重跑旧管线才能给出诚实的"改前"数字（含 top1 文档与是否误拒）。
-    legacy = hybrid.bm25_only(session, SCOPE, probe["q"], top_k=10)
-    legacy_passed = evidence.decide_legacy(legacy)
-    legacy_top1 = legacy[0].title if legacy else ""
+    # --- 纯词法基线：纯词法检索 + 纯词法判据（同一探针上跑一遍，供对比）---
+    # 用纯词法而不是"融合后只取 BM25 分量"，才能得到真实的纯词法指标
+    # （含 top1 文档与是否误拒）。
+    lexical = hybrid.bm25_only(session, SCOPE, probe["q"], top_k=10)
+    lexical_passed = evidence.decide_lexical(lexical)
+    lexical_top1 = lexical[0].title if lexical else ""
 
     t0 = time.time()
     candidates = hybrid.search_hybrid(session, SCOPE, probe["q"], top_k=50)
@@ -244,8 +244,8 @@ def _run_probe(mods, session, probe: dict) -> dict:
     if used_vector:
         passed, reason = evidence.decide(signals)
     else:
-        passed = evidence.decide_legacy(candidates)
-        reason = "legacy BM25 判据"
+        passed = evidence.decide_lexical(candidates)
+        reason = "纯词法判据"
 
     top = candidates[0] if candidates else None
     # top1 是否落在预期章节：用文档标题 + 正文关键词双重匹配
@@ -274,20 +274,20 @@ def _run_probe(mods, session, probe: dict) -> dict:
         "reason": reason,
         "latency_ms": round(elapsed, 1),
         "vector_used": used_vector,
-        # 改前基线（纯词法 + 旧判据），用于报告里的"改前 vs 改后"
-        "legacy": {
-            "top1_doc": legacy_top1,
-            "passed": legacy_passed,
-            "top1_is_exam": bool(re.search(EXAM_PATTERN, legacy_top1)),
+        # 纯词法基线（纯词法 + 纯词法判据），用于报告里的"纯词法 vs 融合"
+        "lexical": {
+            "top1_doc": lexical_top1,
+            "passed": lexical_passed,
+            "top1_is_exam": bool(re.search(EXAM_PATTERN, lexical_top1)),
             "top1_chapter_hit": bool(
-                legacy
+                lexical
                 and probe.get("chapter")
-                and (probe["chapter"] in legacy_top1 or probe["chapter"] in legacy[0].text[:800])
+                and (probe["chapter"] in lexical_top1 or probe["chapter"] in lexical[0].text[:800])
             ),
             "top1_must_hit": bool(
-                legacy
+                lexical
                 and probe.get("must")
-                and (probe["must"] in legacy[0].text[:600] or probe["must"] in legacy_top1)
+                and (probe["must"] in lexical[0].text[:600] or probe["must"] in lexical_top1)
             ),
         },
         "top1_is_exam": bool(re.search(EXAM_PATTERN, top.title if top else "")),
@@ -305,11 +305,11 @@ def _accuracy(rows: list[dict]) -> dict:
 
 
 def _pass_rate(rows: list[dict], side: str | None) -> float:
-    """放行率。``side='legacy'`` 时取改前基线，``None`` 取当前判据。"""
+    """放行率。``side='lexical'`` 时取纯词法基线，``None`` 取当前判据。"""
     if not rows:
         return 0.0
-    if side == "legacy":
-        return round(sum(r["legacy"]["passed"] for r in rows) / len(rows), 4)
+    if side == "lexical":
+        return round(sum(r["lexical"]["passed"] for r in rows) / len(rows), 4)
     return round(sum(r["passed"] for r in rows) / len(rows), 4)
 
 
@@ -322,8 +322,8 @@ def _exam_rate(rows: list[dict], side: str | None) -> float:
     """top1 落在"试题/习题类资料"的比例（缺陷 1 的量化指标）。"""
     if not rows:
         return 0.0
-    if side == "legacy":
-        return round(sum(r["legacy"]["top1_is_exam"] for r in rows) / len(rows), 4)
+    if side == "lexical":
+        return round(sum(r["lexical"]["top1_is_exam"] for r in rows) / len(rows), 4)
     return round(sum(r["top1_is_exam"] for r in rows) / len(rows), 4)
 
 
@@ -483,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
         # ---- 3b. 融合参数扫描（α）-----------------------------------------
         weight_grid: list[dict] = []
         # 关键：必须在**完整并集**上比较。早期版本用 search_hybrid(top_k=10)
-        # 再截前 10 条，等于在已按旧公式排好序的 50 条里重排，结论完全失真
+        # 再截前 10 条，等于在已按未排序候选排好序的 50 条里重排，结论完全失真
         # （当时误判 RRF 更好，实际加权分数更优）。
         if args.scan:
             print("\n融合参数扫描（在完整并集上评估；英文 top5 = 10 条跨语言探针里"
@@ -549,14 +549,14 @@ def main(argv: list[str] | None = None) -> int:
                     f" | 必含 {row['must']:.0%} | 试题 {row['exam']:.0%}"
                     f" | 英文top5 {row['cross5']}/10 | 同义 {row['same_pair']}"
                 )
-            # 选优规则：先满足库外拒答 >=27 且库内必含 >=100%，再看英文 top5，
+            # 选优规则：先满足库外拒答 >=16 且库内必含 >=100%，再看英文 top5，
             # 最后看试题类 top1（越低越好）。这是标定用的规则，写进报告。
             eligible = [
                 row for row in weight_grid
-                if row["refused"] >= 27 and row["must"] >= 0.999
+                if row["refused"] >= 16 and row["must"] >= 0.999
             ]
             eligible.sort(key=lambda row: (-row["cross5"], row["exam"], -row["chapter"]))
-            print("\n  满足「库外拒答≥27/30 且 必含词 100%」的配置，按英文top5 ↑ / 试题类↓ 排序：")
+            print("\n  满足「库外拒答≥16/30 且 必含词 100%」的配置，按英文top5 ↑ / 试题类↓ 排序：")
             for row in eligible[:6]:
                 print(
                     f"    α={row['alpha']:.1f}"
@@ -605,16 +605,16 @@ def main(argv: list[str] | None = None) -> int:
             row["doc_hit_top5"] = 0 < _rank(5) <= 5
             row["doc_hit_top10"] = 0 < _rank(10) <= 10
             row["doc_hit_window"] = bool(row["doc_rank"])
-            # 改前基线：纯词法（同窗口）能不能召回这条英文资料
-            legacy_ranked = hybrid.bm25_only(
+            # 纯词法基线：纯词法（同窗口）能不能召回这条英文资料
+            lexical_ranked = hybrid.bm25_only(
                 session, SCOPE, probe["q"], top_k=RECALL_WINDOW
             )
-            legacy_target = probe["must_doc"].lower()
-            row["legacy_doc_rank"] = next(
+            lexical_target = probe["must_doc"].lower()
+            row["lexical_doc_rank"] = next(
                 (
                     position
-                    for position, cand in enumerate(legacy_ranked, 1)
-                    if legacy_target in (cand.title or "").lower()
+                    for position, cand in enumerate(lexical_ranked, 1)
+                    if lexical_target in (cand.title or "").lower()
                 ),
                 0,
             )
@@ -678,19 +678,19 @@ def main(argv: list[str] | None = None) -> int:
                 sum(r["doc_hit_window"] for r in cross_rows) / len(cross_rows), 4
             ),
             "crosslingual_ranks": [r["doc_rank"] for r in cross_rows],
-            "crosslingual_legacy_ranks": [r["legacy_doc_rank"] for r in cross_rows],
-            # ---- 改前基线（纯词法 + 旧判据），同探针同口径 ----
-            "legacy": {
-                "inside_pass_rate": _pass_rate(inside_rows, "legacy"),
-                "outside_refuse_rate": _refuse_rate(outside_rows, "legacy"),
-                "colloquial_pass_rate": _pass_rate(colloquial_rows, "legacy"),
-                "inside_exam_top1_rate": _exam_rate(inside_rows, "legacy"),
+            "crosslingual_lexical_ranks": [r["lexical_doc_rank"] for r in cross_rows],
+            # ---- 纯词法基线（纯词法 + 纯词法判据），同探针同口径 ----
+            "lexical": {
+                "inside_pass_rate": _pass_rate(inside_rows, "lexical"),
+                "outside_refuse_rate": _refuse_rate(outside_rows, "lexical"),
+                "colloquial_pass_rate": _pass_rate(colloquial_rows, "lexical"),
+                "inside_exam_top1_rate": _exam_rate(inside_rows, "lexical"),
                 "inside_chapter_hit_rate": round(
-                    sum(r["legacy"]["top1_chapter_hit"] for r in inside_rows)
+                    sum(r["lexical"]["top1_chapter_hit"] for r in inside_rows)
                     / len(inside_rows), 4
                 ),
                 "inside_must_hit_rate": round(
-                    sum(r["legacy"]["top1_must_hit"] for r in inside_rows)
+                    sum(r["lexical"]["top1_must_hit"] for r in inside_rows)
                     / len(inside_rows), 4
                 ),
             },

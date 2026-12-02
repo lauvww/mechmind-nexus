@@ -1,13 +1,12 @@
 <script setup lang="ts">
 /** 登录 / 注册页。 */
 import { reactive, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 const router = useRouter()
-const route = useRoute()
 
 const mode = ref<'login' | 'register'>('login')
 const form = reactive({ account: '', password: '', username: '' })
@@ -29,8 +28,8 @@ async function submit(): Promise<void> {
     return
   }
   ElMessage.success(mode.value === 'login' ? '登录成功' : '注册成功')
-  const redirect = (route.query.redirect as string) || '/courses'
-  router.push(redirect)
+  // 登录后固定进入课程页，不回到登录前的三维模型等全局页。
+  router.push({ name: 'courses' })
 }
 
 function switchMode(): void {

@@ -292,7 +292,7 @@ def list_assets(
         rows = [row for row in rows if row.status == "published"]
     elif user.role != UserRole.ADMIN:
         # 全局入口没有课程上下文：教师只能看到「已发布 + 自己上传的草稿」，
-        # 不能借此看到别的教师的草稿（旧实现把教师整体排除，刚建的草稿建完就消失）。
+        # 不能借此看到别的教师的草稿；教师本人上传的草稿必须保留在列表里。
         rows = [
             row
             for row in rows

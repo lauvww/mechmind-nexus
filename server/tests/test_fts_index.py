@@ -1,9 +1,8 @@
 """FTS5 召回 + BM25Plus 精确重排的离线一致性测试。
 
-核心断言：同一语料、同一 scope、同一 query 下，新 Scorer 与
-``rank_bm25==0.2.2`` 的 ``BM25Plus.get_scores`` 分数一致、排序一致。
-``rank_bm25`` 只作为测试基准依赖（``server/requirements-test.txt``），
-不进入生产运行时。
+核心断言：同一语料、同一 scope、同一 query 下，FTS5 候选 + BM25Plus 重排
+与 ``rank_bm25==0.2.2`` 的 ``BM25Plus.get_scores`` 分数一致、排序一致。
+``rank_bm25`` 只用于离线一致性基准，生产代码不导入。
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ def _visible_ids(session: Session, target) -> list[int]:
     return sorted(int(cid) for cid in (scope.visible_chunk_ids(session, target) or set()))
 
 
-def _old_scores(session: Session, target, query: str) -> dict[int, float]:
+def _baseline_scores(session: Session, target, query: str) -> dict[int, float]:
     bm25_module = pytest.importorskip("rank_bm25")
     ids = _visible_ids(session, target)
     contents = {
@@ -102,18 +101,18 @@ def scored_corpus(session: Session, course, point):
 )
 def test_scorer_matches_rank_bm25(session: Session, scored_corpus: dict, query: str):
     target = scope.for_course(scored_corpus["course"].course_uuid)
-    old = _old_scores(session, target, query)
+    baseline = _baseline_scores(session, target, query)
     new = _new_scores(session, target, query)
-    assert set(old) == set(new)
-    for chunk_id in old:
-        assert new[chunk_id] == pytest.approx(old[chunk_id], abs=1e-9), (
+    assert set(baseline) == set(new)
+    for chunk_id in baseline:
+        assert new[chunk_id] == pytest.approx(baseline[chunk_id], abs=1e-9), (
             chunk_id,
-            old[chunk_id],
+            baseline[chunk_id],
             new[chunk_id],
         )
-    old_order = sorted(old, key=lambda cid: (-old[cid], cid))
+    baseline_order = sorted(baseline, key=lambda cid: (-baseline[cid], cid))
     new_order = sorted(new, key=lambda cid: (-new[cid], cid))
-    assert new_order == old_order
+    assert new_order == baseline_order
 
 
 def test_scorer_preserves_scope_local_statistics(session: Session, scored_corpus: dict, other_course):
@@ -126,10 +125,10 @@ def test_scorer_preserves_scope_local_statistics(session: Session, scored_corpus
     )
     target = scope.for_course(scored_corpus["course"].course_uuid)
     query = "齿轮的失效形式"
-    old = _old_scores(session, target, query)
+    baseline = _baseline_scores(session, target, query)
     new = _new_scores(session, target, query)
-    for chunk_id in old:
-        assert new[chunk_id] == pytest.approx(old[chunk_id], abs=1e-9)
+    for chunk_id in baseline:
+        assert new[chunk_id] == pytest.approx(baseline[chunk_id], abs=1e-9)
     # 如果误用全局统计，df/avgdl 会变化，分数不可能全部一致
     global_stats = fts_index.scope_stats(session, scope.GLOBAL_VISIBLE, ["齿轮"])
     local_stats = fts_index.scope_stats(session, target, ["齿轮"])
@@ -140,18 +139,18 @@ def test_point_scope_matches_rank_bm25(session: Session, scored_corpus: dict):
     target = scope.for_points(
         scored_corpus["course"].course_uuid, [int(scored_corpus["second"].id)]
     )
-    old = _old_scores(session, target, "齿轮失效")
+    baseline = _baseline_scores(session, target, "齿轮失效")
     new = _new_scores(session, target, "齿轮失效")
-    for chunk_id in old:
-        assert new[chunk_id] == pytest.approx(old[chunk_id], abs=1e-9)
+    for chunk_id in baseline:
+        assert new[chunk_id] == pytest.approx(baseline[chunk_id], abs=1e-9)
 
 
-def test_candidate_recall_contains_old_top_k(session: Session, scored_corpus: dict):
-    """FTS5 候选必须覆盖旧 BM25 的 top-K（K 远小于候选上限时）。"""
+def test_candidate_recall_contains_baseline_top_k(session: Session, scored_corpus: dict):
+    """FTS5 候选必须覆盖离线基线的 top-K（K 远小于候选上限时）。"""
     target = scope.for_course(scored_corpus["course"].course_uuid)
     query = "齿轮的失效形式"
-    old = _old_scores(session, target, query)
-    old_top = sorted(old, key=lambda cid: (-old[cid], cid))[:5]
+    baseline = _baseline_scores(session, target, query)
+    baseline_top = sorted(baseline, key=lambda cid: (-baseline[cid], cid))[:5]
     terms = ["齿轮", "失效", "形式"]
     stats = fts_index.scope_stats(session, target, terms)
     candidates = fts_index.fill_to(
@@ -162,7 +161,7 @@ def test_candidate_recall_contains_old_top_k(session: Session, scored_corpus: di
         terms,
         stats,
     )
-    assert set(old_top) <= set(candidates)
+    assert set(baseline_top) <= set(candidates)
 
 
 SPECIAL_TERMS = ["C++", "M6×1", "45钢", "HRC", "Ra0.8", "α", "Δσ", "GB/T 3481-1997"]
@@ -198,7 +197,7 @@ def test_tokenize_fts_roundtrip_special_terms(session: Session, course, point):
                 ('"' + term.replace('"', '""') + '"', chunk_id),
             ).one()[0]
             assert int(hit) == 1, (sample, term)
-            # df 必须与旧 tokenize 的文档频率一致（不是 FTS 拆词后的词表值）
+            # df 必须与 tokenize 的文档频率一致（不是 FTS 拆词后的词表值）
             expected = 0
             for other in scope.visible_chunk_ids(session, target) or set():
                 other_content = session.connection().exec_driver_sql(
@@ -405,11 +404,11 @@ def test_api_update_resyncs_index(client, teacher_headers, course, point):
     ).json()
     assert chunk_id in {row["chunk_id"] for row in new_hit["citations"]}
 
-    old_hit = client.get(
+    before_hit = client.get(
         f"/api/v1/mechmind/knowledge/search?course_uuid={course.course_uuid}&q=谐波减速器",
         headers=teacher_headers,
     ).json()
-    assert chunk_id not in {row["chunk_id"] for row in old_hit["citations"]}
+    assert chunk_id not in {row["chunk_id"] for row in before_hit["citations"]}
 
 
 def test_api_delete_removes_index(client, teacher_headers, course, point):

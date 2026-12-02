@@ -141,7 +141,7 @@ def expand_point_ids(session: Session, kp_ids: Iterable[int]) -> set[int]:
     """把种子知识点扩展为"种子 + 相关/拓展知识点"。
 
     ``prerequisite`` 只表达学习顺序，不并入同主题检索范围——否则每一章都会
-    把相邻章拉进来，正是旧实现"跨章串味"的根因。
+    把相邻章拉进来，造成"跨章串味"。
     """
     seeds = {int(kp) for kp in kp_ids}
     expanded = set(seeds)

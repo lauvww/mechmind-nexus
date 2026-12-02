@@ -4,13 +4,12 @@
 本地向量索引不可用时逐级降级：远程 embedding 重排（若配了
 ``provider.embedding_model``）→ 纯词法检索。降级过程都有日志，不静默。
 
-词法检索的实现（2026-12-01 重构后）
-----------------------------------
+词法检索的实现
+--------------
 - **倒排**在 SQLite FTS5 磁盘索引里（``mm_chunk_search`` + ``mm_chunk_fts``），
-  不再把全库 token 与 ``BM25Plus`` 常驻进程内存；
-- **分数**仍由本模块的 :func:`app.services.knowledge.fts_index.score_documents`
-  按原 BM25Plus 公式精确计算：N / df / avgdl 全部按 ``RetrievalScope`` 局部统计，
-  与旧 ``_build_index`` 的口径一致；
+  不把全库 token 与 ``BM25Plus`` 常驻进程内存；
+- **分数**由 :func:`app.services.knowledge.fts_index.score_documents`
+  按 BM25Plus 公式精确计算：N / df / avgdl 全部按 ``RetrievalScope`` 局部统计；
 - FTS5 的 ``bm25()`` 只用于挑候选，绝不直接当业务分数传给 Hybrid/Evidence。
 
 为什么不用 jieba：
@@ -55,7 +54,7 @@ _WORD_RE = re.compile(r"[a-z0-9_]+")
 # CJK 统一表意文字（含扩展 A）与日文假名：按字符二元组切分
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
 # 希腊字母（含扩展区）：数学/力学符号，按单字符入索引。
-# 不能丢：旧实现只认 ASCII 与 CJK，``α``/``β`` 会直接消失。
+# 不能丢：只认 ASCII 与 CJK 时 ``α``/``β`` 会直接消失。
 _GREEK_RE = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]+")
 # 覆盖率统计用的切分器：中文段、希腊字母段与 ASCII 词段
 _CJK_OR_WORD_RE = re.compile(
@@ -354,8 +353,7 @@ def search(
 
     降级顺序（每一级都有日志，不静默）：
     1. 本地向量可用 → 两路融合；
-    2. 本地不可用但供应商配了 ``embedding_model`` → 旧的 ``_vector_rerank``
-       （远程 API 重排，保留为兼容路径）；
+    2. 本地不可用但供应商配了 ``embedding_model`` → 远程 API 向量重排；
     3. 都不行 → 纯词法检索（FTS5 召回 + BM25Plus 精确重排）。
 
     范围由调用场景决定，见 :mod:`app.services.knowledge.scope`：
@@ -370,7 +368,7 @@ def search(
     if not query_terms:
         return []
     # 纯数字查询（「3.14」「2024」）不构成可回答的问题：
-    # 旧逻辑会命中任意含该数字的分块并给出 coverage=1.0 的"有依据"。
+    # 否则会命中任意含该数字的分块并给出 coverage=1.0 的"有依据"。
     if is_numeric_query(content_units(query)):
         return []
 
@@ -459,8 +457,8 @@ def _search_bm25(
             query, chunk_set, stats.df, total_chunks
         )
         raw = scores.get(chunk_id, 0.0)
-        # BM25 分量用饱和函数：raw 分越高越接近 1，但**不再以"本池最高分"归一化**。
-        # 旧写法 `score/max_score` 让第一名恒为 1.0，综合分恒 ≥0.5，
+        # BM25 分量用饱和函数：raw 分越高越接近 1，但不以"本池最高分"归一化。
+        # 若用 `score/max_score`，第一名恒为 1.0、综合分恒 ≥0.5，
         # 0.35 的阈值在数学上不可能拦住任何候选。
         saturate = raw / (raw + 8.0) if raw > 0 else 0.0
         combined = BM25_WEIGHT * saturate + OVERLAP_WEIGHT * weighted
@@ -556,12 +554,11 @@ def has_evidence(candidates: list[Candidate], min_score: float = DEFAULT_MIN_SCO
     - **向量融合候选**（``cosine_top1 > 0``）→ 交给
       :func:`app.services.knowledge.evidence.decide`：强语义放行 / 中语义+词法佐证放行 /
       未登录词过多或语义过弱则拒。阈值由 85 条探针标定；
-    - **纯词法降级候选** → 沿用旧三条件。旧判据要求 ``rare_matched >= 1``，
-      这正是「滚动轴承的失效形式」被误拒的根因（6 个二元组全是高频词），
-      所以在有向量时必须换判据，而不是把旧判据留着当"次要条件"。
+    - **纯词法降级候选** → 使用纯词法三条件。``rare_matched >= 1`` 会把
+      「滚动轴承的失效形式」误拒（6 个二元组全是高频词），所以在有向量时
+      必须换判据，而不是把纯词法条件留着当"次要条件"。
 
-    为什么不能用单一余弦阈值：实测库内/库外的 top1 分布有重叠，
-    具体数字见 ``data/processed/embedding/_CALIBRATION.json``。
+    为什么不能用单一余弦阈值：实测库内/库外的 top1 分布有重叠。
     """
     if not candidates:
         return False
