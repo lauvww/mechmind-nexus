@@ -10,7 +10,7 @@ function pathStatusLabel(status: string): string {
  * 学习路径：生成、查看当前路径、逐步完成。
  *
  * 界面刻意展示"为什么这样排"（rationale）与每步的预计时长，
- * 让路径不是黑盒——这也是 A3 对"可解释"的隐性要求。
+ * 让路径不是黑盒，满足可解释性要求。
  */
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'

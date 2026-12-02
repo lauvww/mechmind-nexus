@@ -17,7 +17,7 @@ const DIMENSIONS = [
   { key: 'knowledge_base', label: '知识基础', hint: '已掌握的课程与先修内容' },
   { key: 'cognitive_style', label: '认知风格', hint: '视觉型 / 动手型 / 阅读型…' },
   { key: 'pace', label: '学习节奏', hint: '每周可投入时间与推进速度' },
-  { key: 'goal', label: '学习目标', hint: '竞赛 / 考证 / 课程通过…' },
+  { key: 'goal', label: '学习目标', hint: '课程通过 / 技能提升 / 项目实践…' },
   { key: 'weaknesses', label: '薄弱环节', hint: '需要额外支持的知识点' },
   { key: 'interests', label: '兴趣方向', hint: '愿意深入探索的主题' },
 ]
