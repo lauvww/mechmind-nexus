@@ -17,6 +17,10 @@ pub fn hash_password(password: &str) -> ApiResult<String> {
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
+    // Imported legacy accounts keep bcrypt ($2a/$2b/$2y) hashes; new hashes are Argon2.
+    if hash.starts_with("$2") {
+        return bcrypt::verify(password, hash).unwrap_or(false);
+    }
     PasswordHash::new(hash)
         .ok()
         .map(|parsed| {
