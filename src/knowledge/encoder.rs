@@ -26,18 +26,16 @@ use super::{EMBEDDING_DIM, MAX_TOKENS};
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
 /// Locate the ONNX Runtime dynamic library shipped alongside the binary.
-/// Order: explicit MECHMIND_ORT_LIB / ORT_DYLIB_PATH, then `../lib`,
-/// `./lib` and the executable directory. Falls back to the runtime default
-/// search path (LD_LIBRARY_PATH) when no explicit file is found.
+/// Order: explicit MECHMIND_ORT_LIB, then `../lib`, `./lib` and the executable
+/// directory. Falls back to the runtime default search path when no explicit
+/// file is found.
 pub(crate) fn ort_library_path() -> Option<PathBuf> {
-    for key in ["MECHMIND_ORT_LIB", "ORT_DYLIB_PATH"] {
-        if let Ok(value) = std::env::var(key) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                let path = PathBuf::from(trimmed);
-                if path.is_file() {
-                    return Some(path);
-                }
+    if let Ok(value) = std::env::var("MECHMIND_ORT_LIB") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_file() {
+                return Some(path);
             }
         }
     }

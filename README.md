@@ -122,8 +122,7 @@ cd web && npm ci && npm run build && cd ..
 # 构建三粒度索引（首次较慢）
 ./target/release/mechmind-backend index-build
 
-# 启动
-export MECHMIND_ORT_LIB=/path/to/libonnxruntime.so.1
+# 启动（ONNX Runtime 路径写在 .env 的 MECHMIND_ORT_LIB）
 ./target/release/mechmind-backend serve
 ```
 
@@ -158,7 +157,7 @@ sudo systemctl start mechmind-backend
 
 安装脚本只替换代码与配置资产，**不会覆盖 `data/` 和 `models/`**；升级时保留数据库、上传文件和模型。
 
-数据库、上传目录、模型目录、前端产物与 ONNX Runtime 路径全部放在环境文件（`.env` / `/etc/mechmind/mechmind.env`）中；systemd 单元只保留 `EnvironmentFile=` 与动态库加载路径 `LD_LIBRARY_PATH=`。服务默认只监听回环地址，由 Nginx/Caddy 终止 TLS。
+数据库、上传目录、模型目录、前端产物、ONNX Runtime 路径与全部 `MECHMIND_*` 配置都只放在环境文件（`.env` / `/etc/mechmind/mechmind.env`）中；systemd 单元只有 `EnvironmentFile=` 指向该文件，不再写任何 `Environment=`。服务默认只监听回环地址，由 Nginx/Caddy 终止 TLS。
 
 ## 项目结构
 

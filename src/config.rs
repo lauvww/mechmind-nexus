@@ -61,13 +61,9 @@ fn env_bool(key: &str, default: bool) -> bool {
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
-        if let Ok(env_file) = env::var("MECHMIND_ENV_FILE") {
-            if !env_file.trim().is_empty() {
-                let _ = dotenvy::from_filename(env_file);
-            }
-        } else {
-            let _ = dotenvy::dotenv();
-        }
+        // Values injected by the process environment (systemd EnvironmentFile) take
+        // precedence; a local `.env` in the working directory fills in the rest.
+        let _ = dotenvy::dotenv();
         let jwt_secret = env::var("MECHMIND_JWT_SECRET")
             .ok()
             .filter(|v| v.trim().len() >= 32)

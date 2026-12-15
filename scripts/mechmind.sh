@@ -1,17 +1,4 @@
 #!/usr/bin/env bash
-# MechMind Nexus unified build / release / install / local-service manager.
-#
-# Usage:
-#   scripts/mechmind.sh build [--release] [--skip-frontend]
-#   scripts/mechmind.sh release [--version V] [--onnxruntime-dir DIR] [--skip-frontend]
-#   scripts/mechmind.sh install [PACKAGE_DIR] [INSTALL_DIR]
-#   scripts/mechmind.sh start [--build] [--release]
-#   scripts/mechmind.sh stop
-#   scripts/mechmind.sh restart [--build] [--release]
-#   scripts/mechmind.sh status
-#   scripts/mechmind.sh logs
-#   scripts/mechmind.sh env
-#   scripts/mechmind.sh unit
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -49,7 +36,6 @@ Group=mechmind
 WorkingDirectory=/opt/mechmind-nexus
 # Secrets (JWT key, LLM API keys, admin bootstrap) come from this root-only file.
 EnvironmentFile=/etc/mechmind/mechmind.env
-Environment=MECHMIND_ENV_FILE=
 ExecStart=/opt/mechmind-nexus/bin/mechmind-backend serve
 Restart=on-failure
 RestartSec=5
@@ -64,8 +50,6 @@ MemoryHigh=1200M
 MemoryMax=1500M
 MemorySwapMax=0
 TasksMax=256
-# Inference concurrency/queue is bounded in-process:
-#   MECHMIND_INFERENCE_QUEUE_SIZE=32, MECHMIND_EMBEDDING_THREADS=1, MECHMIND_RERANKER_THREADS=1
 LimitNOFILE=4096
 
 # ---- Logging: stdout/stderr go to journald ----
@@ -86,9 +70,8 @@ RestrictSUIDSGID=true
 LockPersonality=true
 CapabilityBoundingSet=
 AmbientCapabilities=
-# Only the dynamic loader path stays in the unit (it is not an app setting).
-# All MECHMIND_* configuration, including data/model paths, comes from EnvironmentFile.
-Environment=LD_LIBRARY_PATH=/opt/mechmind-nexus/lib
+# All application configuration (including data/model paths and ONNX Runtime
+# library path) is supplied through the environment file above.
 
 [Install]
 WantedBy=multi-user.target
@@ -106,7 +89,7 @@ env_template() {
     -e "s|^MECHMIND_ASSETS_DIR=.*|MECHMIND_ASSETS_DIR=${dest}/assets3d|" \
     -e "s|^MECHMIND_WEB_DIR=.*|MECHMIND_WEB_DIR=${dest}/web/dist|" \
     -e "s|^MECHMIND_EMBEDDING_MODEL_DIR=.*|MECHMIND_EMBEDDING_MODEL_DIR=${dest}/models/granite-embedding-97m-multilingual-r2|" \
-    -e "s|^# MECHMIND_ORT_LIB=.*|MECHMIND_ORT_LIB=${dest}/lib/libonnxruntime.so.1|" \
+    -e "s|^MECHMIND_ORT_LIB=.*|MECHMIND_ORT_LIB=${dest}/lib/libonnxruntime.so.1|" \
     -e "s|^MECHMIND_RERANKER_MODEL_DIR=.*|MECHMIND_RERANKER_MODEL_DIR=${dest}/models/reranker-mmarco-mMiniLMv2-L12-H384|" \
     "$ROOT/.env.example"
 }
