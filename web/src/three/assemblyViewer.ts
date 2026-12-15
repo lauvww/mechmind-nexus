@@ -208,6 +208,10 @@ export class AssemblyViewer {
     emissive: THREE.Color
     intensity: number
   }> = []
+  /** 当前被高亮的节点集合（教学观察模式可多选重点零件） */
+  private sceneHighlightedNodes: string[] = []
+  /** 运动播放速度倍率（教学演示用，1 为原始速度） */
+  private motionSpeed = 1
 
   /** 用户拖动的目标值（0..1），每帧阻尼逼近 explodeCurrent。 */
   private explodeTarget = 0
@@ -758,6 +762,7 @@ export class AssemblyViewer {
     this.explodeCurrent = 0
     this.playing = false
     this.motionTime = 0
+    this.motionSpeed = 1
     this.assembled = 0
     this.primitiveBuild = null
     this.kinematicsNodes.clear()
@@ -2179,6 +2184,19 @@ export class AssemblyViewer {
     if (!playing) this.applyMotions() // 暂停时不是零角度，保留当前姿态
   }
 
+  /** 教学演示速度倍率（0.5 / 1 / 2...），只影响运动时间推进。 */
+  setMotionSpeed(multiplier: number): void {
+    if (!Number.isFinite(multiplier) || multiplier <= 0) return
+    this.motionSpeed = multiplier
+  }
+
+  /** 运动复位：暂停并把机构/演示回到初始姿态（不改变爆炸与视角）。 */
+  resetMotions(): void {
+    this.playing = false
+    this.motionTime = 0
+    this.applyMotions()
+  }
+
   private applyMotions(): void {
     if (!this.root) return
     this.root.updateMatrixWorld(true)
@@ -2354,45 +2372,69 @@ export class AssemblyViewer {
 
   highlight(name: string | null): void {
     this.clearHighlight()
-    if (!name || !this.root) {
-      this.sceneHighlighted = null
-      return
-    }
-    const node = this.root.getObjectByName(name)
-    if (!node) {
-      this.emit(`未找到节点「${name}」`, 'warn')
-      this.sceneHighlighted = null
-      return
-    }
-    if (node === this.root) {
-      // 命中 root 等于"点亮整机"，几乎总是传错了名字（空名 / 包装节点名）
-      this.emit(`高亮目标「${name}」是整个模型，已忽略`, 'warn')
-      this.sceneHighlighted = null
-      return
-    }
-    // 同一材质可能被同一零件的多个网格共用：只记一次原始 emissive，
-    // 否则第二次记下的是已经被改成高亮色的值，clearHighlight 还原不回去（实测残留蓝色）。
-    const touched = new Set<THREE.Material>()
-    node.traverse((child) => {
-      const mesh = child as THREE.Mesh
-      if (!mesh.isMesh || !mesh.material) return
-      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
-      for (const material of materials) {
-        const standard = material as THREE.MeshStandardMaterial
-        if (!standard.isMeshStandardMaterial || touched.has(standard)) continue
-        touched.add(standard)
-        this.highlightedMaterials.push({
-          material: standard,
-          emissive: standard.emissive.clone(),
-          intensity: standard.emissiveIntensity,
-        })
-        standard.emissive.copy(HIGHLIGHT_COLOR)
-        standard.emissiveIntensity = 0.55
-      }
-    })
-    this.sceneHighlighted = name
+    if (!name) return
+    const lit = this.applyHighlightNodes([name], true)
+    if (!lit.length) return
+    this.sceneHighlighted = lit[0]
+    this.sceneHighlightedNodes = lit
     const label = this.manifest?.nodes?.[name]?.label || name
     this.options.onSelection?.(name, label)
+  }
+
+  /**
+   * 教学观察模式：一次点亮多个重点零件，不改变模型原始 transform / 材质参数，
+   * 清除时按记录的原始 emissive 精确还原；不影响爆炸、装配与运动状态。
+   */
+  highlightMany(names: string[]): string[] {
+    this.clearHighlight()
+    const unique = [...new Set(names.filter((name) => typeof name === 'string' && name))]
+    if (!unique.length) return []
+    const lit = this.applyHighlightNodes(unique, false)
+    this.sceneHighlighted = lit[0] ?? null
+    this.sceneHighlightedNodes = lit
+    return lit
+  }
+
+  /** 当前被高亮（含教学多节点）的全部节点名。 */
+  highlightedNodes(): string[] {
+    return [...this.sceneHighlightedNodes]
+  }
+
+  /** 统一高亮实现：多节点共享同一材质时只记一次原始 emissive。 */
+  private applyHighlightNodes(names: string[], warnMissing: boolean): string[] {
+    if (!this.root) return []
+    const touched = new Set<THREE.Material>()
+    const lit: string[] = []
+    for (const name of names) {
+      const node: THREE.Object3D | undefined = this.root.getObjectByName(name)
+      if (!node) {
+        if (warnMissing) this.emit(`未找到节点「${name}」`, 'warn')
+        continue
+      }
+      if (node === this.root) {
+        if (warnMissing) this.emit(`高亮目标「${name}」是整个模型，已忽略`, 'warn')
+        continue
+      }
+      node.traverse((child: THREE.Object3D) => {
+        const mesh = child as THREE.Mesh
+        if (!mesh.isMesh || !mesh.material) return
+        const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+        for (const material of materials) {
+          const standard = material as THREE.MeshStandardMaterial
+          if (!standard.isMeshStandardMaterial || touched.has(standard)) continue
+          touched.add(standard)
+          this.highlightedMaterials.push({
+            material: standard,
+            emissive: standard.emissive.clone(),
+            intensity: standard.emissiveIntensity,
+          })
+          standard.emissive.copy(HIGHLIGHT_COLOR)
+          standard.emissiveIntensity = 0.55
+        }
+      })
+      lit.push(name)
+    }
+    return lit
   }
 
   /**
@@ -2433,6 +2475,7 @@ export class AssemblyViewer {
     }
     this.highlightedMaterials = []
     this.sceneHighlighted = null
+    this.sceneHighlightedNodes = []
   }
 
   get highlightedNode(): string | null {
@@ -2458,7 +2501,7 @@ export class AssemblyViewer {
 
     // 2) 运动时间推进
     if (this.playing) {
-      this.motionTime += delta
+      this.motionTime += delta * this.motionSpeed
       this.applyMotions()
     }
 

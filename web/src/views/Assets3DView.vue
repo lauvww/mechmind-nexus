@@ -8,17 +8,20 @@
  * - 模型预览：选一个本地 GLB 先看效果，不需要先入库
  */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { useAuthStore } from '@/stores/auth'
 import { useCourseStore } from '@/stores/course'
 import Asset3DViewer from '@/components/Asset3DViewer.vue'
 import AssemblyManifestEditor from '@/components/AssemblyManifestEditor.vue'
+import AssetTeachingLinksDialog from '@/components/teaching-resources/AssetTeachingLinksDialog.vue'
 import { mediaUrl } from '@/utils/media'
 import type { Asset3D, AssetCategory, Hotspot } from '@/api/types'
 
 const auth = useAuthStore()
 const store = useCourseStore()
+const router = useRouter()
 
 /**
  * 只有侧边栏全局入口（``/assets``），没有课程上下文：
@@ -160,13 +163,11 @@ const form = reactive({
   category_id: null as number | null,
   course_uuid: '',
   glb_path: '',
-  kp_id: null as number | null,
   status: 'draft',
   manifest: {} as Record<string, unknown>,
   hotspots: [] as Hotspot[],
 })
 
-const points = computed(() => store.current?.knowledge_points ?? [])
 // 只列当前教师能编辑的课程；全局资源（不选课程）也是合法归属。
 const courseOptions = computed(() => store.courses.filter((course) => auth.canEditCourse(course)))
 
@@ -289,7 +290,7 @@ async function openCreate(): Promise<void> {
       const first = store.courses[0]
       if (first) await store.loadCourse(first.course_uuid)
     } catch {
-      // 拉不到课程就让它空着：kp_id 非必填，保存时后端允许 course_uuid 为空
+      // 拉不到课程就让它空着：course_uuid 非必填，保存时后端允许为空
     }
   }
   editingId.value = null
@@ -302,7 +303,6 @@ async function openCreate(): Promise<void> {
     : (courseOptions.value[0]?.course_uuid ?? '')
   if (form.course_uuid) await store.loadCourse(form.course_uuid)
   form.glb_path = ''
-  form.kp_id = null
   form.status = 'draft'
   form.manifest = {
     nodes: {},
@@ -324,7 +324,6 @@ function openEdit(asset: Asset3D): void {
   form.category_id = asset.category_id
   form.course_uuid = asset.course_uuid ?? ''
   form.glb_path = asset.glb_path
-  form.kp_id = asset.kp_id
   form.status = asset.status
   form.manifest = JSON.parse(JSON.stringify(asset.manifest ?? {})) as Record<string, unknown>
   form.hotspots = JSON.parse(JSON.stringify(asset.hotspots ?? [])) as Array<Record<string, unknown>>
@@ -378,22 +377,30 @@ async function save(): Promise<void> {
   saving.value = true
   try {
     if (editingId.value) {
-      await mech.updateAsset(editingId.value, {
+      const updated = await mech.updateAsset(editingId.value, {
         name: form.name,
         category_id: form.category_id,
         glb_path: form.glb_path,
-        kp_id: form.kp_id,
         status: form.status,
         manifest: form.manifest,
         hotspots: form.hotspots,
       })
+      const warnings = updated.teaching_warnings ?? []
+      if (warnings.length) {
+        const removed = warnings.reduce(
+          (sum, row) => sum + row.removed_focus_nodes.length + row.removed_node_notes.length,
+          0,
+        )
+        ElMessage.warning(
+          `模型已保存；Manifest 删除的节点已从 ${warnings.length} 个知识点教学关联中清理（${removed} 处重点引用），请到课程维护复核。`,
+        )
+      }
     } else {
       await mech.createAsset({
         course_uuid: form.course_uuid,
         name: form.name,
         category_id: form.category_id,
         glb_path: form.glb_path,
-        kp_id: form.kp_id,
         status: form.status,
         manifest: form.manifest,
         hotspots: form.hotspots,
@@ -429,6 +436,17 @@ async function remove(asset: Asset3D): Promise<void> {
   } catch {
     // 失败原因由 http 拦截器统一提示。
   }
+}
+
+const linksOpen = ref(false)
+
+function onManageTeachingLink(payload: { courseUuid: string; knowledgePointId: number }): void {
+  linksOpen.value = false
+  router.push({
+    name: 'course-manage',
+    params: { courseUuid: payload.courseUuid },
+    query: { kp_id: String(payload.knowledgePointId) },
+  })
 }
 
 // 切换资源时清空热点名与节点缓存，避免上一个模型的节点名挂到新模型下
@@ -470,6 +488,7 @@ watch(
               <el-button v-if="auth.isTeacher" size="small" type="primary" @click="openCreate()">
                 新增三维模型
               </el-button>
+              <el-button v-if="active" size="small" @click="linksOpen = true">教学关联</el-button>
               <el-button v-if="active.can_edit" size="small" @click="startEditActive">编辑配置</el-button>
               <el-button v-if="active.can_edit" size="small" type="danger" plain @click="remove(active)">
                 删除
@@ -567,7 +586,7 @@ watch(
               placeholder="不关联课程（全局资源）"
               style="width: 100%"
               :disabled="Boolean(editingId)"
-              @change="async (value: string) => { form.kp_id = null; if (value) await store.loadCourse(value) }"
+              @change="async (value: string) => { if (value) await store.loadCourse(value) }"
             >
               <el-option
                 v-for="course in courseOptions"
@@ -577,15 +596,10 @@ watch(
               />
             </el-select>
           </el-form-item>
-          <el-form-item label="关联知识点">
-            <el-select v-model="form.kp_id" clearable placeholder="可选" style="width: 100%">
-              <el-option
-                v-for="point in points"
-                :key="point.id"
-                :label="point.code === 'ROOT' ? '课程总览' : `${point.code} ${point.title}`"
-                :value="point.id"
-              />
-            </el-select>
+          <el-form-item label="教学关联">
+            <div class="link-hint mm-muted">
+              知识点关联在「课程维护 → 知识点 → 三维资源」中配置；同一模型可关联多个课程/知识点。
+            </div>
           </el-form-item>
           <el-form-item label="状态">
             <el-select v-model="form.status" style="width: 100%">
@@ -654,7 +668,13 @@ watch(
         :height="520"
       />
     </el-dialog>
-  
+
+    <AssetTeachingLinksDialog
+      v-model="linksOpen"
+      :asset-id="active?.id ?? null"
+      :asset-name="active?.name"
+      @manage="onManageTeachingLink"
+    />
   </div>
 
 </template>
@@ -746,6 +766,12 @@ watch(
 .tip {
   font-size: 12px;
   margin-top: 4px;
+}
+
+.link-hint {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--mm-muted, #64748b);
 }
 
 .mono-input :deep(input) {

@@ -245,6 +245,8 @@ def _is_public_asset(session: Session, media_uuid: str) -> bool:
             Asset3D.status == "published",
         )
     ).all()
+    from app.models import KnowledgePoint, KnowledgePointAsset3D
+
     for row in rows:
         if not row.course_uuid:
             return True
@@ -252,6 +254,20 @@ def _is_public_asset(session: Session, media_uuid: str) -> bool:
             select(Course).where(Course.course_uuid == row.course_uuid)
         ).first()
         if course is not None and course.status == CourseStatus.PUBLISHED:
+            return True
+        # 跨课程复用：模型通过已发布课程中的已发布知识点关联对学生可见
+        linked = session.exec(
+            select(KnowledgePointAsset3D.id)
+            .join(KnowledgePoint, KnowledgePoint.id == KnowledgePointAsset3D.knowledge_point_id)
+            .join(Course, Course.id == KnowledgePoint.course_id)
+            .where(
+                KnowledgePointAsset3D.asset_id == row.id,
+                KnowledgePoint.status == "published",
+                Course.status == CourseStatus.PUBLISHED,
+            )
+            .limit(1)
+        ).first()
+        if linked is not None:
             return True
     return False
 

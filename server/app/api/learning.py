@@ -32,7 +32,6 @@ from app.core.security import get_current_user
 from app.core.time import iso_utc
 from app.db import get_session
 from app.models import (
-    Asset3D,
     ChunkKnowledgePoint,
     Course,
     KnowledgeChunk,
@@ -639,25 +638,6 @@ def chapter_detail(
         for row in resources
     ]
 
-    # 三维演示：只有关联了资产才给，前端据此决定是否渲染查看器
-    assets = [
-        {
-            "id": row.id,
-            "name": row.name,
-            "glb_path": row.glb_path,
-            "manifest": row.manifest or {},
-            "hotspots": row.hotspots or [],
-        }
-        for row in session.exec(
-            select(Asset3D).where(
-                Asset3D.course_uuid == course.course_uuid,
-                # 包含课程级（kp_id 为空）和本章级（等于当前知识点）
-                or_(Asset3D.kp_id == knowledge_point_id, Asset3D.kp_id.is_(None)),
-                Asset3D.status == "published",
-            )
-        ).all()
-    ]
-
     # 章节练习：按知识点 id 筛选，不混入其它课程/章节的测验
     quizzes = [
         {
@@ -700,7 +680,6 @@ def chapter_detail(
         "section_labels": SECTION_LABELS,
         "section_order": list(SECTION_ORDER),
         "resources": chapter_resources,
-        "assets3d": assets,
         "quizzes": quizzes,
         "prerequisites": _prerequisites_of(session, knowledge_point_id, user, progress_map),
         "neighbors": {"previous": neighbor(previous_point), "next": neighbor(next_point)},

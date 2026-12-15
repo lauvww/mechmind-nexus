@@ -26,7 +26,15 @@ from sqlmodel import Session, select  # noqa: E402
 
 from app.config import settings  # noqa: E402
 from app.db import engine  # noqa: E402
-from app.models import Asset3D, AssetCategory, Course, KnowledgePoint, MediaFile, User  # noqa: E402
+from app.models import (  # noqa: E402
+    Asset3D,
+    AssetCategory,
+    Course,
+    KnowledgePoint,
+    KnowledgePointAsset3D,
+    MediaFile,
+    User,
+)
 from app.models.user import UserRole  # noqa: E402
 
 
@@ -104,17 +112,39 @@ def main() -> int:
         created = skipped = failed = 0
         for entry in seed:
             name = entry["name"]
-            if session.exec(select(Asset3D).where(Asset3D.name == name)).first():
-                skipped += 1
-                continue
+            existing = session.exec(select(Asset3D).where(Asset3D.name == name)).first()
             try:
+                course_uuid, kp_id, category_id = resolve_ids(session, entry)
+                if existing is not None:
+                    # 已有资产不覆盖；若 seed 指定的知识点关联缺失，幂等补关联
+                    if kp_id is not None and apply:
+                        linked = session.exec(
+                            select(KnowledgePointAsset3D).where(
+                                KnowledgePointAsset3D.knowledge_point_id == kp_id,
+                                KnowledgePointAsset3D.asset_id == existing.id,
+                            )
+                        ).first()
+                        if linked is None:
+                            session.add(
+                                KnowledgePointAsset3D(
+                                    knowledge_point_id=kp_id,
+                                    asset_id=int(existing.id),
+                                    display_role="supplementary",
+                                    focus_nodes=[],
+                                    node_notes={},
+                                    learning_note="",
+                                    display_order=10,
+                                    created_by=uploader_id,
+                                )
+                            )
+                            session.commit()
+                    skipped += 1
+                    continue
                 manifest_path = PROJ / "assets3d/manifests" / f"{name}.json"
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                course_uuid, kp_id, category_id = resolve_ids(session, entry)
                 media = ensure_media(session, entry.get("glb") or "", uploader_id) if apply else None
                 asset = Asset3D(
                     course_uuid=course_uuid,
-                    kp_id=kp_id,
                     category_id=category_id,
                     name=name,
                     glb_path=media.media_uuid if media else "",
@@ -124,8 +154,24 @@ def main() -> int:
                     owner_id=uploader_id,
                 )
                 session.add(asset)
+                session.flush()
+                if kp_id is not None:
+                    session.add(
+                        KnowledgePointAsset3D(
+                            knowledge_point_id=kp_id,
+                            asset_id=int(asset.id),
+                            display_role="supplementary",
+                            focus_nodes=[],
+                            node_notes={},
+                            learning_note="",
+                            display_order=10,
+                            created_by=uploader_id,
+                        )
+                    )
                 if apply:
                     session.commit()
+                else:
+                    session.rollback()
                 created += 1
                 print(f"{'导入' if apply else '将导入'}：{name}")
             except Exception as exc:  # noqa: BLE001
