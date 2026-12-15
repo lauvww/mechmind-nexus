@@ -270,24 +270,18 @@ class MasteryRecord(SQLModel, table=True):
 
 
 class Asset3D(SQLModel, table=True):
-    """3D 教学模型资源：``manifest`` 存模型清单/材质信息，``hotspots`` 存热点标注。"""
+    """3D 教学模型资源。
+
+    ``manifest`` 存模型清单/材质信息，``hotspots`` 存热点标注。
+    知识点使用关系统一由 ``mm_knowledge_point_asset3d`` 表达（多对多），
+    本表不再保存单知识点归属；``course_uuid`` 仅表示资产所属/维护课程。
+    """
 
     __tablename__ = "mm_asset3d"
-    __table_args__ = (
-        Index("ix_mm_asset3d_course", "course_uuid"),
-        Index("ix_mm_asset3d_kp", "kp_id"),
-    )
+    __table_args__ = (Index("ix_mm_asset3d_course", "course_uuid"),)
 
     id: Optional[int] = Field(default=None, primary_key=True)
     course_uuid: Optional[str] = Field(default=None, max_length=64)
-    kp_id: Optional[int] = Field(
-        default=None,
-        sa_column=Column(
-            Integer,
-            ForeignKey("mm_knowledge_point.id", ondelete="SET NULL"),
-            nullable=True,
-        ),
-    )
     # 上传者。教师只能改自己上传的模型；管理员不受限。NULL = 建库时导入的历史数据。
     owner_id: Optional[int] = Field(
         default=None,

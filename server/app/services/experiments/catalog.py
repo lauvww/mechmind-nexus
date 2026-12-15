@@ -78,15 +78,25 @@ def set_experiment_kps(session: Session, exp: Experiment, kp_ids: list[int]) -> 
             )
         ).all()
     )
+    by_kp = {int(row.knowledge_point_id): row for row in existing}
+    keep = set(kp_ids)
     for row in existing:
-        session.delete(row)
+        if int(row.knowledge_point_id) not in keep:
+            session.delete(row)
     session.flush()
     for index, kp_id in enumerate(kp_ids):
+        row = by_kp.get(kp_id)
+        if row is not None:
+            row.is_primary = index == 0
+            session.add(row)
+            continue
         session.add(
             ExperimentKnowledgePoint(
                 experiment_id=int(exp.id or 0),
                 knowledge_point_id=kp_id,
                 is_primary=index == 0,
+                display_order=(index + 1) * 10,
+                learning_note="",
             )
         )
 

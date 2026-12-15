@@ -25,6 +25,7 @@ from app.api import (
     resources,
     runs,
     teaching,
+    teaching_resources,
 )
 from app.core.security import get_current_user
 
@@ -50,6 +51,7 @@ for module in (
     cohorts,
     offerings,
     teaching,
+    teaching_resources,
 ):
     mechmind_router.include_router(module.router)
 

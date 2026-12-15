@@ -93,6 +93,9 @@ class ExperimentKnowledgePoint(SQLModel, table=True):
         )
     )
     is_primary: bool = Field(default=False)
+    # 该实验在知识点下的展示顺序（越小越靠前）与教学说明
+    display_order: int = Field(default=0)
+    learning_note: str = Field(default="", sa_column=Column(Text, nullable=False))
 
 
 class ExperimentAttempt(SQLModel, table=True):

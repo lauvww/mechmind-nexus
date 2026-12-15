@@ -16,6 +16,7 @@ import * as mech from '@/api/mechmind'
 import { useAuthStore } from '@/stores/auth'
 import { useCourseStore } from '@/stores/course'
 import MarkdownView from '@/components/MarkdownView.vue'
+import TeachingResourceManager from '@/components/teaching-resources/TeachingResourceManager.vue'
 import type { KnowledgePoint, KnowledgeChunk } from '@/api/types'
 
 const auth = useAuthStore()
@@ -52,6 +53,10 @@ const linkPoint = ref<KnowledgePoint | null>(null)
 const linkChunks = ref<KnowledgeChunk[]>([])
 const linkLoading = ref(false)
 
+/** 知识点三维教学资源关联管理 */
+const resourceDialog = ref(false)
+const resourcePoint = ref<KnowledgePoint | null>(null)
+
 const courseStatusLabel = computed(() => {
   const status = detail.value?.course.status
   if (status === 'published') return '已发布'
@@ -74,6 +79,11 @@ async function load(): Promise<void> {
     const current = await store.loadCourse(courseUuid.value, true)
     courseForm.name = current.course.name
     courseForm.description = current.course.description ?? ''
+    const queryKp = Number(route.query.kp_id)
+    if (Number.isFinite(queryKp) && queryKp > 0 && canEdit.value) {
+      const matched = (current.knowledge_points ?? []).find((row) => row.id === queryKp)
+      if (matched) openTeachingResources(matched)
+    }
   } catch (error) {
     loadError.value = error instanceof Error ? error.message : '课程维护内容加载失败'
   } finally {
@@ -191,6 +201,12 @@ async function removePoint(point: KnowledgePoint): Promise<void> {
   await api.deleteKnowledgePoint(point.id)
   ElMessage.success('已删除')
   await load()
+}
+
+/** 维护某知识点关联的三维教学资源（关联表多对多，不改模型）。 */
+function openTeachingResources(point: KnowledgePoint): void {
+  resourcePoint.value = point
+  resourceDialog.value = true
 }
 
 /** 查看某知识点关联的核心/辅助资料（只读，不改关联）。 */
@@ -368,9 +384,10 @@ function goResources(): void {
           <el-table-column label="知识内容" width="100">
             <template #default="{ row }">{{ row.chunk_count ?? 0 }} 条</template>
           </el-table-column>
-          <el-table-column label="操作" width="180">
+          <el-table-column label="操作" width="280">
             <template #default="{ row }">
               <el-button text size="small" @click="openLinks(row)">关联资料</el-button>
+              <el-button text size="small" type="primary" @click="openTeachingResources(row)">三维资源</el-button>
               <template v-if="canEdit">
                 <el-button text size="small" @click="openEditPoint(row)">编辑</el-button>
                 <el-button text size="small" type="danger" @click="removePoint(row)">删除</el-button>
@@ -444,6 +461,12 @@ function goResources(): void {
         </div>
       </div>
     </el-dialog>
+
+    <TeachingResourceManager
+      v-model="resourceDialog"
+      :kp-id="resourcePoint?.id ?? 0"
+      :kp-title="resourcePoint?.title"
+    />
   </div>
 </template>
 

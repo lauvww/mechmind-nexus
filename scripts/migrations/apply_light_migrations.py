@@ -102,6 +102,7 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     24: ("FTS5 检索索引（mm_chunk_search / mm_chunk_fts）", []),
     25: ("班级教学工作台、教学任务与错题本表", []),
     26: ("虚拟实验中心：实验定义、知识点关联、学生实验记录与教学任务关联", []),
+    27: ("知识点三维教学资源关联表 mm_knowledge_point_asset3d（旧单归属 kp_id 幂等回填）", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -978,6 +979,155 @@ def _apply_experiment_tables_migration(conn, version: int, name: str) -> list[st
     return changed
 
 
+def _apply_teaching_resources_migration(conn, version: int, name: str) -> list[str]:
+    """v27：建立知识点 ↔ 三维资产多对多关联，并幂等回填旧单归属 kp_id。
+
+    - 旧 ``mm_asset3d.kp_id`` 中仍存在且指向真实知识点的关联，按资产 id 顺序
+      迁入新表：每个知识点第一条作为 primary，其余 supplementary，display_order
+      按 10 递增；已存在的 (kp_id, asset_id) 跳过，不重复插入；
+    - 资产分类、所有者、发布状态、GLB 路径、Manifest 均不改动；
+    - 回填后删除废弃列 ``mm_asset3d.kp_id`` 及其索引，避免两套关系来源并存；
+    - 虚拟实验关联表不在本迁移创建（实验模块并行接入后再统一编号）。
+    """
+    changed: list[str] = []
+    if _table_columns(conn, "mm_knowledge_point") is None or _table_columns(conn, "mm_asset3d") is None:
+        raise RuntimeError("缺少 mm_knowledge_point / mm_asset3d，请先启动应用完成建表再迁移")
+    conn.exec_driver_sql(
+        """
+        CREATE TABLE IF NOT EXISTS mm_knowledge_point_asset3d (
+            id INTEGER NOT NULL PRIMARY KEY,
+            knowledge_point_id INTEGER NOT NULL REFERENCES mm_knowledge_point (id) ON DELETE CASCADE,
+            asset_id INTEGER NOT NULL REFERENCES mm_asset3d (id) ON DELETE CASCADE,
+            display_role VARCHAR(16) NOT NULL DEFAULT 'supplementary',
+            focus_nodes JSON NOT NULL DEFAULT '[]',
+            node_notes JSON NOT NULL DEFAULT '{}',
+            learning_note TEXT NOT NULL DEFAULT '',
+            display_order INTEGER NOT NULL DEFAULT 0,
+            created_by INTEGER REFERENCES mm_user (id) ON DELETE SET NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL,
+            CONSTRAINT ux_mm_kp_asset UNIQUE (knowledge_point_id, asset_id)
+        )
+        """
+    )
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_mm_kp_asset_kp "
+        "ON mm_knowledge_point_asset3d(knowledge_point_id, display_order)"
+    )
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_mm_kp_asset_asset "
+        "ON mm_knowledge_point_asset3d(asset_id)"
+    )
+
+    asset_columns = _table_columns(conn, "mm_asset3d") or set()
+    if "kp_id" in asset_columns:
+        rows = conn.exec_driver_sql(
+            "SELECT id, kp_id, owner_id FROM mm_asset3d "
+            "WHERE kp_id IS NOT NULL ORDER BY kp_id, id"
+        ).fetchall()
+        copied = 0
+        now = _now()
+        for asset_id, kp_id, owner_id in rows:
+            kp_row = conn.exec_driver_sql(
+                "SELECT id FROM mm_knowledge_point WHERE id = ?", (int(kp_id),)
+            ).fetchone()
+            if kp_row is None:
+                continue
+            exists = conn.exec_driver_sql(
+                "SELECT id FROM mm_knowledge_point_asset3d "
+                "WHERE knowledge_point_id = ? AND asset_id = ?",
+                (int(kp_id), int(asset_id)),
+            ).fetchone()
+            if exists is not None:
+                continue
+            has_primary = conn.exec_driver_sql(
+                "SELECT id FROM mm_knowledge_point_asset3d "
+                "WHERE knowledge_point_id = ? AND display_role = 'primary' LIMIT 1",
+                (int(kp_id),),
+            ).fetchone()
+            max_order = conn.exec_driver_sql(
+                "SELECT COALESCE(MAX(display_order), 0) FROM mm_knowledge_point_asset3d "
+                "WHERE knowledge_point_id = ?",
+                (int(kp_id),),
+            ).fetchone()[0]
+            valid_owner = None
+            if owner_id is not None:
+                owner_row = conn.exec_driver_sql(
+                    "SELECT id FROM mm_user WHERE id = ?", (int(owner_id),)
+                ).fetchone()
+                valid_owner = int(owner_row[0]) if owner_row is not None else None
+            role = "primary" if has_primary is None else "supplementary"
+            conn.exec_driver_sql(
+                "INSERT INTO mm_knowledge_point_asset3d "
+                "(knowledge_point_id, asset_id, display_role, focus_nodes, node_notes, "
+                "learning_note, display_order, created_by, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    int(kp_id),
+                    int(asset_id),
+                    role,
+                    "[]",
+                    "{}",
+                    "",
+                    int(max_order or 0) + 10,
+                    valid_owner,
+                    now,
+                    now,
+                ),
+            )
+            copied += 1
+        if copied:
+            changed.append(f"回填关联 {copied} 条")
+
+    # 理论上每个知识点最多一个 primary：若历史表已有重复，保留 id 最小的一条
+    duplicates = conn.exec_driver_sql(
+        "SELECT knowledge_point_id FROM mm_knowledge_point_asset3d "
+        "WHERE display_role = 'primary' GROUP BY knowledge_point_id HAVING COUNT(*) > 1"
+    ).fetchall()
+    for (kp_id,) in duplicates:
+        keep = conn.exec_driver_sql(
+            "SELECT id FROM mm_knowledge_point_asset3d "
+            "WHERE knowledge_point_id = ? AND display_role = 'primary' ORDER BY id LIMIT 1",
+            (int(kp_id),),
+        ).fetchone()
+        conn.exec_driver_sql(
+            "UPDATE mm_knowledge_point_asset3d SET display_role = 'supplementary' "
+            "WHERE knowledge_point_id = ? AND display_role = 'primary' AND id <> ?",
+            (int(kp_id), int(keep[0])),
+        )
+        changed.append(f"规范 primary 唯一（kp={kp_id}）")
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_kp_asset_primary "
+        "ON mm_knowledge_point_asset3d(knowledge_point_id) WHERE display_role = 'primary'"
+    )
+
+    if "kp_id" in asset_columns:
+        # 旧列带外键约束，SQLite 无法直接 DROP COLUMN；关联已完整迁入多对多表，
+        # 这里清空旧值并删除旧索引，模型与所有查询不再读写该列（单一关系来源）。
+        cleared = conn.exec_driver_sql(
+            "UPDATE mm_asset3d SET kp_id = NULL WHERE kp_id IS NOT NULL"
+        ).rowcount
+        conn.exec_driver_sql("DROP INDEX IF EXISTS ix_mm_asset3d_kp")
+        if cleared:
+            changed.append(f"清空旧 mm_asset3d.kp_id ×{cleared}（关联已迁入多对多表）")
+
+    # 虚拟实验与知识点关联的展示顺序/教学说明（复用实验模块已有的多对多表作为唯一来源）
+    exp_link_cols = _table_columns(conn, "mm_3d_experiment_knowledge_point")
+    if exp_link_cols is not None:
+        if "display_order" not in exp_link_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE mm_3d_experiment_knowledge_point ADD COLUMN display_order INTEGER NOT NULL DEFAULT 0"
+            )
+            changed.append("mm_3d_experiment_knowledge_point.display_order")
+        if "learning_note" not in exp_link_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE mm_3d_experiment_knowledge_point ADD COLUMN learning_note TEXT NOT NULL DEFAULT ''"
+            )
+            changed.append("mm_3d_experiment_knowledge_point.learning_note")
+    _record(conn, version, name)
+    return changed
+
+
 def apply_migrations() -> int:
     from app.db import engine
 
@@ -1015,6 +1165,8 @@ def apply_migrations() -> int:
                     changed = _apply_teaching_tables_migration(conn, version, name)
                 elif version == 26:
                     changed = _apply_experiment_tables_migration(conn, version, name)
+                elif version == 27:
+                    changed = _apply_teaching_resources_migration(conn, version, name)
                 elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:

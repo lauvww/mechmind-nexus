@@ -14,7 +14,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import type { Hotspot } from '@/api/types'
+import type { Hotspot, TeachingViewConfig } from '@/api/types'
 import {
   parseManifest,
   ManifestError,
@@ -34,6 +34,8 @@ const props = defineProps<{
   title?: string
   /** 实验工作区：由外部实验运行时控制运动，隐藏内置的播放/装配运动条 */
   externalMotion?: boolean
+  /** 教学观察模式配置（可选）；不传即普通查看模式。不写回 Manifest。 */
+  teaching?: TeachingViewConfig | null
 }>()
 
 const emit = defineEmits<{
@@ -107,6 +109,39 @@ const sectionFlip = ref(false)
 const showDatum = ref(false)
 
 const parsedManifest = ref<AssemblyManifest | null>(null)
+/** 运动速度倍率（教学观察演示用） */
+const motionSpeed = ref(1)
+const hasMotion = computed(() => {
+  const manifest = parsedManifest.value
+  return Boolean(manifest && ((manifest.motions?.length ?? 0) > 0 || manifest.kinematics))
+})
+
+/** 教学面板中的重点零件列表（含显示名与说明） */
+const teachingFocusList = computed<Array<{ name: string; label: string; note: string }>>(() => {
+  if (!props.teaching) return []
+  const labels = nodeIndex.value
+  return (props.teaching.focusNodes ?? [])
+    .filter((name) => typeof name === 'string' && name)
+    .map((name) => ({
+      name,
+      label: labels.get(name) || name,
+      note: props.teaching?.nodeNotes?.[name] ?? '',
+    }))
+})
+const activeNodeLabel = computed(() => {
+  const name = activeNode.value
+  if (!name) return ''
+  return nodeIndex.value.get(name) || name
+})
+const teachingActiveNote = computed(() => {
+  const name = activeNode.value
+  if (!name || !props.teaching) return ''
+  return props.teaching.nodeNotes?.[name] ?? ''
+})
+function isFocusNode(name: string): boolean {
+  if (!name) return false
+  return (props.teaching?.focusNodes ?? []).includes(name)
+}
 
 /** 传了 height 就用固定像素（预览弹窗）；否则填满父容器（列表页让画布尽量大）。 */
 const viewerHeight = computed(() => (props.height ? `${props.height}px` : '100%'))
@@ -198,6 +233,7 @@ async function load(): Promise<void> {
   parsedManifest.value = manifest
   explode.value = 0
   playing.value = false
+  motionSpeed.value = 1
   activeNode.value = ''
   pickBubble.value = null
   assemblyDone.value = 0
@@ -234,6 +270,7 @@ async function load(): Promise<void> {
       status.value = 'ready'
       message.value = manifestError.value
       emit('loaded', instance.allNodeNames())
+      applyTeaching()
     } catch (error) {
       if (request !== loadSeq) return
       console.error('参数化模型加载失败', error)
@@ -270,6 +307,7 @@ async function load(): Promise<void> {
       ElMessage.warning(manifestError.value)
     }
     emit('loaded', instance.allNodeNames())
+    applyTeaching()
   } catch (error) {
     if (request !== loadSeq) return
     console.error('模型加载失败', error)
@@ -295,6 +333,63 @@ function selectNode(name: string): void {
   if (!instance) return
   instance.highlight(name)
   activeNode.value = name
+}
+
+/** 教学观察：应用重点节点多高亮与默认视角；普通模式不触碰原始材质/Transform。 */
+function applyTeaching(): void {
+  const config = props.teaching
+  const instance = viewer.value
+  if (!config || !instance || status.value !== 'ready') return
+  pickBubble.value = null
+  if (config.defaultView) instance.setView(config.defaultView, false)
+  const focus = (config.focusNodes ?? []).filter((name) => typeof name === 'string' && name)
+  if (focus.length) {
+    const lit = instance.highlightMany(focus)
+    activeNode.value = lit[0] ?? ''
+  } else {
+    instance.highlightMany([])
+    activeNode.value = ''
+  }
+}
+
+function clearTeachingHighlight(): void {
+  if (pickTimer) window.clearTimeout(pickTimer)
+  pickBubble.value = null
+  viewer.value?.highlightMany([])
+  activeNode.value = ''
+}
+
+function restoreTeachingFocus(): void {
+  if (!props.teaching) return
+  const instance = viewer.value
+  if (!instance) return
+  const focus = (props.teaching.focusNodes ?? []).filter((name) => typeof name === 'string' && name)
+  if (!focus.length) return
+  pickBubble.value = null
+  const lit = instance.highlightMany(focus)
+  activeNode.value = lit[0] ?? ''
+}
+
+function selectTeachingNode(name: string): void {
+  const instance = viewer.value
+  if (!instance) return
+  if (pickTimer) window.clearTimeout(pickTimer)
+  pickBubble.value = null
+  instance.highlight(name)
+  activeNode.value = name
+}
+
+function onMotionSpeed(value: string | number | boolean | undefined): void {
+  const speed = Number(value)
+  if (!Number.isFinite(speed) || speed <= 0) return
+  motionSpeed.value = speed
+  viewer.value?.setMotionSpeed(speed)
+}
+
+function resetMotion(): void {
+  playing.value = false
+  viewer.value?.resetMotions()
+  driverAngleDeg.value = 0
 }
 
 function onHotspot(spot: Hotspot): void {
@@ -494,6 +589,8 @@ onMounted(() => {
       sectionState: () => viewer.value?.sectionState() ?? null,
       highlightStats: () => viewer.value?.highlightStats()
         ?? { litMeshes: 0, totalMeshes: 0, litParts: [] },
+      highlightedNodes: () => viewer.value?.highlightedNodes() ?? [],
+      activeNode: () => activeNode.value,
     }
   }
 })
@@ -545,11 +642,29 @@ watch(
     pickBubble.value = null
     explode.value = 0
     playing.value = false
+    motionSpeed.value = 1
     assemblyDone.value = 0
     assemblyTotal.value = instance.assemblyProgress().total
     parts.value = instance.partList()
+    applyTeaching()
   },
   { deep: false },
+)
+
+// 教学配置切换（同一模型切换知识点说明 / 退出教学观察）：重建高亮，不影响普通模式
+watch(
+  () => props.teaching,
+  () => {
+    if (status.value !== 'ready') return
+    if (props.teaching) {
+      applyTeaching()
+    } else {
+      viewer.value?.highlightMany([])
+      activeNode.value = ''
+      pickBubble.value = null
+    }
+  },
+  { deep: true },
 )
 
 onBeforeUnmount(() => {
@@ -564,7 +679,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootEl" class="viewer">
+  <div ref="rootEl" class="viewer" :class="{ 'teaching-mode': Boolean(props.teaching) }">
     <div class="viewer-head">
       <span v-if="props.title" class="viewer-title">{{ props.title }}</span>
 
@@ -634,6 +749,20 @@ onBeforeUnmount(() => {
         <el-button size="small" :type="playing ? 'danger' : 'primary'" @click="togglePlay">
           {{ playing ? '暂停' : '播放' }}
         </el-button>
+        <template v-if="hasMotion">
+          <el-button size="small" @click="resetMotion">复位</el-button>
+          <el-select
+            class="speed-select"
+            :model-value="motionSpeed"
+            size="small"
+            aria-label="运动速度"
+            @change="onMotionSpeed"
+          >
+            <el-option label="0.5×" :value="0.5" />
+            <el-option label="1×" :value="1" />
+            <el-option label="2×" :value="2" />
+          </el-select>
+        </template>
         <el-button size="small" :disabled="!hasAssembly" @click="startAssembly">开始装配</el-button>
         <el-button size="small" :disabled="!hasAssembly || assemblyFinished" @click="nextAssembly">
           下一步
@@ -678,8 +807,45 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="canvas-wrap">
+    <div class="canvas-wrap" :class="{ 'has-teaching': Boolean(props.teaching) }">
       <slot name="panel-left" />
+      <aside v-if="props.teaching" class="side-panel left teaching-panel">
+        <div class="side-head">
+          <span>教学观察</span>
+          <el-button text size="small" @click="clearTeachingHighlight">清除高亮</el-button>
+        </div>
+        <div class="side-body teaching-body">
+          <div v-if="props.teaching.learningNote" class="teaching-learning-note">
+            {{ props.teaching.learningNote }}
+          </div>
+          <div class="teaching-sub">重点观察零件</div>
+          <div v-if="teachingFocusList.length" class="focus-list">
+            <button
+              v-for="node in teachingFocusList"
+              :key="node.name"
+              type="button"
+              class="focus-item"
+              :class="{ active: activeNode === node.name }"
+              :title="node.label"
+              @click="selectTeachingNode(node.name)"
+            >
+              <span class="focus-label">{{ node.label }}</span>
+            </button>
+          </div>
+          <div v-else class="muted small">未指定重点零件</div>
+          <div class="teaching-selected">
+            <template v-if="activeNode">
+              <div class="selected-name">{{ activeNodeLabel }}</div>
+              <div v-if="teachingActiveNote" class="selected-note">{{ teachingActiveNote }}</div>
+              <div v-else class="muted small">该零件暂无单独教学说明</div>
+            </template>
+            <div v-else class="muted small">点击模型中的零件或上方重点零件查看说明</div>
+          </div>
+          <div v-if="teachingFocusList.length" class="teaching-actions">
+            <el-button size="small" @click="restoreTeachingFocus">恢复重点高亮</el-button>
+          </div>
+        </div>
+      </aside>
       <div ref="container" class="canvas" :style="{ height: viewerHeight }"></div>
     <aside v-if="partsOpen" class="side-panel right">
       <div class="side-head">
@@ -697,7 +863,10 @@ onBeforeUnmount(() => {
           @node-click="onRowClick"
         >
           <template #default="{ data }">
-            <span class="tree-node" :class="{ active: data.name === activeNode }">
+            <span
+              class="tree-node"
+              :class="{ active: data.name === activeNode, 'teaching-focus': !data.isGroup && isFocusNode(data.name) }"
+            >
               <span class="tree-label">{{ data.label }}</span>
             </span>
           </template>
@@ -962,5 +1131,108 @@ onBeforeUnmount(() => {
 
 .small {
   font-size: 12px;
+}
+
+.speed-select {
+  width: 66px;
+}
+
+.tree-node.teaching-focus .tree-label {
+  color: var(--mm-primary);
+}
+
+.tree-node.teaching-focus::after {
+  content: '重点';
+  flex: none;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: var(--mm-primary);
+  border: 1px solid var(--mm-primary);
+  line-height: 15px;
+}
+
+.teaching-panel {
+  width: 244px;
+}
+
+.teaching-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.teaching-learning-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #eff6ff;
+  color: #1e3a8a;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.teaching-sub {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mm-text-muted, #64748b);
+}
+
+.focus-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.focus-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 5px 8px;
+  border: 1px solid var(--mm-border);
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.focus-item:hover,
+.focus-item.active {
+  border-color: var(--mm-primary);
+  color: var(--mm-primary);
+  background: #eff6ff;
+}
+
+.focus-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.teaching-selected {
+  border-top: 1px dashed var(--mm-border);
+  padding-top: 8px;
+  min-height: 54px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.selected-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.selected-note {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #334155;
+  white-space: pre-wrap;
+}
+
+.teaching-actions {
+  margin-top: auto;
 }
 </style>

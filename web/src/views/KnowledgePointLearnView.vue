@@ -19,13 +19,21 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as learningApi from '@/api/learning'
 import MarkdownView from '@/components/MarkdownView.vue'
-import Asset3DViewer from '@/components/Asset3DViewer.vue'
 import AssistantChat from '@/components/AssistantChat.vue'
+import * as teachingApi from '@/api/teachingResources'
+import KnowledgeAssetSection from '@/components/teaching-resources/KnowledgeAssetSection.vue'
+import TeachingObservationDialog from '@/components/teaching-resources/TeachingObservationDialog.vue'
 import { splitContentSegments } from '@/utils/contentSplit'
-import { mediaUrl } from '@/utils/media'
 import { chapterStateLabel, chapterStateTone, masteryPercent } from '@/utils/learning'
 import { assistantPanelOpen } from '@/utils/assistantPanel'
-import type { ChapterCard, ChapterDetail, ChapterSectionItem, LearningOverview } from '@/api/types'
+import type {
+  ChapterCard,
+  ChapterDetail,
+  ChapterSectionItem,
+  LearningOverview,
+  TeachingExperimentItem,
+  TeachingResourceItem,
+} from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -51,24 +59,38 @@ let autoObserver: IntersectionObserver | null = null
 onMounted(load)
 onBeforeUnmount(() => autoObserver?.disconnect())
 
+const teachingResources = ref<TeachingResourceItem[]>([])
+const teachingExperiments = ref<TeachingExperimentItem[]>([])
+const activeResource = ref<TeachingResourceItem | null>(null)
+const observationOpen = ref(false)
+
 async function load(): Promise<void> {
   loading.value = true
   loadError.value = ''
+  activeResource.value = null
+  observationOpen.value = false
   try {
-    // 章节正文与进度记录无依赖：并行加载，进度失败只提示，不废掉已加载正文。
-    const [chapter, progress, courseOverview] = await Promise.all([
+    // 章节正文、教学资源与进度记录无依赖：并行加载，失败项不废掉正文。
+    const [chapter, progress, courseOverview, resources] = await Promise.all([
       learningApi.getChapterDetail(courseUuid.value, knowledgePointId.value),
       learningApi.touchChapter(courseUuid.value, knowledgePointId.value).catch(() => null),
       // 目录只是导航：加载失败不阻塞正文
       learningApi.getLearningOverview(courseUuid.value).catch(() => null),
+      teachingApi
+        .getTeachingResources(knowledgePointId.value)
+        .catch(() => ({ resources: [], experiments: [] })),
     ])
     if (courseOverview) overview.value = courseOverview
+    teachingResources.value = resources.resources ?? []
+    teachingExperiments.value = resources.experiments ?? []
     detail.value = progress
       ? { ...chapter, progress, chapter: { ...chapter.chapter, status: progress.status } }
       : chapter
   } catch (error) {
     loadError.value = error instanceof Error ? error.message : '加载失败'
     detail.value = null
+    teachingResources.value = []
+    teachingExperiments.value = []
   } finally {
     loading.value = false
     await nextTick()
@@ -215,8 +237,11 @@ function displayContent(content: string, title: string): string {
   return lines.join('\n')
 }
 
-/** 三维演示只在确实关联了已发布资产时出现，否则整个分区不渲染。 */
-const assets = computed(() => detail.value?.assets3d ?? [])
+/** 点击教学资源卡片：在弹窗中进入现有三维查看器的教学观察模式。 */
+function openTeachingResource(item: TeachingResourceItem): void {
+  activeResource.value = item
+  observationOpen.value = true
+}
 
 async function complete(): Promise<void> {
   completing.value = true
@@ -438,22 +463,18 @@ const RESOURCE_TONE: Record<string, string> = {
         </div>
       </section>
 
-      <!-- 三维演示：仅有关联资产时渲染 -->
-      <section v-if="assets.length" class="section">
-        <div class="section-head">
-          <h3>三维演示</h3>
-          <span class="mm-muted">{{ assets.length }} 个模型</span>
-        </div>
-        <div v-for="asset in assets" :key="asset.id" class="viewer-wrap">
-          <Asset3DViewer
-            :glb-path="mediaUrl(asset.glb_path)"
-            :manifest="asset.manifest"
-            :hotspots="asset.hotspots"
-            :height="420"
-            :title="asset.name"
-          />
-        </div>
-      </section>
+      <!-- 三维教学资源：正文与学习资源之后、实验/练习之前；无关联不渲染 -->
+      <KnowledgeAssetSection
+        :resources="teachingResources"
+        :experiments="teachingExperiments"
+        :kp-id="knowledgePointId"
+        @open="openTeachingResource"
+      />
+
+      <TeachingObservationDialog
+        v-model="observationOpen"
+        :resource="activeResource"
+      />
 
       <!-- 章节练习 -->
       <section class="section">

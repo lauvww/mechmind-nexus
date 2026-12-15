@@ -26,8 +26,9 @@ from app.core.patch import apply_patch
 from app.core.security import get_current_user, get_optional_user
 from app.core.time import iso_utc
 from app.db import get_session
-from app.models import Asset3D, AssetCategory, Course, CourseStatus, KnowledgePoint, MediaFile, User
+from app.models import Asset3D, AssetCategory, Course, CourseStatus, KnowledgePoint, KnowledgePointAsset3D, MediaFile, User
 from app.models.user import UserRole, utcnow
+from app.services.assets3d import teaching_resources as teaching_service
 
 logger = logging.getLogger(__name__)
 
@@ -86,39 +87,31 @@ class Asset3DUpdate(BaseModel):
 
 
 def can_view(asset: Asset3D, user: Optional[User], session: Session) -> bool:
-    """课程内资产跟随课程可见性；无课程的全局资产按自身状态公开。"""
-    if not asset.course_uuid:
-        return True
-    course = get_course_or_404(session, asset.course_uuid)
-    if course.status == CourseStatus.PUBLISHED:
-        return True
-    if user is None:
-        return False
-    if user.role in (UserRole.TEACHER, UserRole.ADMIN):
-        return True
-    return course.owner_id == user.id
+    """资产可见性：课程内资产跟随课程可见性，跨课程关联资源也可见。"""
+    return teaching_service.asset_visible_to(session, asset, user)
 
 
 def can_manage(asset: Asset3D, user: Optional[User]) -> bool:
-    """能否改/删这个模型。
+    """能否改/删这个模型（规则与教学资源服务共用同一份实现）。"""
+    return teaching_service.can_manage_asset(asset, user)
 
-    规则：管理员可以改全部；教师只能改**自己上传**的（``owner_id == user.id``）；
-    历史数据 ``owner_id`` 为空、无法判定归属，只有管理员能动——宁可让管理员代劳，
-    也不要让任意教师改到别人的模型。
+
+def payload(
+    asset: Asset3D,
+    user: Optional[User] = None,
+    *,
+    kp_id: Optional[int] = None,
+    teaching_warnings: Optional[list[dict]] = None,
+) -> dict:
+    """3D 资源的对外结构。``can_edit`` 由服务端算，前端不自行推断权限。
+
+    ``kp_id`` 仅为旧客户端兼容字段：真实关系在 ``mm_knowledge_point_asset3d``，
+    这里返回该资产当前的主关联知识点（没有则为 null）。
     """
-    if user is None:
-        return False
-    if user.role == UserRole.ADMIN:
-        return True
-    return asset.owner_id is not None and asset.owner_id == user.id
-
-
-def payload(asset: Asset3D, user: Optional[User] = None) -> dict:
-    """3D 资源的对外结构。``can_edit`` 由服务端算，前端不自行推断权限。"""
-    return {
+    data = {
         "id": asset.id,
         "course_uuid": asset.course_uuid,
-        "kp_id": asset.kp_id,
+        "kp_id": kp_id,
         "category_id": asset.category_id,
         "owner_id": asset.owner_id,
         "can_edit": can_manage(asset, user),
@@ -130,6 +123,9 @@ def payload(asset: Asset3D, user: Optional[User] = None) -> dict:
         "created_at": iso_utc(asset.created_at),
         "updated_at": iso_utc(asset.updated_at),
     }
+    if teaching_warnings:
+        data["teaching_warnings"] = teaching_warnings
+    return data
 
 
 def _validate_glb(session: Session, glb_path: str, user: User) -> None:
@@ -278,7 +274,11 @@ def list_assets(
         ensure_can_view(user, course)
         statement = statement.where(Asset3D.course_uuid == course_uuid)
     if kp_id is not None:
-        statement = statement.where(Asset3D.kp_id == kp_id)
+        # 知识点与资产关系唯一来源：多对多关联表
+        statement = statement.join(
+            KnowledgePointAsset3D,
+            KnowledgePointAsset3D.asset_id == Asset3D.id,
+        ).where(KnowledgePointAsset3D.knowledge_point_id == kp_id)
 
     rows = list(session.exec(statement.order_by(Asset3D.id.desc())).all())  # type: ignore[attr-defined]
 
@@ -301,7 +301,11 @@ def list_assets(
     # 课程草稿/归档里的 published 资产不能因为资产自身 status 而绕过课程可见性。
     courses = _courses_by_uuid(session)
     rows = [row for row in rows if _asset_visible(row, user, courses)]
-    return {"count": len(rows), "assets": [payload(row, user) for row in rows]}
+    kp_map = teaching_service.primary_kp_map(session, [int(row.id or 0) for row in rows])
+    return {
+        "count": len(rows),
+        "assets": [payload(row, user, kp_id=kp_map.get(int(row.id or 0))) for row in rows],
+    }
 
 
 @router.post("/assets3d", summary="创建 3D 资源")
@@ -323,7 +327,6 @@ def create_asset(
 
     asset = Asset3D(
         course_uuid=body.course_uuid,
-        kp_id=body.kp_id,
         category_id=body.category_id,
         owner_id=user.id,
         name=body.name,
@@ -335,9 +338,13 @@ def create_asset(
         updated_at=utcnow(),
     )
     session.add(asset)
+    session.flush()
+    if body.kp_id is not None:
+        # 旧字段兼容：写入多对多关联表（主关联），不在资产表保留单归属
+        teaching_service.set_legacy_asset_kp(session, asset, body.kp_id, user, commit=False)
     session.commit()
     session.refresh(asset)
-    return payload(asset, user)
+    return payload(asset, user, kp_id=teaching_service.asset_primary_kp_id(session, int(asset.id or 0)))
 
 
 @router.get("/assets3d/{asset_id}", summary="3D 资源详情")
@@ -350,19 +357,13 @@ def get_asset(
     asset = session.get(Asset3D, asset_id)
     if asset is None:
         raise HTTPException(status_code=404, detail="3D 资源不存在")
-    if asset.status == "published" and not can_view(asset, user, session):
+    if not teaching_service.asset_visible_to(session, asset, user):
         raise HTTPException(status_code=404, detail="3D 资源不存在")
-    if asset.status != "published":
-        visible = False
-        if user is not None:
-            if user.role == UserRole.ADMIN or asset.owner_id == user.id:
-                visible = True
-            elif asset.course_uuid:
-                course = get_course_or_404(session, asset.course_uuid)
-                visible = can_edit(user, course)
-        if not visible:
-            raise HTTPException(status_code=404, detail="3D 资源不存在")
-    return payload(asset, user)
+    return payload(
+        asset,
+        user,
+        kp_id=teaching_service.asset_primary_kp_id(session, int(asset.id or 0)),
+    )
 
 
 @router.patch("/assets3d/{asset_id}", summary="更新 3D 资源")
@@ -385,23 +386,41 @@ def update_asset(
         raise HTTPException(status_code=403, detail="只能修改自己上传的模型")
 
     data = body.model_dump(exclude_unset=True)
+    # 旧字段 kp_id 只做关联表兼容，不是 Asset3D 表字段；category_id 可空列。
+    legacy_kp_present = "kp_id" in data
+    legacy_kp = data.pop("kp_id", None)
     old_glb_path = asset.glb_path
-    if "kp_id" in data:
-        _validate_kp(session, data["kp_id"], asset.course_uuid)
+    old_manifest = asset.manifest or {}
+    if legacy_kp_present and legacy_kp is not None:
+        _validate_kp(session, legacy_kp, asset.course_uuid)
     if "category_id" in data:
         _validate_category(session, data["category_id"])
     if data.get("glb_path"):
         _validate_glb(session, data["glb_path"], user)
-    # kp_id/category_id 是数据库可空列，允许显式 null 清空；name/glb_path/
+    # category_id 是数据库可空列，允许显式 null 清空；name/glb_path/
     # manifest/hotspots/status 是 NOT NULL，显式 null 统一 422，不落库。
-    apply_patch(asset, data, nullable={"kp_id", "category_id"})
+    apply_patch(asset, data, nullable={"category_id"})
     asset.updated_at = utcnow()
     session.add(asset)
+    warnings: list[dict] = []
+    if "manifest" in data:
+        old_nodes = set(teaching_service.manifest_node_names(old_manifest))
+        new_nodes = set(teaching_service.manifest_node_names(asset.manifest or {}))
+        warnings = teaching_service.prune_invalid_teaching_refs(
+            session, int(asset.id or 0), old_nodes - new_nodes
+        )
+    if legacy_kp_present:
+        teaching_service.set_legacy_asset_kp(session, asset, legacy_kp, user, commit=False)
     session.commit()
     session.refresh(asset)
     if old_glb_path and old_glb_path != asset.glb_path:
         _delete_media_if_unused(session, old_glb_path)
-    return payload(asset, user)
+    return payload(
+        asset,
+        user,
+        kp_id=teaching_service.asset_primary_kp_id(session, int(asset.id or 0)),
+        teaching_warnings=warnings,
+    )
 
 
 @router.delete("/assets3d/{asset_id}", summary="删除 3D 资源")
@@ -422,10 +441,18 @@ def delete_asset(
     if not can_manage(asset, user):
         raise HTTPException(status_code=403, detail="只能删除自己上传的模型")
     media_uuid = asset.glb_path
+    links = list(
+        session.exec(
+            select(KnowledgePointAsset3D).where(KnowledgePointAsset3D.asset_id == asset_id)
+        ).all()
+    )
+    for link in links:
+        session.delete(link)
+    session.flush()
     session.delete(asset)
     session.commit()
     _delete_media_if_unused(session, media_uuid)
-    return {"deleted": asset_id}
+    return {"deleted": asset_id, "teaching_links_deleted": len(links)}
 
 
 __all__ = ["router"]

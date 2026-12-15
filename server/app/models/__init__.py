@@ -73,6 +73,10 @@ from app.models.teaching_task import (
     TeachingTaskQuestion,
     TeachingTaskSubmission,
 )
+from app.models.teaching_resources import (
+    TEACHING_DISPLAY_ROLES,
+    KnowledgePointAsset3D,
+)
 from app.models.user import User, UserRole, utcnow
 from app.models.vector import ChunkVector, EmbeddingMeta
 from app.models.wrong_question import WRONG_REVIEW_STATUSES, WrongQuestion
@@ -146,6 +150,9 @@ __all__ = [
     "EXPERIMENT_TYPES",
     "EXPERIMENT_STATUSES",
     "ATTEMPT_STATUSES",
+    # 知识点 ↔ 三维教学资源（多对多）
+    "KnowledgePointAsset3D",
+    "TEACHING_DISPLAY_ROLES",
     # 教学任务
     "TeachingTask",
     "TeachingTaskQuestion",

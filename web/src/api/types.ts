@@ -146,14 +146,6 @@ export interface ChapterQuizItem {
   degraded: boolean
 }
 
-export interface ChapterAssetItem {
-  id: number
-  name: string
-  glb_path: string
-  manifest: Record<string, unknown>
-  hotspots: Hotspot[]
-}
-
 export interface ChapterNeighbor {
   id: number
   title: string
@@ -174,7 +166,6 @@ export interface ChapterDetail {
   section_labels: Record<string, string>
   section_order: string[]
   resources: ChapterResourceItem[]
-  assets3d: ChapterAssetItem[]
   quizzes: ChapterQuizItem[]
   prerequisites: PrerequisiteReminder[]
   neighbors: { previous: ChapterNeighbor | null; next: ChapterNeighbor | null }
@@ -309,6 +300,13 @@ export interface Asset3D {
   manifest: Record<string, unknown>
   hotspots: Hotspot[]
   status: 'draft' | 'published' | 'archived'
+  /** 仅更新 Manifest 清理失效教学节点引用时返回的提示 */
+  teaching_warnings?: Array<{
+    link_id: number
+    knowledge_point_id: number
+    removed_focus_nodes: string[]
+    removed_node_notes: string[]
+  }>
   created_at: string | null
   updated_at: string | null
 }
@@ -404,4 +402,113 @@ export interface LLMProvider {
   last_check_ok: boolean | null
   last_check_error: string | null
   created_at: string | null
+}
+
+
+// ---------------------------------------------------------------------------
+// 知识点 ↔ 三维教学资源（多对多）
+// ---------------------------------------------------------------------------
+
+export type TeachingDisplayRole = 'primary' | 'supplementary' | 'reference'
+
+export interface TeachingCapabilities {
+  structure: boolean
+  explode: boolean
+  assembly: boolean
+  motion: boolean
+}
+
+export interface TeachingResourceAsset {
+  id: number
+  name: string
+  glb_path: string
+  manifest: Record<string, unknown>
+  hotspots: Hotspot[]
+  status: 'draft' | 'published' | 'archived' | string
+  category_id: number | null
+  owner_id: number | null
+  course_uuid: string | null
+  can_edit: boolean
+  updated_at: string | null
+}
+
+/** 查看器教学观察模式配置（由关联表映射，不写回 Manifest）。 */
+export interface TeachingViewConfig {
+  focusNodes?: string[]
+  nodeNotes?: Record<string, string>
+  learningNote?: string
+  defaultView?: 'front' | 'side' | 'top' | 'iso' | null
+}
+
+/** 知识点关联的三维教学资源（教学配置在关联上，不改模型 Manifest）。 */
+export interface TeachingResourceItem {
+  id: number
+  knowledge_point_id: number
+  asset_id: number
+  display_role: TeachingDisplayRole
+  display_order: number
+  focus_nodes: string[]
+  node_notes: Record<string, string>
+  learning_note: string
+  created_by: number | null
+  created_at: string | null
+  updated_at: string | null
+  asset: TeachingResourceAsset
+  capabilities: TeachingCapabilities
+  node_labels: Record<string, string>
+  invalid_focus_nodes?: string[]
+}
+
+/** 知识点关联的虚拟实验（复用实验模块多对多关系）。 */
+export interface TeachingExperimentItem {
+  id: number
+  experiment_id?: number
+  name: string
+  title?: string
+  description?: string
+  experiment_type?: string
+  difficulty?: string
+  goal?: string
+  asset_id?: number
+  asset_name?: string
+  asset_status?: string
+  learning_note?: string
+  display_order?: number
+  is_primary?: boolean
+  status?: string
+  published_at?: string | null
+  [key: string]: unknown
+}
+
+export interface TeachingResourcesResponse {
+  knowledge_point_id: number
+  count: number
+  can_manage: boolean
+  resources: TeachingResourceItem[]
+  experiments: TeachingExperimentItem[]
+}
+
+export interface AssetTeachingLink {
+  id: number
+  course_uuid: string
+  course_name: string
+  knowledge_point_id: number
+  knowledge_point_title: string
+  knowledge_point_code: string
+  chapter_no: number
+  display_role: TeachingDisplayRole
+  display_order: number
+  learning_note: string
+  focus_nodes: string[]
+  can_manage: boolean
+}
+
+export interface AssetTeachingLinksResponse {
+  asset_id: number
+  asset_name: string
+  count: number
+  course_count: number
+  knowledge_point_count: number
+  role_counts: Record<string, number>
+  links: AssetTeachingLink[]
 }
