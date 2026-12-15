@@ -4,7 +4,6 @@ pub mod teaching_links;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::Path as FsPath;
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, patch};
@@ -14,7 +13,7 @@ use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 
 use crate::app::AppState;
-use crate::assets::manifest::{manifest_node_set, normalize_manifest, normalize_manifest_for_import};
+use crate::assets::manifest::{manifest_node_set, normalize_manifest};
 use crate::auth::tokens::AuthUser;
 use crate::config::Config;
 use crate::courses::points::get_point;
@@ -89,6 +88,11 @@ pub fn asset_manifest(asset: &AssetRow) -> Value {
         .ok()
         .filter(|v| v.is_object())
         .unwrap_or_else(|| json!({"nodes": {}}))
+}
+
+pub(crate) async fn all_assets(pool: &SqlitePool) -> ApiResult<Vec<AssetRow>> {
+    let sql = format!("{ASSET_SELECT} ORDER BY a.id ASC");
+    Ok(sqlx::query_as::<_, AssetRow>(&sql).fetch_all(pool).await?)
 }
 
 pub async fn load_asset_by_id(pool: &SqlitePool, asset_id: i64) -> ApiResult<AssetRow> {
@@ -589,7 +593,7 @@ async fn delete_category(
 // Assets
 // ---------------------------------------------------------------------------
 
-pub(crate) fn validate_glb_path_in(assets_dir: &FsPath, glb_path: &str) -> Result<(), String> {
+pub(crate) fn validate_glb_path_in(config: &Config, glb_path: &str) -> Result<(), String> {
     if glb_path.is_empty()
         || glb_path.contains("..")
         || glb_path.contains('\\')
@@ -598,7 +602,9 @@ pub(crate) fn validate_glb_path_in(assets_dir: &FsPath, glb_path: &str) -> Resul
     {
         return Err("GLB 路径非法".to_string());
     }
-    let path = assets_dir.join("models").join(glb_path);
+    let Some(path) = config.resolve_glb_file(glb_path) else {
+        return Err("GLB 文件不存在或无法读取".to_string());
+    };
     let mut header = [0u8; 12];
     let read_result = std::fs::File::open(&path).and_then(|mut file| file.read(&mut header));
     match read_result {
@@ -625,7 +631,7 @@ pub(crate) fn validate_glb_path(config: &Config, glb_path: &str) -> ApiResult<St
     if !glb_path.to_ascii_lowercase().ends_with(".glb") {
         return Err(ApiError::unprocessable("三维资产只接受 GLB 模型"));
     }
-    validate_glb_path_in(&config.assets_dir, glb_path).map_err(ApiError::unprocessable)?;
+    validate_glb_path_in(config, glb_path).map_err(ApiError::unprocessable)?;
     Ok(glb_path.to_string())
 }
 
@@ -1078,7 +1084,7 @@ pub async fn import_seed_assets(
             .join(format!("{name}.json"));
         let manifest_result: Result<Value, String> = match tokio::fs::read_to_string(&manifest_path).await {
             Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(value) => normalize_manifest_for_import(&value),
+                Ok(value) => normalize_manifest(&value),
                 Err(e) => Err(format!("manifest 解析失败：{e}")),
             },
             Err(e) => Err(format!(
@@ -1266,13 +1272,8 @@ pub async fn import_seed_assets(
     report.insert("created_assets".into(), json!(created));
     report.insert("skipped_assets".into(), json!(skipped));
 
-    let builtin_report = crate::experiments::builtins::seed_builtin_experiments(
-        pool,
-        &config.assets_dir,
-        &config.assets_dir,
-        admin_id,
-    )
-    .await?;
+    let builtin_report =
+        crate::experiments::builtins::seed_builtin_experiments(pool, config, admin_id).await?;
     report.insert("builtin_experiments".into(), builtin_report);
     Ok(Value::Object(report))
 }

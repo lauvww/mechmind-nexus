@@ -312,6 +312,27 @@ async fn list_quiz_items(
     })))
 }
 
+fn collect_json_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if !text.trim().is_empty() {
+                out.push(text.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_json_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Deserialize)]
 struct ReviewRequest {
     decision: Option<String>,
@@ -348,8 +369,41 @@ async fn review_resource(
         }
         let citations: Value =
             serde_json::from_str(&row.citations_json).unwrap_or_else(|_| json!([]));
-        if citations.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+        let citation_list = citations.as_array().cloned().unwrap_or_default();
+        if citation_list.is_empty() {
             return Err(ApiError::conflict("该资源缺少引用，不能通过审核"));
+        }
+        let allowed: Vec<String> = citation_list
+            .iter()
+            .filter_map(|item| item.get("evidence_id").and_then(|v| v.as_str()))
+            .map(|s| s.to_string())
+            .collect();
+        if allowed.is_empty() {
+            return Err(ApiError::conflict("该资源引用列表缺少证据编号，不能通过审核"));
+        }
+        // Citation markers in the stored text must belong to the stored citation list.
+        let content: Value = serde_json::from_str(&row.content_json).unwrap_or_else(|_| json!({}));
+        let mut texts: Vec<String> = Vec::new();
+        collect_json_strings(&content, &mut texts);
+        let mut extra: Vec<String> = Vec::new();
+        if row.resource_type == "quiz" {
+            // Quiz item explanations are stored in quiz_items, not in content_json.
+            let items = quiz_items_for_resource(&state.db, resource_id).await?;
+            for item in &items {
+                for text in [&item.stem, &item.explanation, &item.answer] {
+                    if !text.trim().is_empty() {
+                        extra.push(text.clone());
+                    }
+                }
+            }
+        }
+        let citation_errors =
+            crate::resources::generate::validate_citation_texts(&texts, &extra, &allowed);
+        if !citation_errors.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "该资源正文引用了不存在的证据编号，不能通过审核：{}",
+                citation_errors.join("；")
+            )));
         }
         "approved"
     } else {

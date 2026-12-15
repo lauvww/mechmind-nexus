@@ -290,20 +290,17 @@ async fn grade_short_answer_llm(
     let parsed = extract_json_object(&resp.content).map_err(|_| ())?;
     let raw = parsed
         .get("score_ratio")
-        .or_else(|| parsed.get("score"))
         .and_then(|v| {
             v.as_f64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         })
         .ok_or(())?;
-    let mut ratio = raw;
-    if ratio > 10.0 {
-        ratio /= 100.0;
-    }
-    if !ratio.is_finite() {
+    // Only accept a finite ratio in 0..=1. Out-of-range or differently scaled values
+    // are a grading failure, not something to guess/coerce (which could award full marks).
+    if !raw.is_finite() || !(0.0..=1.0).contains(&raw) {
         return Err(());
     }
-    ratio = ratio.clamp(0.0, 1.0);
+    let ratio = raw;
     let matched_points = parse_points(parsed.get("matched_points"));
     let missing_points = parse_points(parsed.get("missing_points"));
     let feedback = parsed

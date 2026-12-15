@@ -97,22 +97,18 @@ impl LlmClient {
         Self { config, http }
     }
 
-    pub async fn resolve_provider(
-        &self,
-        pool: &SqlitePool,
-        prefer_pro: bool,
-    ) -> ApiResult<ProviderConfig> {
-        let row: Option<ProviderRow> = sqlx::query_as(
+    /// All usable enabled providers in preference order (default first, then priority).
+    async fn enabled_providers(&self, pool: &SqlitePool) -> ApiResult<Vec<ProviderRow>> {
+        let rows: Vec<ProviderRow> = sqlx::query_as(
             "SELECT id, name, base_url, key_env, model_standard, model_pro, priority, CAST(is_enabled AS INTEGER) != 0 AS is_enabled, CAST(is_default AS INTEGER) != 0 AS is_default, input_price_per_million, output_price_per_million, created_at, updated_at \
-             FROM llm_providers WHERE is_enabled = 1 ORDER BY is_default DESC, priority DESC, id ASC LIMIT 1",
+             FROM llm_providers WHERE is_enabled = 1 ORDER BY is_default DESC, priority DESC, id ASC",
         )
-        .fetch_optional(pool)
+        .fetch_all(pool)
         .await?;
-        let Some(row) = row else {
-            return Err(ApiError::service_unavailable(
-                "未配置可用的大语言模型供应商",
-            ));
-        };
+        Ok(rows)
+    }
+
+    fn provider_config(&self, row: &ProviderRow, prefer_pro: bool) -> ApiResult<ProviderConfig> {
         let key = self.read_key(&row.key_env)?;
         let model = if prefer_pro && !row.model_pro.trim().is_empty() {
             row.model_pro.clone()
@@ -124,12 +120,139 @@ impl LlmClient {
         }
         Ok(ProviderConfig {
             id: row.id,
-            name: row.name,
+            name: row.name.clone(),
             base_url: row.base_url.trim_end_matches('/').to_string(),
             key,
             model,
-            model_pro: row.model_pro,
+            model_pro: row.model_pro.clone(),
         })
+    }
+
+    pub async fn resolve_provider(
+        &self,
+        pool: &SqlitePool,
+        prefer_pro: bool,
+    ) -> ApiResult<ProviderConfig> {
+        let rows = self.enabled_providers(pool).await?;
+        let Some(first) = rows.first() else {
+            return Err(ApiError::service_unavailable(
+                "未配置可用的大语言模型供应商",
+            ));
+        };
+        self.provider_config(first, prefer_pro)
+    }
+
+    /// Send one request to a specific provider (used by the admin "test" action).
+    pub async fn send_chat(
+        &self,
+        provider: &ProviderConfig,
+        messages: &[ChatMessage],
+        stream: bool,
+        max_tokens: Option<u32>,
+    ) -> ApiResult<reqwest::Response> {
+        let url = format!("{}/chat/completions", provider.base_url);
+        let mut body = json!({
+            "model": provider.model,
+            "messages": messages,
+            "stream": stream,
+        });
+        if let Some(max_tokens) = max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        self.http
+            .post(&url)
+            .bearer_auth(&provider.key)
+            .json(&body)
+            .timeout(Duration::from_secs(self.config.llm_timeout_seconds.max(5)))
+            .send()
+            .await
+            .map_err(|e| ApiError::service_unavailable(format!("LLM 请求失败：{e}")))
+    }
+
+    /// Try providers in preference order: each provider is attempted with its
+    /// own retry budget; the next provider is tried when the current one fails
+    /// with a retryable error or is not usable (missing key/model).
+    async fn send_chat_failover(
+        &self,
+        pool: &SqlitePool,
+        messages: &[ChatMessage],
+        stream: bool,
+        max_tokens: Option<u32>,
+        prefer_pro: bool,
+    ) -> ApiResult<(ProviderConfig, reqwest::Response)> {
+        let rows = self.enabled_providers(pool).await?;
+        if rows.is_empty() {
+            return Err(ApiError::service_unavailable(
+                "未配置可用的大语言模型供应商",
+            ));
+        }
+        let attempts = self.config.llm_max_retries.saturating_add(1);
+        let mut last_error: Option<String> = None;
+        let mut tried = 0usize;
+        for row in &rows {
+            let provider = match self.provider_config(row, prefer_pro) {
+                Ok(provider) => provider,
+                Err(err) => {
+                    last_error = Some(format!("{}：{}", row.name, err.message));
+                    continue;
+                }
+            };
+            tried += 1;
+            let url = format!("{}/chat/completions", provider.base_url);
+            let mut body = json!({
+                "model": provider.model,
+                "messages": messages,
+                "stream": stream,
+            });
+            if let Some(max_tokens) = max_tokens {
+                body["max_tokens"] = json!(max_tokens);
+            }
+            for attempt in 0..attempts {
+                let request = self
+                    .http
+                    .post(&url)
+                    .bearer_auth(&provider.key)
+                    .json(&body)
+                    .timeout(Duration::from_secs(self.config.llm_timeout_seconds.max(5)));
+                match request.send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            return Ok((provider, resp));
+                        }
+                        let retryable = is_retryable_status(status);
+                        let text = resp.text().await.unwrap_or_default();
+                        let brief = text.chars().take(300).collect::<String>();
+                        last_error = Some(format!(
+                            "{}：LLM 请求失败（HTTP {status}）：{brief}",
+                            provider.name
+                        ));
+                        if !retryable {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let retryable = err.is_timeout() || err.is_connect() || err.is_request();
+                        last_error = Some(format!("{}：LLM 请求失败：{err}", provider.name));
+                        if !retryable {
+                            break;
+                        }
+                    }
+                }
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+        let suffix = if tried > 1 {
+            format!("（已尝试 {tried} 个供应商）")
+        } else {
+            String::new()
+        };
+        Err(ApiError::service_unavailable(format!(
+            "{}{suffix}",
+            last_error.unwrap_or_else(|| "LLM 服务不可用".into())
+        )))
     }
 
     pub fn read_key(&self, key_env: &str) -> ApiResult<String> {
@@ -147,69 +270,14 @@ impl LlmClient {
         Ok(key)
     }
 
-    async fn send_chat(
-        &self,
-        provider: &ProviderConfig,
-        messages: &[ChatMessage],
-        stream: bool,
-        max_tokens: Option<u32>,
-    ) -> ApiResult<reqwest::Response> {
-        let url = format!("{}/chat/completions", provider.base_url);
-        let mut body = json!({
-            "model": provider.model,
-            "messages": messages,
-            "stream": stream,
-        });
-        if let Some(max_tokens) = max_tokens {
-            body["max_tokens"] = json!(max_tokens);
-        }
-        let attempts = self.config.llm_max_retries.saturating_add(1);
-        let mut last_error: Option<String> = None;
-        for attempt in 0..attempts {
-            let request = self
-                .http
-                .post(&url)
-                .bearer_auth(&provider.key)
-                .json(&body)
-                .timeout(Duration::from_secs(self.config.llm_timeout_seconds.max(5)));
-            match request.send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        return Ok(resp);
-                    }
-                    let retryable = is_retryable_status(status);
-                    let text = resp.text().await.unwrap_or_default();
-                    let brief = text.chars().take(300).collect::<String>();
-                    last_error = Some(format!("LLM 请求失败（HTTP {status}）：{brief}"));
-                    if !retryable || attempt + 1 >= attempts {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let retryable = err.is_timeout() || err.is_connect() || err.is_request();
-                    last_error = Some(format!("LLM 请求失败：{err}"));
-                    if !retryable || attempt + 1 >= attempts {
-                        break;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
-        }
-        Err(ApiError::service_unavailable(
-            last_error.unwrap_or_else(|| "LLM 服务不可用".into()),
-        ))
-    }
-
     pub async fn complete(
         &self,
         pool: &SqlitePool,
         messages: &[ChatMessage],
         max_tokens: Option<u32>,
     ) -> ApiResult<LlmResponse> {
-        let provider = self.resolve_provider(pool, false).await?;
-        let resp = self
-            .send_chat(&provider, messages, false, max_tokens)
+        let (provider, resp) = self
+            .send_chat_failover(pool, messages, false, max_tokens, false)
             .await?;
         let content_type = resp
             .headers()
@@ -275,56 +343,81 @@ impl LlmClient {
         messages: Vec<ChatMessage>,
         max_tokens: Option<u32>,
     ) -> ApiResult<mpsc::Receiver<ApiResult<LlmStreamEvent>>> {
-        let provider = self.resolve_provider(pool, false).await?;
         let http = self.http.clone();
         let timeout_seconds = self.config.llm_timeout_seconds.max(5);
         let attempts = self.config.llm_max_retries.saturating_add(1);
+        let rows = self.enabled_providers(pool).await?;
+        if rows.is_empty() {
+            return Err(ApiError::service_unavailable(
+                "未配置可用的大语言模型供应商",
+            ));
+        }
+        let mut providers: Vec<ProviderConfig> = Vec::new();
+        let mut config_errors: Vec<String> = Vec::new();
+        for row in &rows {
+            match self.provider_config(row, false) {
+                Ok(provider) => providers.push(provider),
+                Err(err) => config_errors.push(format!("{}：{}", row.name, err.message)),
+            }
+        }
+        if providers.is_empty() {
+            return Err(ApiError::service_unavailable(
+                config_errors.join("；"),
+            ));
+        }
         let (tx, rx) = mpsc::channel::<ApiResult<LlmStreamEvent>>(64);
         tokio::spawn(async move {
-            let url = format!("{}/chat/completions", provider.base_url);
-            let mut body = json!({
-                "model": provider.model,
-                "messages": messages,
-                "stream": true,
-            });
-            if let Some(m) = max_tokens {
-                body["max_tokens"] = json!(m);
-            }
-            let mut response: Option<reqwest::Response> = None;
+            let mut response: Option<(ProviderConfig, reqwest::Response)> = None;
             let mut last_error = String::new();
-            for attempt in 0..attempts {
-                let req = http
-                    .post(&url)
-                    .bearer_auth(&provider.key)
-                    .json(&body)
-                    .timeout(Duration::from_secs(timeout_seconds));
-                match req.send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if status.is_success() {
-                            response = Some(resp);
-                            break;
+            'providers: for provider in &providers {
+                let url = format!("{}/chat/completions", provider.base_url);
+                let mut body = json!({
+                    "model": provider.model,
+                    "messages": messages,
+                    "stream": true,
+                });
+                if let Some(m) = max_tokens {
+                    body["max_tokens"] = json!(m);
+                }
+                for attempt in 0..attempts {
+                    let req = http
+                        .post(&url)
+                        .bearer_auth(&provider.key)
+                        .json(&body)
+                        .timeout(Duration::from_secs(timeout_seconds));
+                    match req.send().await {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            if status.is_success() {
+                                response = Some((provider.clone(), resp));
+                                break 'providers;
+                            }
+                            let retryable = is_retryable_status(status);
+                            let text = resp.text().await.unwrap_or_default();
+                            last_error = format!(
+                                "{}：LLM 请求失败（HTTP {status}）：{}",
+                                provider.name,
+                                text.chars().take(300).collect::<String>()
+                            );
+                            if !retryable {
+                                break;
+                            }
                         }
-                        let retryable = is_retryable_status(status);
-                        let text = resp.text().await.unwrap_or_default();
-                        last_error = format!(
-                            "LLM 请求失败（HTTP {status}）：{}",
-                            text.chars().take(300).collect::<String>()
-                        );
-                        if !retryable || attempt + 1 >= attempts {
-                            break;
+                        Err(err) => {
+                            let retryable =
+                                err.is_timeout() || err.is_connect() || err.is_request();
+                            last_error = format!("{}：LLM 请求失败：{err}", provider.name);
+                            if !retryable {
+                                break;
+                            }
                         }
                     }
-                    Err(err) => {
-                        last_error = format!("LLM 请求失败：{err}");
-                        if attempt + 1 >= attempts {
-                            break;
-                        }
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
             }
-            let Some(resp) = response else {
+            let Some((provider, resp)) = response else {
                 let _ = tx
                     .send(Err(ApiError::service_unavailable(last_error)))
                     .await;

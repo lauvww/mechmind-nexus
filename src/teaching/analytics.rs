@@ -15,7 +15,7 @@ use crate::teaching::effective_final_score;
 use crate::teaching::offerings::{get_offering_or_404, require_offering_teacher};
 use crate::teaching::submissions::SubmissionRow;
 use crate::teaching::tasks::{
-    parse_options, task_question_rows, task_stats, TaskRow, TaskStats, DEFAULT_TOTAL_POINTS,
+    parse_options, task_question_rows, task_stats, TaskRow, TaskStats,
 };
 
 pub fn router() -> Router<AppState> {
@@ -86,7 +86,8 @@ async fn offering_tasks(
 ) -> ApiResult<Vec<TaskRow>> {
     let rows: Vec<TaskRow> = sqlx::query_as(
         "SELECT id, offering_id, task_type, title, description, chapter_kp_id, quiz_resource_id, \
-         assignment_instructions, max_attempts, start_at, due_at, status, experiment_id, created_by, created_at, updated_at \
+         assignment_instructions, max_attempts, total_points, rubric_json, CAST(allow_resubmission AS INTEGER) != 0 AS allow_resubmission, \
+         start_at, due_at, status, experiment_id, created_by, created_at, updated_at \
          FROM teaching_tasks WHERE offering_id = ? AND (? = 1 OR status != 'draft') ORDER BY id ASC",
     )
     .bind(offering_id)
@@ -264,7 +265,7 @@ async fn analytics_tasks(
             max_attempts: task.max_attempts,
             start_at: task.start_at.clone(),
             due_at: task.due_at.clone(),
-            total_points: DEFAULT_TOTAL_POINTS,
+            total_points: task.total_points,
             stats,
         });
     }
@@ -478,7 +479,7 @@ async fn analytics_quizzes(
                     let ratio = answer_json
                         .get("score_ratio")
                         .and_then(|v| v.as_f64())
-                        .or_else(|| sub.score.map(|s| s / DEFAULT_TOTAL_POINTS))
+                        .or_else(|| sub.score.map(|s| s / task.total_points.max(f64::EPSILON)))
                         .unwrap_or(0.0)
                         .clamp(0.0, 1.0);
                     score_ratio = Some(round4(ratio));
@@ -518,7 +519,7 @@ async fn analytics_quizzes(
                             continue;
                         };
                         let ratio = detail
-                            .get("score")
+                            .get("score_ratio")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(if correct { 1.0 } else { 0.0 })
                             .clamp(0.0, 1.0);
@@ -628,7 +629,7 @@ async fn analytics_quizzes(
             task_id: task.id,
             title: task.title.clone(),
             status: task.status.clone(),
-            total_points: DEFAULT_TOTAL_POINTS,
+            total_points: task.total_points,
             attempt_count,
             expected_count: member_ids.len() as i64,
             avg_score_ratio,
@@ -833,7 +834,7 @@ async fn analytics_knowledge(
                     else {
                         continue;
                     };
-                    let ratio = (final_score / DEFAULT_TOTAL_POINTS).clamp(0.0, 1.0);
+                    let ratio = (final_score / task.total_points.max(f64::EPSILON)).clamp(0.0, 1.0);
                     let item = stats.entry(kp_id).or_default();
                     item.assignment_count += 1;
                     item.assignment_ratio_sum += ratio;
@@ -863,7 +864,7 @@ async fn analytics_knowledge(
                         *student_completed.entry(*sid).or_insert(0) += 1;
                     }
                     if let Some(score) = sub.score {
-                        let ratio = (score / DEFAULT_TOTAL_POINTS).clamp(0.0, 1.0);
+                        let ratio = (score / task.total_points.max(f64::EPSILON)).clamp(0.0, 1.0);
                         *student_score_sum.entry(*sid).or_insert(0.0) += ratio;
                         *student_score_count.entry(*sid).or_insert(0) += 1;
                     }
@@ -891,7 +892,7 @@ async fn analytics_knowledge(
                             continue;
                         };
                         let ratio = detail
-                            .get("score")
+                            .get("score_ratio")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(if correct { 1.0 } else { 0.0 })
                             .clamp(0.0, 1.0);
@@ -1250,7 +1251,7 @@ async fn analytics_student(
         if task.task_type == "quiz" {
             if let Some(sub) = latest {
                 if let Some(score) = sub.score {
-                    let ratio = (score / DEFAULT_TOTAL_POINTS).clamp(0.0, 1.0);
+                    let ratio = (score / task.total_points.max(f64::EPSILON)).clamp(0.0, 1.0);
                     score_ratio = Some(round4(ratio));
                     scores.push(ratio);
                 } else {
@@ -1286,7 +1287,7 @@ async fn analytics_student(
                             continue;
                         };
                         let ratio = detail
-                            .get("score")
+                            .get("score_ratio")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(if correct { 1.0 } else { 0.0 })
                             .clamp(0.0, 1.0);
@@ -1305,7 +1306,7 @@ async fn analytics_student(
                     if let Some(score) =
                         effective_final_score(&sub.status, sub.score, sub.teacher_score)
                     {
-                        let ratio = (score / DEFAULT_TOTAL_POINTS).clamp(0.0, 1.0);
+                        let ratio = (score / task.total_points.max(f64::EPSILON)).clamp(0.0, 1.0);
                         score_ratio = Some(round4(ratio));
                         scores.push(ratio);
                         if let Some(kp_id) = task.chapter_kp_id {
@@ -1325,7 +1326,7 @@ async fn analytics_student(
             title: task.title.clone(),
             task_type: task.task_type.clone(),
             status: task.status.clone(),
-            total_points: DEFAULT_TOTAL_POINTS,
+            total_points: task.total_points,
             due_at: task.due_at.clone(),
             participation_status: participation_status.to_string(),
             started_at: rows.iter().map(|r| r.started_at.clone()).min(),

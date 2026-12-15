@@ -862,7 +862,7 @@ pub async fn prune_invalid_teaching_refs(
 }
 
 // ---------------------------------------------------------------------------
-// Knowledge point <-> virtual experiment links (kp_experiment_links)
+// Knowledge point <-> virtual experiment links (experiment_knowledge_points)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -928,6 +928,7 @@ async fn list_teaching_experiments(
     viewer: &AuthUser,
     include_unpublished: bool,
 ) -> ApiResult<Vec<Value>> {
+    // Single relation table: experiment_knowledge_points.
     let sql = "SELECT l.experiment_id, l.display_order, l.learning_note, e.title, e.description, \
         e.experiment_type, e.config_json, e.status, e.published_at, e.asset_id, \
         a.name AS asset_name, a.status AS asset_status, a.course_id AS asset_course_id, \
@@ -935,48 +936,16 @@ async fn list_teaching_experiments(
         a.created_at AS asset_created_at, \
         a.updated_at AS asset_updated_at, c.course_uuid AS asset_course_uuid, \
         a.glb_path AS asset_glb_path \
-        FROM kp_experiment_links l \
+        FROM experiment_knowledge_points l \
         JOIN experiments e ON e.id = l.experiment_id \
         JOIN assets a ON a.id = e.asset_id \
         LEFT JOIN courses c ON c.id = a.course_id \
         WHERE l.kp_id = ? \
         ORDER BY l.display_order ASC, l.experiment_id ASC";
-    let mut rows = sqlx::query_as::<_, KpExperimentRow>(sql)
+    let rows = sqlx::query_as::<_, KpExperimentRow>(sql)
         .bind(kp_id)
         .fetch_all(pool)
         .await?;
-    // Backward compatibility for rows present only in experiment_knowledge_points.
-    let extra: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT experiment_id, display_order, learning_note FROM experiment_knowledge_points WHERE kp_id = ?",
-    )
-    .bind(kp_id)
-    .fetch_all(pool)
-    .await?;
-    let seen: HashSet<i64> = rows.iter().map(|r| r.experiment_id).collect();
-    for (exp_id, order, note) in extra {
-        if seen.contains(&exp_id) {
-            continue;
-        }
-        let sql2 = "SELECT ? AS experiment_id, ? AS display_order, ? AS learning_note, e.title, e.description, \
-            e.experiment_type, e.config_json, e.status, e.published_at, e.asset_id, \
-            a.name AS asset_name, a.status AS asset_status, a.course_id AS asset_course_id, \
-            a.manifest_json AS asset_manifest_json, a.owner_id AS asset_owner_id, \
-            a.created_at AS asset_created_at, \
-            a.updated_at AS asset_updated_at, c.course_uuid AS asset_course_uuid, \
-            a.glb_path AS asset_glb_path \
-            FROM experiments e JOIN assets a ON a.id = e.asset_id \
-            LEFT JOIN courses c ON c.id = a.course_id WHERE e.id = ?";
-        if let Some(row) = sqlx::query_as::<_, KpExperimentRow>(sql2)
-            .bind(exp_id)
-            .bind(order)
-            .bind(note)
-            .bind(exp_id)
-            .fetch_optional(pool)
-            .await?
-        {
-            rows.push(row);
-        }
-    }
     let mut items = Vec::new();
     for row in rows {
         if !include_unpublished {
@@ -1045,7 +1014,7 @@ async fn experiment_link_item(
         a.created_at AS asset_created_at, \
         a.updated_at AS asset_updated_at, c.course_uuid AS asset_course_uuid, \
         a.glb_path AS asset_glb_path \
-        FROM kp_experiment_links l \
+        FROM experiment_knowledge_points l \
         JOIN experiments e ON e.id = l.experiment_id \
         JOIN assets a ON a.id = e.asset_id \
         LEFT JOIN courses c ON c.id = a.course_id \
@@ -1087,7 +1056,7 @@ async fn add_teaching_experiment(
         return Err(ApiError::not_found("虚拟实验不存在或未发布"));
     }
     let existing: Option<(i64,)> = sqlx::query_as(
-        "SELECT experiment_id FROM kp_experiment_links WHERE kp_id = ? AND experiment_id = ?",
+        "SELECT experiment_id FROM experiment_knowledge_points WHERE kp_id = ? AND experiment_id = ?",
     )
     .bind(kp_id)
     .bind(experiment_id)
@@ -1096,21 +1065,11 @@ async fn add_teaching_experiment(
     if existing.is_some() {
         return Err(ApiError::conflict("该知识点已关联此虚拟实验"));
     }
-    let legacy: Option<(i64,)> = sqlx::query_as(
-        "SELECT experiment_id FROM experiment_knowledge_points WHERE kp_id = ? AND experiment_id = ?",
-    )
-    .bind(kp_id)
-    .bind(experiment_id)
-    .fetch_optional(&state.db)
-    .await?;
-    if legacy.is_some() {
-        return Err(ApiError::conflict("该知识点已关联此虚拟实验"));
-    }
     let note = normalize_learning_note(obj.get("learning_note"))?;
     let order = match obj.get("display_order") {
         None | Some(Value::Null) => {
             let (max,): (Option<i64>,) = sqlx::query_as(
-                "SELECT MAX(display_order) FROM kp_experiment_links WHERE kp_id = ?",
+                "SELECT MAX(display_order) FROM experiment_knowledge_points WHERE kp_id = ?",
             )
             .bind(kp_id)
             .fetch_one(&state.db)
@@ -1128,17 +1087,7 @@ async fn add_teaching_experiment(
         }
     };
     sqlx::query(
-        "INSERT INTO kp_experiment_links(kp_id, experiment_id, display_order, learning_note) VALUES (?, ?, ?, ?)",
-    )
-    .bind(kp_id)
-    .bind(experiment_id)
-    .bind(order)
-    .bind(&note)
-    .execute(&state.db)
-    .await?;
-    sqlx::query(
-        "INSERT INTO experiment_knowledge_points(experiment_id, kp_id, display_order, learning_note) \
-         VALUES (?, ?, ?, ?) ON CONFLICT(experiment_id, kp_id) DO UPDATE SET display_order = excluded.display_order",
+        "INSERT INTO experiment_knowledge_points(experiment_id, kp_id, display_order, learning_note) VALUES (?, ?, ?, ?)",
     )
     .bind(experiment_id)
     .bind(kp_id)
@@ -1158,7 +1107,7 @@ async fn update_teaching_experiment_link(
 ) -> ApiResult<Json<Value>> {
     require_editor(&state.db, &user, kp_id).await?;
     let existing: Option<(i64,)> = sqlx::query_as(
-        "SELECT experiment_id FROM kp_experiment_links WHERE kp_id = ? AND experiment_id = ?",
+        "SELECT experiment_id FROM experiment_knowledge_points WHERE kp_id = ? AND experiment_id = ?",
     )
     .bind(kp_id)
     .bind(experiment_id)
@@ -1179,14 +1128,6 @@ async fn update_teaching_experiment_link(
                 return Err(ApiError::unprocessable("display_order 不能为负数"));
             }
             sqlx::query(
-                "UPDATE kp_experiment_links SET display_order = ? WHERE kp_id = ? AND experiment_id = ?",
-            )
-            .bind(order)
-            .bind(kp_id)
-            .bind(experiment_id)
-            .execute(&state.db)
-            .await?;
-            sqlx::query(
                 "UPDATE experiment_knowledge_points SET display_order = ? WHERE kp_id = ? AND experiment_id = ?",
             )
             .bind(order)
@@ -1199,14 +1140,6 @@ async fn update_teaching_experiment_link(
     if let Some(v) = obj.get("learning_note") {
         if !v.is_null() {
             let note = normalize_learning_note(Some(v))?;
-            sqlx::query(
-                "UPDATE kp_experiment_links SET learning_note = ? WHERE kp_id = ? AND experiment_id = ?",
-            )
-            .bind(&note)
-            .bind(kp_id)
-            .bind(experiment_id)
-            .execute(&state.db)
-            .await?;
             sqlx::query(
                 "UPDATE experiment_knowledge_points SET learning_note = ? WHERE kp_id = ? AND experiment_id = ?",
             )
@@ -1227,33 +1160,16 @@ async fn delete_teaching_experiment_link(
     Path((kp_id, experiment_id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
     require_editor(&state.db, &user, kp_id).await?;
-    let existing: Option<(i64,)> = sqlx::query_as(
-        "SELECT experiment_id FROM kp_experiment_links WHERE kp_id = ? AND experiment_id = ?",
+    let result = sqlx::query(
+        "DELETE FROM experiment_knowledge_points WHERE kp_id = ? AND experiment_id = ?",
     )
     .bind(kp_id)
     .bind(experiment_id)
-    .fetch_optional(&state.db)
+    .execute(&state.db)
     .await?;
-    let legacy: Option<(i64,)> = sqlx::query_as(
-        "SELECT experiment_id FROM experiment_knowledge_points WHERE kp_id = ? AND experiment_id = ?",
-    )
-    .bind(kp_id)
-    .bind(experiment_id)
-    .fetch_optional(&state.db)
-    .await?;
-    if existing.is_none() && legacy.is_none() {
+    if result.rows_affected() == 0 {
         return Err(ApiError::not_found("知识点未关联该虚拟实验"));
     }
-    sqlx::query("DELETE FROM kp_experiment_links WHERE kp_id = ? AND experiment_id = ?")
-        .bind(kp_id)
-        .bind(experiment_id)
-        .execute(&state.db)
-        .await?;
-    sqlx::query("DELETE FROM experiment_knowledge_points WHERE kp_id = ? AND experiment_id = ?")
-        .bind(kp_id)
-        .bind(experiment_id)
-        .execute(&state.db)
-        .await?;
     Ok(Json(json!({
         "deleted": experiment_id,
         "experiment_deleted": false,
@@ -1276,8 +1192,8 @@ async fn reorder_teaching_experiments(
     if experiment_ids.is_empty() {
         return Err(ApiError::unprocessable("排序列表不能为空"));
     }
-    let mut existing: HashSet<i64> = sqlx::query_as::<_, (i64,)>(
-        "SELECT experiment_id FROM kp_experiment_links WHERE kp_id = ?",
+    let existing: HashSet<i64> = sqlx::query_as::<_, (i64,)>(
+        "SELECT experiment_id FROM experiment_knowledge_points WHERE kp_id = ?",
     )
     .bind(kp_id)
     .fetch_all(&state.db)
@@ -1285,14 +1201,6 @@ async fn reorder_teaching_experiments(
     .into_iter()
     .map(|(id,)| id)
     .collect();
-    let legacy: Vec<(i64,)> =
-        sqlx::query_as("SELECT experiment_id FROM experiment_knowledge_points WHERE kp_id = ?")
-            .bind(kp_id)
-            .fetch_all(&state.db)
-            .await?;
-    for (id,) in legacy {
-        existing.insert(id);
-    }
     let unique: HashSet<i64> = experiment_ids.iter().copied().collect();
     if unique.len() != experiment_ids.len() {
         return Err(ApiError::unprocessable("排序列表包含重复实验"));
@@ -1304,15 +1212,6 @@ async fn reorder_teaching_experiments(
     }
     for (index, experiment_id) in experiment_ids.iter().enumerate() {
         let order = (index + 1) as i64;
-        sqlx::query(
-            "INSERT INTO kp_experiment_links(kp_id, experiment_id, display_order, learning_note) \
-             VALUES (?, ?, ?, '') ON CONFLICT(kp_id, experiment_id) DO UPDATE SET display_order = excluded.display_order",
-        )
-        .bind(kp_id)
-        .bind(experiment_id)
-        .bind(order)
-        .execute(&state.db)
-        .await?;
         sqlx::query(
             "UPDATE experiment_knowledge_points SET display_order = ? WHERE kp_id = ? AND experiment_id = ?",
         )

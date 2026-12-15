@@ -243,14 +243,6 @@ CREATE TABLE IF NOT EXISTS experiment_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_user ON experiment_attempts(user_id, experiment_id);
 
-CREATE TABLE IF NOT EXISTS kp_experiment_links (
-    kp_id INTEGER NOT NULL REFERENCES knowledge_points(id) ON DELETE CASCADE,
-    experiment_id INTEGER NOT NULL REFERENCES experiments(id) ON DELETE CASCADE,
-    display_order INTEGER NOT NULL DEFAULT 0,
-    learning_note TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (kp_id, experiment_id)
-);
-
 -- Learning: progress, mastery, profile, paths, assessment, wrong questions.
 CREATE TABLE IF NOT EXISTS chapter_progress (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -457,6 +449,9 @@ CREATE TABLE IF NOT EXISTS teaching_tasks (
     quiz_resource_id INTEGER REFERENCES resources(id) ON DELETE SET NULL,
     assignment_instructions TEXT NOT NULL DEFAULT '',
     max_attempts INTEGER NOT NULL DEFAULT 1,
+    total_points REAL NOT NULL DEFAULT 100,
+    rubric_json TEXT NOT NULL DEFAULT '[]',
+    allow_resubmission INTEGER NOT NULL DEFAULT 0,
     start_at TEXT,
     due_at TEXT,
     status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'closed', 'archived')),
@@ -469,6 +464,7 @@ CREATE TABLE IF NOT EXISTS task_quiz_items (
     task_id INTEGER NOT NULL REFERENCES teaching_tasks(id) ON DELETE CASCADE,
     quiz_item_id INTEGER NOT NULL REFERENCES quiz_items(id) ON DELETE CASCADE,
     order_index INTEGER NOT NULL DEFAULT 0,
+    points REAL NOT NULL DEFAULT 1,
     PRIMARY KEY (task_id, quiz_item_id)
 );
 

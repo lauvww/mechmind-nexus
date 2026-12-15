@@ -1,9 +1,9 @@
 use std::path::{Component, Path as FsPath, PathBuf};
 
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -16,12 +16,11 @@ const MAX_GLB_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/assets3d/models", get(list_models).post(upload_model))
+        .route(
+            "/assets3d/models",
+            get(list_models).post(post(upload_model).layer(DefaultBodyLimit::max(MAX_GLB_BYTES + 16 * 1024 * 1024))),
+        )
         .route("/assets3d/models/{*path}", get(download_model))
-}
-
-fn models_dir(state: &AppState) -> PathBuf {
-    state.config.assets_dir.join("models")
 }
 
 fn normalize_relative(raw: &str) -> Result<String, ApiError> {
@@ -31,7 +30,7 @@ fn normalize_relative(raw: &str) -> Result<String, ApiError> {
     }
     let path = FsPath::new(&trimmed);
     if path.is_absolute() {
-        return Err(ApiError::unprocessable("GLB 路径必须为相对 assets3d/models 的路径"));
+        return Err(ApiError::unprocessable("GLB 路径必须为相对路径"));
     }
     let mut parts: Vec<String> = Vec::new();
     for component in path.components() {
@@ -64,10 +63,9 @@ fn is_valid_glb(bytes: &[u8]) -> bool {
         && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == 2
 }
 
-async fn list_models(State(state): State<AppState>, _user: AuthUser) -> ApiResult<Json<Value>> {
-    let base = models_dir(&state);
+async fn collect_glbs(base: &FsPath) -> Vec<String> {
     let mut items: Vec<String> = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![base.clone()];
+    let mut stack: Vec<PathBuf> = vec![base.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(mut reader) = tokio::fs::read_dir(&dir).await else {
             continue;
@@ -86,7 +84,7 @@ async fn list_models(State(state): State<AppState>, _user: AuthUser) -> ApiResul
                     .map(|ext| ext.eq_ignore_ascii_case("glb"))
                     .unwrap_or(false)
             {
-                if let Ok(rel) = path.strip_prefix(&base) {
+                if let Ok(rel) = path.strip_prefix(base) {
                     if let Some(text) = rel.to_str() {
                         items.push(text.replace('\\', "/"));
                     }
@@ -94,7 +92,30 @@ async fn list_models(State(state): State<AppState>, _user: AuthUser) -> ApiResul
             }
         }
     }
+    items
+}
+
+async fn list_models(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<Value>> {
+    // Only expose model files that belong to assets the user may see.
+    let assets = crate::assets::all_assets(&state.db).await?;
+    let mut items: Vec<String> = Vec::new();
+    for asset in &assets {
+        if asset.glb_path.trim().is_empty() {
+            continue;
+        }
+        if crate::assets::asset_visible_to(&state.db, &user, asset).await? {
+            items.push(asset.glb_path.clone());
+        }
+    }
+    if user.is_teacher() {
+        // Teachers may pick any uploaded model even before it is attached to an asset.
+        items.extend(collect_glbs(&state.config.uploaded_glb_dir()).await);
+    }
     items.sort();
+    items.dedup();
     Ok(Json(json!({"count": items.len(), "models": items})))
 }
 
@@ -165,9 +186,9 @@ async fn upload_model(
         requested_path
     };
     let relative = normalize_relative(&requested)?;
-    let base = models_dir(&state);
+    let base = state.config.uploaded_glb_dir();
     let mut target = base.join(&relative);
-    if target.exists() {
+    if target.exists() || state.config.assets_dir.join("models").join(&relative).exists() {
         let stem = target
             .file_stem()
             .and_then(|s| s.to_str())
@@ -202,11 +223,33 @@ async fn upload_model(
 
 async fn download_model(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(path): Path<String>,
 ) -> ApiResult<Response> {
     let relative = normalize_relative(&path)?;
-    let target = models_dir(&state).join(&relative);
+    // Raw GLB files follow the same visibility rules as asset details: the file
+    // must be referenced by at least one asset visible to the caller.
+    let referencing: Vec<(i64,)> = sqlx::query_as(
+        "SELECT id FROM assets WHERE glb_path = ?",
+    )
+    .bind(&relative)
+    .fetch_all(&state.db)
+    .await?;
+    let mut allowed = false;
+    for (asset_id,) in referencing {
+        if let Ok(asset) = crate::assets::load_asset_by_id(&state.db, asset_id).await {
+            if crate::assets::asset_visible_to(&state.db, &user, &asset).await? {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if !allowed {
+        return Err(ApiError::not_found("模型文件不存在"));
+    }
+    let Some(target) = state.config.resolve_glb_file(&relative) else {
+        return Err(ApiError::not_found("模型文件不存在"));
+    };
     let data = tokio::fs::read(&target)
         .await
         .map_err(|_| ApiError::not_found("模型文件不存在"))?;

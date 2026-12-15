@@ -13,7 +13,7 @@ use crate::error::{ApiError, ApiJson, ApiResult};
 use crate::infra::llm::ChatMessage;
 use crate::teaching::offerings::{get_offering_or_404, require_offering_teacher};
 use crate::teaching::tasks::{
-    get_task_or_404, task_question_rows, QuizQuestionRow, TaskRow, DEFAULT_TOTAL_POINTS,
+    get_task_or_404, task_question_rows, QuizQuestionRow, TaskRow,
 };
 use crate::teaching::{
     effective_final_score, is_future, is_past, lock_transaction_for_write, map_grading_status,
@@ -170,6 +170,13 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+fn parse_rubric_json(raw: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
 fn parse_json_or_empty(raw: Option<&str>) -> Value {
     raw.and_then(|text| serde_json::from_str::<Value>(text).ok())
         .unwrap_or_else(|| json!({}))
@@ -248,7 +255,7 @@ pub async fn build_submission_payload(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let max_score = row.max_score.unwrap_or(DEFAULT_TOTAL_POINTS);
+    let max_score = row.max_score.unwrap_or(task.total_points);
     let teacher_score_ratio = row.teacher_score.map(|score| {
         if max_score > 0.0 {
             round4(score / max_score)
@@ -273,7 +280,7 @@ pub async fn build_submission_payload(
             let score_ratio = answer_json
                 .get("score_ratio")
                 .and_then(|v| v.as_f64())
-                .or_else(|| row.score.map(|s| s / DEFAULT_TOTAL_POINTS))
+                .or_else(|| row.score.map(|s| s / task.total_points.max(f64::EPSILON)))
                 .unwrap_or(0.0);
             let correct = answer_json
                 .get("correct")
@@ -417,14 +424,14 @@ pub async fn build_submission_payload(
             id: Some(task.id),
             title: task.title.clone(),
             task_type: task.task_type.clone(),
-            total_points: DEFAULT_TOTAL_POINTS,
-            rubric_json: Vec::new(),
+            total_points: task.total_points,
+            rubric_json: parse_rubric_json(&task.rubric_json),
             description,
             offering_id: Some(task.offering_id),
             offering_name: offering.name.clone(),
             course_uuid,
             course_name,
-            allow_resubmission: true,
+            allow_resubmission: task.allow_resubmission,
             max_attempts: task.max_attempts,
         },
         attempt,
@@ -629,11 +636,8 @@ async fn ai_suggest_submission(
         if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
             if start < end {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&text[start..=end]) {
-                    if let Some(mut ratio) = parsed.get("score_ratio").and_then(|v| v.as_f64()) {
-                        if ratio > 1.0 && ratio <= 100.0 {
-                            ratio /= 100.0;
-                        }
-                        if (0.0..=1.0).contains(&ratio) {
+                    if let Some(ratio) = parsed.get("score_ratio").and_then(|v| v.as_f64()) {
+                        if ratio.is_finite() && (0.0..=1.0).contains(&ratio) {
                             let matched: Vec<String> = parsed
                                 .get("matched_points")
                                 .and_then(|v| v.as_array())
@@ -660,7 +664,7 @@ async fn ai_suggest_submission(
                             let ratio = round4(ratio);
                             suggestion = Some(json!({
                                 "score_ratio": ratio,
-                                "suggested_score": round2(ratio * DEFAULT_TOTAL_POINTS),
+                                "suggested_score": round2(ratio * task.total_points),
                                 "matched_points": matched,
                                 "missing_points": missing,
                                 "feedback": feedback,
@@ -737,13 +741,16 @@ async fn grade_submission(
             return Err(ApiError::unprocessable("教师评分比例必须在 0~1 之间"));
         }
         let ratio = round4(ratio);
-        (ratio, round2(ratio * DEFAULT_TOTAL_POINTS))
+        (ratio, round2(ratio * task.total_points))
     } else if let Some(score) = payload.teacher_score {
-        if !score.is_finite() || !(0.0..=DEFAULT_TOTAL_POINTS).contains(&score) {
-            return Err(ApiError::unprocessable("教师评分必须在 0~100 之间"));
+        if !score.is_finite() || !(0.0..=task.total_points).contains(&score) {
+            return Err(ApiError::unprocessable(format!(
+                "教师评分必须在 0~{} 之间",
+                task.total_points
+            )));
         }
         let score = round2(score);
-        (round4(score / DEFAULT_TOTAL_POINTS), score)
+        (round4(score / task.total_points.max(f64::EPSILON)), score)
     } else {
         return Err(ApiError::unprocessable("请提供教师评分"));
     };
@@ -971,6 +978,9 @@ async fn submit_assignment(
     if task.max_attempts > 0 && attempts >= task.max_attempts {
         return Err(ApiError::conflict("已达到该任务允许的最大作答次数"));
     }
+    if task.task_type == "assignment" && !task.allow_resubmission && attempts >= 1 {
+        return Err(ApiError::conflict("该任务不允许重新提交"));
+    }
     let in_progress_id = rows
         .iter()
         .find(|(_, status, _)| status == "in_progress")
@@ -986,10 +996,11 @@ async fn submit_assignment(
     let submission_id = if let Some(id) = in_progress_id {
         sqlx::query(
             "UPDATE task_submissions SET status = 'submitted', content_text = ?, answer_json = '{}', \
-             submitted_at = ?, score = NULL, max_score = 100.0, updated_at = ? WHERE id = ?",
+             submitted_at = ?, score = NULL, max_score = ?, updated_at = ? WHERE id = ?",
         )
         .bind(&text)
         .bind(&now)
+        .bind(task.total_points)
         .bind(&now)
         .bind(id)
         .execute(&mut *tx)
@@ -1000,7 +1011,7 @@ async fn submit_assignment(
         let res = sqlx::query(
             "INSERT INTO task_submissions(task_id, student_id, status, attempt_no, content_text, answer_json, \
              started_at, submitted_at, max_score, created_at, updated_at) \
-             VALUES (?, ?, 'submitted', ?, ?, '{}', ?, ?, 100.0, ?, ?)",
+             VALUES (?, ?, 'submitted', ?, ?, '{}', ?, ?, ?, ?, ?)",
         )
         .bind(task.id)
         .bind(user.id)
@@ -1008,6 +1019,7 @@ async fn submit_assignment(
         .bind(&text)
         .bind(&now)
         .bind(&now)
+        .bind(task.total_points)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -1240,9 +1252,17 @@ async fn submit_quiz(
     let mut objective_correct = 0i64;
     let mut has_subjective = false;
     let mut details: Vec<Value> = Vec::new();
+    let mut earned_points = 0.0f64;
+    let mut total_question_points = 0.0f64;
     for row in &qrows {
         let options = crate::teaching::tasks::parse_options(&row.options_json);
         let answer = given.get(&row.quiz_item_id).cloned().unwrap_or_default();
+        let question_points = if row.points.is_finite() && row.points > 0.0 {
+            row.points
+        } else {
+            1.0
+        };
+        total_question_points += question_points;
         if row.question_type == "short_answer" {
             has_subjective = true;
             details.push(json!({
@@ -1252,7 +1272,9 @@ async fn submit_quiz(
                 "stem": row.stem,
                 "answer": answer,
                 "correct": Value::Null,
+                "points": question_points,
                 "score": 0.0,
+                "score_ratio": 0.0,
                 "explanation": row.explanation,
                 "feedback": "简答题由教师评阅",
                 "pending_review": true,
@@ -1261,7 +1283,13 @@ async fn submit_quiz(
             let (correct, feedback) = grade_objective_question(row, &options, &answer);
             if correct {
                 objective_correct += 1;
+                earned_points += question_points;
             }
+            let ratio = if correct {
+                question_points / question_points
+            } else {
+                0.0
+            };
             details.push(json!({
                 "quiz_item_id": row.quiz_item_id,
                 "kp_id": row.kp_id,
@@ -1269,20 +1297,34 @@ async fn submit_quiz(
                 "stem": row.stem,
                 "answer": answer,
                 "correct": correct,
-                "score": if correct { 1.0 } else { 0.0 },
+                "points": question_points,
+                "score": if correct { question_points } else { 0.0 },
+                "score_ratio": ratio,
                 "explanation": row.explanation,
                 "feedback": feedback,
                 "pending_review": false,
             }));
         }
     }
-    let score = round2(objective_correct as f64 / total_questions * DEFAULT_TOTAL_POINTS);
-    let score_ratio = round4(score / DEFAULT_TOTAL_POINTS);
+    let _ = total_questions;
+    // Score = earned question points scaled to the task's total points; with default
+    // points (1 per question) this equals correct/total * total_points.
+    let score_ratio = if total_question_points > 0.0 {
+        earned_points / total_question_points
+    } else {
+        0.0
+    };
+    let score = round2(score_ratio * task.total_points);
+    let score_ratio = round4(score_ratio);
     let answer_json = json!({
         "source": "auto_quiz",
         "score_ratio": score_ratio,
+        "score": score,
+        "max_score": task.total_points,
         "correct": objective_correct,
         "total": qrows.len(),
+        "earned_points": round2(earned_points),
+        "total_question_points": round2(total_question_points),
         "subjective_pending": has_subjective,
         "details": details,
     });
@@ -1303,6 +1345,9 @@ async fn submit_quiz(
     if task.max_attempts > 0 && attempts >= task.max_attempts {
         return Err(ApiError::conflict("已达到该任务允许的最大作答次数"));
     }
+    if task.task_type == "assignment" && !task.allow_resubmission && attempts >= 1 {
+        return Err(ApiError::conflict("该任务不允许重新提交"));
+    }
     let in_progress_id = rows
         .iter()
         .find(|(_, status, _)| status == "in_progress")
@@ -1320,12 +1365,13 @@ async fn submit_quiz(
     let submission_id = if let Some(id) = in_progress_id {
         sqlx::query(
             "UPDATE task_submissions SET status = ?, content_text = '', answer_json = ?, submitted_at = ?, \
-             score = ?, max_score = 100.0, graded_at = ?, updated_at = ? WHERE id = ?",
+             score = ?, max_score = ?, graded_at = ?, updated_at = ? WHERE id = ?",
         )
         .bind(status)
         .bind(answer_json.to_string())
         .bind(&now)
         .bind(score)
+        .bind(task.total_points)
         .bind(&graded_at)
         .bind(&now)
         .bind(id)
@@ -1337,7 +1383,7 @@ async fn submit_quiz(
         let res = sqlx::query(
             "INSERT INTO task_submissions(task_id, student_id, status, attempt_no, content_text, answer_json, \
              started_at, submitted_at, score, max_score, graded_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, 100.0, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(task.id)
         .bind(user.id)
@@ -1347,6 +1393,7 @@ async fn submit_quiz(
         .bind(&now)
         .bind(&now)
         .bind(score)
+        .bind(task.total_points)
         .bind(&graded_at)
         .bind(&now)
         .bind(&now)
@@ -1415,6 +1462,9 @@ async fn submit_experiment(
     if task.max_attempts > 0 && attempts >= task.max_attempts {
         return Err(ApiError::conflict("已达到该任务允许的最大作答次数"));
     }
+    if task.task_type == "assignment" && !task.allow_resubmission && attempts >= 1 {
+        return Err(ApiError::conflict("该任务不允许重新提交"));
+    }
     let in_progress_id = rows
         .iter()
         .find(|(_, status, _)| status == "in_progress")
@@ -1423,10 +1473,11 @@ async fn submit_experiment(
     let submission_id = if let Some(id) = in_progress_id {
         sqlx::query(
             "UPDATE task_submissions SET status = 'submitted', content_text = '', answer_json = '{}', \
-             experiment_attempt_id = ?, score = ?, max_score = 100.0, submitted_at = ?, updated_at = ? WHERE id = ?",
+             experiment_attempt_id = ?, score = ?, max_score = ?, submitted_at = ?, updated_at = ? WHERE id = ?",
         )
         .bind(attempt_id)
-        .bind(attempt_score)
+        .bind(attempt_score.map(|s| round2(s / 100.0 * task.total_points)))
+        .bind(task.total_points)
         .bind(&submitted_at)
         .bind(&now)
         .bind(id)
@@ -1438,14 +1489,15 @@ async fn submit_experiment(
         let res = sqlx::query(
             "INSERT INTO task_submissions(task_id, student_id, status, attempt_no, content_text, answer_json, \
              started_at, submitted_at, score, max_score, experiment_attempt_id, created_at, updated_at) \
-             VALUES (?, ?, 'submitted', ?, '', '{}', ?, ?, ?, 100.0, ?, ?, ?)",
+             VALUES (?, ?, 'submitted', ?, '', '{}', ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(task.id)
         .bind(user.id)
         .bind(next_no)
         .bind(&now)
         .bind(&submitted_at)
-        .bind(attempt_score)
+        .bind(attempt_score.map(|s| round2(s / 100.0 * task.total_points)))
+        .bind(task.total_points)
         .bind(attempt_id)
         .bind(&now)
         .bind(&now)

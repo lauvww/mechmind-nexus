@@ -1,7 +1,7 @@
 pub mod references;
 pub mod storage;
 
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,9 +19,18 @@ use crate::files::references::{
 
 const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 
+/// Multipart bodies carry the raw file plus form fields; business checks enforce
+/// the 50 MB per-file limit, so the HTTP body limit leaves headroom for framing.
+const UPLOAD_BODY_LIMIT: usize = 100 * 1024 * 1024;
+
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/media", post(upload_media).get(list_media))
+        .route(
+            "/media",
+            post(upload_media)
+                .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT))
+                .get(list_media),
+        )
         .route(
             "/media/{media_uuid}",
             get(download_media).delete(delete_media),

@@ -196,6 +196,56 @@ fn normalize_mindmap_nodes(
     Ok((out, total))
 }
 
+/// Collect every string value nested in the generated JSON payload so inline
+/// citation markers such as `[E1]` can be validated against the evidence set.
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if !text.trim().is_empty() {
+                out.push(text.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate that citation markers in generated text all reference evidence ids
+/// from this generation's evidence pack. Returns the list of problems.
+pub(crate) fn validate_resource_citations(content: &Value, citations: &[Citation]) -> Vec<String> {
+    let allowed: Vec<String> = citations
+        .iter()
+        .map(|c| c.evidence_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    let mut texts = Vec::new();
+    collect_strings(content, &mut texts);
+    validate_citation_texts(&texts, &[], &allowed)
+}
+
+/// Validate a list of text snippets (and a second source, e.g. quiz item
+/// explanations stored outside content_json) against allowed evidence ids.
+pub(crate) fn validate_citation_texts(texts: &[String], extra: &[String], allowed: &[String]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for text in texts.iter().chain(extra.iter()) {
+        for err in crate::knowledge::evidence::validate_citation_text(text, allowed.iter()) {
+            if !errors.contains(&err) {
+                errors.push(err);
+            }
+        }
+    }
+    errors
+}
+
 fn validate_resource(resource_type: &str, payload: &Value) -> Result<Value, String> {
     let Some(obj) = payload.as_object() else {
         return Err("资源内容必须是 JSON 对象".to_string());
@@ -651,6 +701,21 @@ async fn generate_core(
             });
         }
     };
+    let citation_errors = validate_resource_citations(&content, &citations);
+    if !citation_errors.is_empty() {
+        let reason = citation_errors.join("；");
+        let _ = emitter
+            .emit(
+                "validation",
+                format!("引用校验失败：{reason}"),
+                Some(json!({"error": reason})),
+            )
+            .await;
+        return Ok(CoreOutcome::Failed {
+            error: ApiError::unprocessable(format!("资源引用校验失败：{reason}")),
+            run_id,
+        });
+    }
     if emitter
         .emit(
             "validation",

@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ort::session::Session;
+use ort::session::{RunOptions, Session};
 use ort::value::Tensor;
 use tokenizers::{EncodeOptions, PaddingParams, Tokenizer, TruncationParams};
 
@@ -133,6 +133,8 @@ fn score_in_state(
     query: &str,
     texts: &[String],
     batch_size: usize,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
 ) -> Result<Vec<f32>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
@@ -153,6 +155,9 @@ fn score_in_state(
     let batch_size = batch_size.max(1);
 
     for start in (0..order.len()).step_by(batch_size) {
+        if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return Err("timeout".to_string());
+        }
         let end = (start + batch_size).min(order.len());
         let part: Vec<usize> = order[start..end].to_vec();
         let pairs: Vec<(String, String)> = part
@@ -214,10 +219,57 @@ fn score_in_state(
                 other => return Err(format!("精排模型包含不支持的输入：{other}")),
             }
         }
-        let outputs = state
-            .session
-            .run(feeds)
-            .map_err(|e| format!("精排 ONNX 推理失败：{e}"))?;
+        // ONNX Runtime can terminate an in-flight run from another thread via RunOptions;
+        // a watcher thread triggers it on deadline or caller cancellation so timed-out
+        // requests stop occupying the model worker instead of running to completion.
+        let run_options = Arc::new(
+            RunOptions::new().map_err(|e| format!("创建精排运行选项失败：{e}"))?,
+        );
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (watcher_options, watcher_done, watcher_cancel) = (
+            Arc::clone(&run_options),
+            Arc::clone(&done),
+            Arc::clone(&cancel),
+        );
+        let watcher = thread::Builder::new()
+            .name("mmarco-watchdog".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*watcher_done;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*finished {
+                    let now = Instant::now();
+                    if watcher_cancel.load(Ordering::SeqCst) || now >= deadline {
+                        let _ = watcher_options.terminate();
+                        return;
+                    }
+                    let wait = deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(20));
+                    let (guard, _) = cv
+                        .wait_timeout(finished, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    finished = guard;
+                }
+            })
+            .map_err(|e| format!("启动精排超时监控线程失败：{e}"))?;
+        let run_result = state.session.run_with_options(feeds, &run_options);
+        {
+            let (lock, cv) = &*done;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let _ = watcher.join();
+        if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return Err("timeout".to_string());
+        }
+        let outputs = run_result.map_err(|e| {
+            let message = e.to_string();
+            if message.contains("terminate") || message.to_lowercase().contains("terminated") {
+                "timeout".to_string()
+            } else {
+                format!("精排 ONNX 推理失败：{message}")
+            }
+        })?;
         let (out_shape, data) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("读取精排输出失败：{e}"))?;
@@ -255,6 +307,8 @@ struct RerankRequest {
     query: String,
     texts: Vec<String>,
     reply: SyncSender<Result<Vec<f32>, String>>,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
 }
 
 struct QueueState {
@@ -344,6 +398,10 @@ fn worker_loop(config: Arc<Config>, queue: Arc<RerankQueue>) {
     let mut state: Option<RerankerState> = None;
     let mut load_error: Option<String> = None;
     while let Some(request) = queue.pop() {
+        if request.cancel.load(Ordering::SeqCst) || Instant::now() >= request.deadline {
+            let _ = request.reply.send(Err("timeout".to_string()));
+            continue;
+        }
         if request.texts.is_empty() {
             let _ = request.reply.send(Ok(Vec::new()));
             continue;
@@ -370,6 +428,8 @@ fn worker_loop(config: Arc<Config>, queue: Arc<RerankQueue>) {
                 &request.query,
                 &request.texts,
                 config.reranker_batch_size,
+                request.deadline,
+                Arc::clone(&request.cancel),
             )
         } else {
             Err("精排模型未加载".to_string())
@@ -455,10 +515,13 @@ impl Reranker {
         let timeout = timeout_ms.max(1);
         let deadline = Instant::now() + Duration::from_millis(timeout);
         let (tx, rx) = sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
         let request = RerankRequest {
             query: query.to_string(),
             texts: texts.to_vec(),
             reply: tx,
+            deadline,
+            cancel: Arc::clone(&cancel),
         };
         match self.inner.queue.push(request, deadline) {
             Ok(()) => {}
@@ -477,6 +540,11 @@ impl Reranker {
                 }
             }
         };
+        if matches!(&received, Err(reason) if reason == "timeout") {
+            // Tell the worker the caller gave up: queued work is skipped and an
+            // in-flight inference is terminated via RunOptions.
+            cancel.store(true, Ordering::SeqCst);
+        }
         match received {
             Ok(Ok(scores)) => (Some(scores), String::new()),
             Ok(Err(message)) => (None, format!("inference_failed:{message}")),

@@ -91,7 +91,7 @@ env_template() {
     -e "s|^MECHMIND_EMBEDDING_MODEL_DIR=.*|MECHMIND_EMBEDDING_MODEL_DIR=${dest}/models/granite-embedding-97m-multilingual-r2|" \
     -e "s|^MECHMIND_ORT_LIB=.*|MECHMIND_ORT_LIB=${dest}/lib/libonnxruntime.so.1|" \
     -e "s|^MECHMIND_RERANKER_MODEL_DIR=.*|MECHMIND_RERANKER_MODEL_DIR=${dest}/models/reranker-mmarco-mMiniLMv2-L12-H384|" \
-    "$ROOT/.env.example"
+    "${ENV_EXAMPLE_FILE:-$ROOT/.env.example}"
 }
 
 # ---------------------------------------------------------------------------
@@ -137,7 +137,21 @@ build_release() {
   done
   [[ -n "$version" ]] || version="$(date -u +%Y%m%d%H%M%S)"
 
-  build_all 1 "$skip_frontend"
+  local skip_arg="$skip_frontend"
+  if [[ "$skip_arg" != "1" ]]; then
+    command -v npm >/dev/null || fail "npm not found"
+    command -v cargo >/dev/null || fail "cargo not found"
+    log "building frontend (web/dist) ..."
+    (cd "$ROOT/web" && { [[ -d node_modules ]] || npm ci; } && npm run build)
+  else
+    [[ -f "$ROOT/web/dist/index.html" ]] || fail "web/dist/index.html missing (cannot skip frontend)"
+  fi
+  case "$TARGET" in
+    x86_64-*) [[ "$(uname -m)" == "x86_64" ]] || fail "target $TARGET does not match host $(uname -m)" ;;
+    aarch64-*) [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]] || fail "target $TARGET does not match host $(uname -m)" ;;
+  esac
+  log "building Rust release binary for $TARGET ..."
+  (cd "$ROOT" && cargo build --release --locked --target "$TARGET")
   local bin="$ROOT/target/$TARGET/release/mechmind-backend"
   [[ -x "$bin" ]] || fail "binary missing: $bin"
 
@@ -175,6 +189,7 @@ build_release() {
   fi
   cp "$ROOT/scripts/mechmind.sh" "$stage/scripts/mechmind.sh"
   chmod 0755 "$stage/scripts/mechmind.sh"
+  cp "$ROOT/.env.example" "$stage/.env.example"
   cp "$ROOT/README.md" "$stage/README.md" 2>/dev/null || true
   cat > "$stage/PACKAGE.txt" <<EOF
 name=mechmind-nexus
@@ -210,17 +225,21 @@ install_package() {
   mkdir -p "$dest" "$dest/data/uploads" "$dest/models" "$env_dir" "$systemd_dir"
   chown -R mechmind:mechmind "$dest/data" "$dest/models"
 
-  log "copying code (data/ and models/ are never replaced) ..."
+  log "copying code (data/, models/ and uploaded GLB are never replaced) ..."
   rm -rf "$dest.new"
   mkdir -p "$dest.new"
   cp -r "$src/bin" "$src/lib" "$src/web" "$src/assets3d" "$dest.new/"
   mkdir -p "$dest.new/scripts"
   [[ -f "$src/scripts/mechmind.sh" ]] && cp "$src/scripts/mechmind.sh" "$dest.new/scripts/"
+  [[ -f "$src/.env.example" ]] && cp "$src/.env.example" "$dest.new/.env.example"
   [[ -f "$src/README.md" ]] && cp "$src/README.md" "$dest.new/"
   [[ -f "$src/PACKAGE.txt" ]] && cp "$src/PACKAGE.txt" "$dest.new/"
+  # Replace only code/assets; data/ (database, uploads, user-uploaded GLB under
+  # data/uploads/glb) and models/ are kept untouched.
   find "$dest" -mindepth 1 -maxdepth 1 ! -name data ! -name models -exec rm -rf {} +
   cp -a "$dest.new/." "$dest/"
   rm -rf "$dest.new"
+  mkdir -p "$dest/data/uploads"
   chmod 0755 "$dest/bin/mechmind-backend"
   [[ -f "$dest/scripts/mechmind.sh" ]] && chmod 0755 "$dest/scripts/mechmind.sh"
   chown -R mechmind:mechmind "$dest"
@@ -235,7 +254,11 @@ install_package() {
 
   log "preparing environment file ..."
   if [[ ! -f "$env_dir/mechmind.env" ]]; then
-    env_template "$dest" > "$env_dir/mechmind.env"
+    if [[ -f "$dest/.env.example" ]]; then
+      ENV_EXAMPLE_FILE="$dest/.env.example" env_template "$dest" > "$env_dir/mechmind.env"
+    else
+      env_template "$dest" > "$env_dir/mechmind.env"
+    fi
     chmod 0600 "$env_dir/mechmind.env"
     log "created $env_dir/mechmind.env — fill in MECHMIND_JWT_SECRET before starting"
   else

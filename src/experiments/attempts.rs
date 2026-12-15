@@ -329,13 +329,16 @@ struct TaskRow {
     title: String,
     status: String,
     max_attempts: i64,
+    total_points: f64,
+    allow_resubmission: bool,
     start_at: Option<String>,
     due_at: Option<String>,
 }
 
 async fn load_task(pool: &sqlx::SqlitePool, task_id: i64) -> ApiResult<Option<TaskRow>> {
     Ok(sqlx::query_as::<_, TaskRow>(
-        "SELECT id, offering_id, task_type, experiment_id, title, status, max_attempts, start_at, due_at \
+        "SELECT id, offering_id, task_type, experiment_id, title, status, max_attempts, total_points, \
+         CAST(allow_resubmission AS INTEGER) != 0 AS allow_resubmission, start_at, due_at \
          FROM teaching_tasks WHERE id = ?",
     )
     .bind(task_id)
@@ -427,6 +430,18 @@ async fn validate_task_link(
     if let Some(due_at) = task.due_at.as_deref() {
         if now_after(&now, due_at) {
             return Err(ApiError::conflict("教学任务已截止"));
+        }
+    }
+    if task.task_type == "assignment" && !task.allow_resubmission && !for_submit {
+        let existing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM experiment_attempts WHERE user_id = ? AND teaching_task_id = ? AND status = 'submitted'",
+        )
+        .bind(user.id)
+        .bind(task.id)
+        .fetch_one(pool)
+        .await?;
+        if existing >= 1 {
+            return Err(ApiError::conflict("该任务不允许重新提交"));
         }
     }
     if task.max_attempts > 0 {
@@ -864,6 +879,11 @@ pub async fn submit_attempt(
     .await?;
 
     if let Some(task) = &task {
+        // Experiment auto-grade is 0-100; task submission stores the score on the
+        // task's own total_points scale.
+        let scaled_score = attempt
+            .score
+            .map(|score| ((score / 100.0 * task.total_points) * 100.0).round() / 100.0);
         let goal = config
             .get("guide")
             .and_then(|v| v.get("goal"))
@@ -901,11 +921,12 @@ pub async fn submit_attempt(
                 "submitted"
             };
             sqlx::query(
-                "UPDATE task_submissions SET status = ?, score = ?, max_score = 100.0, answer_json = ?, \
+                "UPDATE task_submissions SET status = ?, score = ?, max_score = ?, answer_json = ?, \
                  content_text = ?, submitted_at = COALESCE(submitted_at, ?), updated_at = ? WHERE id = ?",
             )
             .bind(next_status)
-            .bind(attempt.score)
+            .bind(scaled_score)
+            .bind(task.total_points)
             .bind(&answer_json)
             .bind(&content_text)
             .bind(&now)
@@ -936,12 +957,13 @@ pub async fn submit_attempt(
                     "submitted"
                 };
                 sqlx::query(
-                    "UPDATE task_submissions SET experiment_attempt_id = ?, status = ?, score = ?, max_score = 100.0, \
+                    "UPDATE task_submissions SET experiment_attempt_id = ?, status = ?, score = ?, max_score = ?, \
                      answer_json = ?, content_text = ?, submitted_at = COALESCE(submitted_at, ?), updated_at = ? WHERE id = ?",
                 )
                 .bind(attempt.id)
                 .bind(next_status)
-                .bind(attempt.score)
+                .bind(scaled_score)
+                .bind(task.total_points)
                 .bind(&answer_json)
                 .bind(&content_text)
                 .bind(&now)
@@ -962,7 +984,7 @@ pub async fn submit_attempt(
                     "INSERT INTO task_submissions(task_id, student_id, status, attempt_no, content_text, answer_json, \
                      started_at, submitted_at, score, max_score, teacher_score, teacher_feedback, experiment_attempt_id, \
                      created_at, updated_at) \
-                     VALUES (?, ?, 'submitted', ?, ?, ?, ?, ?, ?, 100.0, NULL, '', ?, ?, ?)",
+                     VALUES (?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)",
                 )
                 .bind(task.id)
                 .bind(attempt.user_id)
@@ -971,7 +993,8 @@ pub async fn submit_attempt(
                 .bind(&answer_json)
                 .bind(&attempt.started_at)
                 .bind(&now)
-                .bind(attempt.score)
+                .bind(scaled_score)
+                .bind(task.total_points)
                 .bind(attempt.id)
                 .bind(&now)
                 .bind(&now)

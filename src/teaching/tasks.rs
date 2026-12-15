@@ -50,6 +50,9 @@ pub struct TaskRow {
     pub quiz_resource_id: Option<i64>,
     pub assignment_instructions: String,
     pub max_attempts: i64,
+    pub total_points: f64,
+    pub rubric_json: String,
+    pub allow_resubmission: bool,
     pub start_at: Option<String>,
     pub due_at: Option<String>,
     pub status: String,
@@ -62,7 +65,8 @@ pub struct TaskRow {
 pub async fn get_task_or_404(pool: &sqlx::SqlitePool, task_id: i64) -> ApiResult<TaskRow> {
     sqlx::query_as::<_, TaskRow>(
         "SELECT id, offering_id, task_type, title, description, chapter_kp_id, quiz_resource_id, \
-         assignment_instructions, max_attempts, start_at, due_at, status, experiment_id, created_by, created_at, updated_at \
+         assignment_instructions, max_attempts, total_points, rubric_json, CAST(allow_resubmission AS INTEGER) != 0 AS allow_resubmission, \
+         start_at, due_at, status, experiment_id, created_by, created_at, updated_at \
          FROM teaching_tasks WHERE id = ?",
     )
     .bind(task_id)
@@ -75,6 +79,7 @@ pub async fn get_task_or_404(pool: &sqlx::SqlitePool, task_id: i64) -> ApiResult
 pub struct QuizQuestionRow {
     pub quiz_item_id: i64,
     pub order_index: i64,
+    pub points: f64,
     pub question_type: String,
     pub stem: String,
     pub options_json: String,
@@ -91,7 +96,7 @@ pub async fn task_question_rows(
     task_id: i64,
 ) -> ApiResult<Vec<QuizQuestionRow>> {
     let rows: Vec<QuizQuestionRow> = sqlx::query_as(
-        "SELECT tqi.quiz_item_id, tqi.order_index, qi.question_type, qi.stem, qi.options_json, \
+        "SELECT tqi.quiz_item_id, tqi.order_index, tqi.points, qi.question_type, qi.stem, qi.options_json, \
          qi.answer, qi.explanation, qi.difficulty, qi.kp_id, qi.resource_id, qi.course_id \
          FROM task_quiz_items tqi JOIN quiz_items qi ON qi.id = tqi.quiz_item_id \
          WHERE tqi.task_id = ? ORDER BY tqi.order_index ASC, tqi.quiz_item_id ASC",
@@ -152,7 +157,7 @@ pub fn question_payload(
         id: row.quiz_item_id,
         task_id,
         quiz_item_id: row.quiz_item_id,
-        points: 1.0,
+        points: row.points,
         order_index: row.order_index,
         question_type: row.question_type.clone(),
         stem: row.stem.clone(),
@@ -323,9 +328,9 @@ pub async fn task_payload(
         due_at: task.due_at.clone(),
         status: task.status.clone(),
         max_attempts: task.max_attempts,
-        total_points: DEFAULT_TOTAL_POINTS,
-        rubric_json: Vec::new(),
-        allow_resubmission: true,
+        total_points: task.total_points,
+        rubric_json: parse_rubric(&task.rubric_json),
+        allow_resubmission: task.allow_resubmission,
         created_by: task.created_by,
         created_at: task.created_at.clone(),
         updated_at: task.updated_at.clone(),
@@ -367,6 +372,7 @@ struct QuestionInput {
 struct ValidatedQuestion {
     quiz_item_id: i64,
     order_index: i64,
+    points: f64,
 }
 
 async fn validate_kp_in_course(
@@ -454,13 +460,12 @@ async fn validate_quiz_questions(
                 row.quiz_item_id
             )));
         }
-        if let Some(points) = row.points {
-            if !points.is_finite() || points <= 0.0 {
-                return Err(ApiError::unprocessable(format!(
-                    "第 {} 题分值必须大于 0",
-                    index + 1
-                )));
-            }
+        let points = row.points.unwrap_or(1.0);
+        if !points.is_finite() || points <= 0.0 {
+            return Err(ApiError::unprocessable(format!(
+                "第 {} 题分值必须大于 0",
+                index + 1
+            )));
         }
         let order_index = row.order_index.unwrap_or((index + 1) as i64);
         if order_index <= 0 {
@@ -486,6 +491,7 @@ async fn validate_quiz_questions(
         cleaned.push(ValidatedQuestion {
             quiz_item_id: row.quiz_item_id,
             order_index,
+            points,
         });
     }
     cleaned.sort_by_key(|row| row.order_index);
@@ -560,13 +566,88 @@ fn validate_max_attempts(value: i64) -> ApiResult<i64> {
     Ok(value)
 }
 
-fn validate_total_points(value: Option<f64>) -> ApiResult<()> {
-    if let Some(points) = value {
-        if !points.is_finite() || points <= 0.0 {
-            return Err(ApiError::unprocessable("任务满分必须大于 0"));
+fn parse_rubric(raw: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn normalize_rubric(value: Option<&Value>) -> ApiResult<String> {
+    match value {
+        None | Some(Value::Null) => Ok("[]".to_string()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return Err(ApiError::unprocessable(format!(
+                        "评分要点第 {} 项必须是对象",
+                        index + 1
+                    )));
+                };
+                let name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    return Err(ApiError::unprocessable(format!(
+                        "评分要点第 {} 项缺少名称",
+                        index + 1
+                    )));
+                }
+                let points = obj.get("points").and_then(|v| v.as_f64());
+                let Some(points) = points else {
+                    return Err(ApiError::unprocessable(format!(
+                        "评分要点「{name}」缺少分值"
+                    )));
+                };
+                if !points.is_finite() || points <= 0.0 {
+                    return Err(ApiError::unprocessable(format!(
+                        "评分要点「{name}」的分值必须大于 0"
+                    )));
+                }
+                out.push(serde_json::json!({
+                    "name": name,
+                    "points": points,
+                    "description": obj.get("description").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                    "key_condition": obj.get("key_condition").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                    "order_index": obj.get("order_index").and_then(|v| v.as_i64()).unwrap_or((index + 1) as i64),
+                }));
+            }
+            if out.len() > 20 {
+                return Err(ApiError::unprocessable("评分要点不能超过 20 项"));
+            }
+            Ok(serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string()))
+        }
+        Some(_) => Err(ApiError::unprocessable("评分要点必须是数组")),
+    }
+}
+
+/// Total task points: explicit value, otherwise sum of selected question points,
+/// otherwise the default 100.
+fn resolve_total_points(
+    explicit: Option<f64>,
+    questions: &[ValidatedQuestion],
+    fallback: f64,
+) -> ApiResult<f64> {
+    if let Some(points) = explicit {
+        return validate_total_points(points);
+    }
+    if !questions.is_empty() {
+        let sum: f64 = questions.iter().map(|q| q.points).sum();
+        if sum > 0.0 {
+            return Ok(sum);
         }
     }
-    Ok(())
+    Ok(fallback)
+}
+
+fn validate_total_points(value: f64) -> ApiResult<f64> {
+    if !value.is_finite() || value <= 0.0 || value > 10000.0 {
+        return Err(ApiError::unprocessable("任务满分必须大于 0 且不超过 10000"));
+    }
+    Ok(value)
 }
 
 fn validate_time_range(start: Option<&str>, due: Option<&str>) -> ApiResult<()> {
@@ -589,11 +670,12 @@ async fn replace_quiz_questions(
         .await?;
     for row in questions {
         sqlx::query(
-            "INSERT INTO task_quiz_items(task_id, quiz_item_id, order_index) VALUES (?, ?, ?)",
+            "INSERT INTO task_quiz_items(task_id, quiz_item_id, order_index, points) VALUES (?, ?, ?, ?)",
         )
         .bind(task_id)
         .bind(row.quiz_item_id)
         .bind(row.order_index)
+        .bind(row.points)
         .execute(&mut **tx)
         .await?;
     }
@@ -655,8 +737,8 @@ async fn create_task(
     let due_at = parse_opt_datetime(payload.due_at.as_deref())?;
     validate_time_range(start_at.as_deref(), due_at.as_deref())?;
     let max_attempts = validate_max_attempts(payload.max_attempts.unwrap_or(1))?;
-    validate_total_points(payload.total_points)?;
-    let _ = (&payload.rubric_json, &payload.allow_resubmission);
+    let rubric_json = normalize_rubric(payload.rubric_json.as_ref())?;
+    let allow_resubmission = payload.allow_resubmission.unwrap_or(false);
     let kp_input = payload.chapter_kp_id.or(payload.knowledge_point_id);
     let mut chapter_kp_id: Option<i64> = None;
     let mut quiz_resource_id: Option<i64> = None;
@@ -707,6 +789,7 @@ async fn create_task(
                     .map(|(i, id)| ValidatedQuestion {
                         quiz_item_id: id,
                         order_index: (i + 1) as i64,
+                        points: 1.0,
                     })
                     .collect();
             } else {
@@ -753,14 +836,16 @@ async fn create_task(
         }
         _ => unreachable!(),
     }
+    let total_points =
+        resolve_total_points(payload.total_points, &validated_questions, DEFAULT_TOTAL_POINTS)?;
 
     let now = now_iso();
     let mut tx = state.db.begin().await?;
     lock_transaction_for_write(&mut tx, user.id).await?;
     let res = sqlx::query(
         "INSERT INTO teaching_tasks(offering_id, task_type, title, description, chapter_kp_id, quiz_resource_id, \
-         assignment_instructions, max_attempts, start_at, due_at, status, experiment_id, created_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)",
+         assignment_instructions, max_attempts, total_points, rubric_json, allow_resubmission, start_at, due_at, status, experiment_id, created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)",
     )
     .bind(offering_id)
     .bind(&task_type)
@@ -770,6 +855,9 @@ async fn create_task(
     .bind(quiz_resource_id)
     .bind(&assignment_instructions)
     .bind(max_attempts)
+    .bind(total_points)
+    .bind(&rubric_json)
+    .bind(allow_resubmission as i64)
     .bind(&start_at)
     .bind(&due_at)
     .bind(experiment_id)
@@ -858,8 +946,11 @@ async fn update_task(
         Some(value) => validate_max_attempts(value)?,
         None => task.max_attempts,
     };
-    validate_total_points(payload.total_points)?;
-    let _ = (&payload.rubric_json, &payload.allow_resubmission);
+    let rubric_json = match payload.rubric_json.as_ref() {
+        Some(value) => normalize_rubric(Some(value))?,
+        None => task.rubric_json.clone(),
+    };
+    let allow_resubmission = payload.allow_resubmission.unwrap_or(task.allow_resubmission);
 
     let mut chapter_kp_id = task.chapter_kp_id;
     let kp_update = payload.chapter_kp_id.or(payload.knowledge_point_id);
@@ -963,6 +1054,7 @@ async fn update_task(
                     .map(|(i, id)| ValidatedQuestion {
                         quiz_item_id: id,
                         order_index: (i + 1) as i64,
+                        points: 1.0,
                     })
                     .collect(),
             );
@@ -971,12 +1063,24 @@ async fn update_task(
         }
     }
 
+    let total_points = if let Some(value) = payload.total_points {
+        validate_total_points(value)?
+    } else if let Some(questions) = new_questions.as_ref() {
+        if questions.is_empty() {
+            task.total_points
+        } else {
+            questions.iter().map(|q| q.points).sum()
+        }
+    } else {
+        task.total_points
+    };
     let now = now_iso();
     let mut tx = state.db.begin().await?;
     lock_transaction_for_write(&mut tx, user.id).await?;
     sqlx::query(
         "UPDATE teaching_tasks SET title = ?, description = ?, chapter_kp_id = ?, quiz_resource_id = ?, \
-         assignment_instructions = ?, max_attempts = ?, start_at = ?, due_at = ?, experiment_id = ?, updated_at = ? \
+         assignment_instructions = ?, max_attempts = ?, total_points = ?, rubric_json = ?, allow_resubmission = ?, \
+         start_at = ?, due_at = ?, experiment_id = ?, updated_at = ? \
          WHERE id = ?",
     )
     .bind(&title)
@@ -985,6 +1089,9 @@ async fn update_task(
     .bind(quiz_resource_id)
     .bind(&assignment_instructions)
     .bind(max_attempts)
+    .bind(total_points)
+    .bind(&rubric_json)
+    .bind(allow_resubmission as i64)
     .bind(&start_at)
     .bind(&due_at)
     .bind(experiment_id)
@@ -1145,7 +1252,8 @@ async fn list_offering_tasks(
     let status = params.status.filter(|v| !v.is_empty());
     let rows: Vec<TaskRow> = sqlx::query_as(
         "SELECT id, offering_id, task_type, title, description, chapter_kp_id, quiz_resource_id, \
-         assignment_instructions, max_attempts, start_at, due_at, status, experiment_id, created_by, created_at, updated_at \
+         assignment_instructions, max_attempts, total_points, rubric_json, CAST(allow_resubmission AS INTEGER) != 0 AS allow_resubmission, \
+         start_at, due_at, status, experiment_id, created_by, created_at, updated_at \
          FROM teaching_tasks WHERE offering_id = ? AND (? IS NULL OR task_type = ?) AND (? IS NULL OR status = ?) \
          ORDER BY id DESC",
     )
@@ -1292,7 +1400,7 @@ pub async fn task_stats(pool: &sqlx::SqlitePool, task: &TaskRow) -> ApiResult<Ta
             }
         });
         if let Some(score) = final_score {
-            scores.push(score / DEFAULT_TOTAL_POINTS);
+            scores.push(score / task.total_points.max(f64::EPSILON));
         }
         let (username, email) = users.get(student_id).cloned().unwrap_or_default();
         let started_at = rows
@@ -1318,7 +1426,7 @@ pub async fn task_stats(pool: &sqlx::SqlitePool, task: &TaskRow) -> ApiResult<Ta
             latest_submission_id: latest.map(|r| r.id),
             grading_status: latest.map(|r| map_grading_status(&r.status)),
             final_score,
-            total_points: DEFAULT_TOTAL_POINTS,
+            total_points: task.total_points,
             overdue: is_overdue,
         });
     }
@@ -1380,7 +1488,7 @@ async fn get_task_stats(
     Ok(Json(TaskStatsEnvelope {
         title: task.title.clone(),
         due_at: task.due_at.clone(),
-        total_points: DEFAULT_TOTAL_POINTS,
+        total_points: task.total_points,
         stats,
     }))
 }
@@ -1589,9 +1697,9 @@ async fn build_student_task_payload(
         start_at: task.start_at.clone(),
         due_at: task.due_at.clone(),
         status: task.status.clone(),
-        total_points: DEFAULT_TOTAL_POINTS,
+        total_points: task.total_points,
         max_attempts: task.max_attempts,
-        allow_resubmission: true,
+        allow_resubmission: task.allow_resubmission,
         question_count: if task.task_type == "quiz" {
             question_count
         } else {
@@ -1607,7 +1715,7 @@ async fn build_student_task_payload(
         latest_submission_id: latest.map(|r| r.id),
         latest_grading_status: latest.map(|r| map_grading_status(&r.status)),
         final_score,
-        rubric_json: Vec::new(),
+        rubric_json: parse_rubric(&task.rubric_json),
         questions: None,
         submissions: None,
     };
@@ -1763,7 +1871,8 @@ async fn list_my_tasks(
     let task_type = params.task_type.filter(|v| !v.is_empty());
     let mut qb = QueryBuilder::<Sqlite>::new(
         "SELECT id, offering_id, task_type, title, description, chapter_kp_id, quiz_resource_id, \
-         assignment_instructions, max_attempts, start_at, due_at, status, experiment_id, created_by, created_at, updated_at \
+         assignment_instructions, max_attempts, total_points, rubric_json, CAST(allow_resubmission AS INTEGER) != 0 AS allow_resubmission, \
+         start_at, due_at, status, experiment_id, created_by, created_at, updated_at \
          FROM teaching_tasks WHERE status IN ('published', 'closed') AND offering_id IN (",
     );
     {
@@ -1886,6 +1995,22 @@ async fn start_my_task(
             .await?;
         }
     }
+    let finished_attempts = existing
+        .iter()
+        .filter(|(_, status, _)| status != "in_progress")
+        .count() as i64;
+    let has_in_progress = existing.iter().any(|(_, status, _)| status == "in_progress");
+    let resubmission_blocked =
+        task.task_type == "assignment" && !task.allow_resubmission && finished_attempts >= 1;
+    if resubmission_blocked
+        || (!has_in_progress && task.max_attempts > 0 && finished_attempts >= task.max_attempts)
+    {
+        return Err(ApiError::conflict(if resubmission_blocked {
+            "该任务不允许重新提交"
+        } else {
+            "已达到该任务允许的最大作答次数"
+        }));
+    }
     if existing.is_empty() {
         sqlx::query(
             "INSERT INTO task_submissions(task_id, student_id, status, attempt_no, content_text, answer_json, started_at, created_at, updated_at) \
@@ -1956,9 +2081,11 @@ async fn complete_my_task(
         if let Some(id) = in_progress_id {
             sqlx::query(
                 "UPDATE task_submissions SET status = 'graded', content_text = '', answer_json = '{\"source\":\"chapter_complete\"}', \
-                 submitted_at = ?, score = 100.0, max_score = 100.0, graded_at = ?, updated_at = ? WHERE id = ?",
+                 submitted_at = ?, score = ?, max_score = ?, graded_at = ?, updated_at = ? WHERE id = ?",
             )
             .bind(&now)
+            .bind(task.total_points)
+            .bind(task.total_points)
             .bind(&now)
             .bind(&now)
             .bind(id)

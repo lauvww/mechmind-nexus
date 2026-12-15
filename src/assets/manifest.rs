@@ -13,24 +13,15 @@ fn is_truthy(value: &Value) -> bool {
     }
 }
 
-/// Canonical manifest node names. Only `nodes` object maps are canonical; the
-/// array fallback is kept purely for tolerant reads of historical rows.
+/// Canonical manifest node names (`nodes` is always an object map).
 pub fn manifest_node_names(manifest: &Value) -> Vec<String> {
     let Some(nodes) = manifest.get("nodes") else {
         return Vec::new();
     };
-    if let Some(map) = nodes.as_object() {
-        return map.keys().filter(|key| !key.is_empty()).cloned().collect();
-    }
-    if let Some(items) = nodes.as_array() {
-        return items
-            .iter()
-            .filter_map(|item| item.as_str())
-            .filter(|name| !name.is_empty())
-            .map(|name| name.to_string())
-            .collect();
-    }
-    Vec::new()
+    nodes
+        .as_object()
+        .map(|map| map.keys().filter(|key| !key.is_empty()).cloned().collect())
+        .unwrap_or_default()
 }
 
 pub fn manifest_node_labels(manifest: &Value) -> BTreeMap<String, String> {
@@ -51,14 +42,6 @@ pub fn manifest_node_labels(manifest: &Value) -> BTreeMap<String, String> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| name.clone());
             labels.insert(name.clone(), label);
-        }
-    } else if let Some(items) = nodes.as_array() {
-        for item in items {
-            if let Some(name) = item.as_str() {
-                if !name.is_empty() {
-                    labels.insert(name.to_string(), name.to_string());
-                }
-            }
         }
     }
     labels
@@ -90,21 +73,8 @@ pub fn manifest_node_set(manifest: &Value) -> HashSet<String> {
     manifest_node_names(manifest).into_iter().collect()
 }
 
-/// Strict canonical manifest normalization for API writes.
+/// Canonical manifest normalization (single format, no legacy array fallback).
 pub fn normalize_manifest(value: &Value) -> Result<Value, String> {
-    normalize_manifest_inner(value, false)
-}
-
-/// Import-time normalization tolerates `nodes: [..]` arrays and converts
-/// them into the canonical `nodes` object map without touching the source file.
-pub fn normalize_manifest_for_import(value: &Value) -> Result<Value, String> {
-    normalize_manifest_inner(value, true)
-}
-
-fn normalize_manifest_inner(
-    value: &Value,
-    allow_nodes_array: bool,
-) -> Result<Value, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "manifest 必须是 JSON 对象".to_string())?;
@@ -115,24 +85,6 @@ fn normalize_manifest_inner(
         .ok_or_else(|| "manifest.nodes 必须为对象（节点名 → {label,...}）".to_string())?;
     let nodes_obj: Map<String, Value> = match nodes_value {
         Value::Object(map) => map.clone(),
-        Value::Array(items) if allow_nodes_array => {
-            let mut map = Map::new();
-            for item in items {
-                let Some(name) = item.as_str() else {
-                    return Err("manifest.nodes 数组只能包含非空节点名".to_string());
-                };
-                if name.trim().is_empty() {
-                    return Err("manifest.nodes 节点名不能为空".to_string());
-                }
-                map.insert(name.to_string(), json!({ "label": name }));
-            }
-            map
-        }
-        Value::Array(_) => {
-            return Err(
-                "manifest.nodes 必须为对象映射（节点名 → {label,...}），不支持数组形式".to_string(),
-            );
-        }
         _ => return Err("manifest.nodes 必须为对象映射（节点名 → {label,...}）".to_string()),
     };
     let mut norm_nodes = Map::new();

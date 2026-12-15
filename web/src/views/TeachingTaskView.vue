@@ -245,7 +245,7 @@ function buildPayload(): api.TaskCreatePayload | null {
     description: form.description,
     start_at: fromLocalInput(form.start_at),
     due_at: fromLocalInput(form.due_at),
-    max_attempts: Number(form.max_attempts) || 0,
+    max_attempts: Number(form.max_attempts) || 1,
     allow_resubmission: form.task_type === 'assignment' ? form.allow_resubmission : false,
   }
   if (form.task_type === 'chapter') {
@@ -495,8 +495,8 @@ function back(): void {
               />
             </el-form-item>
             <el-form-item label="允许次数">
-              <el-input-number v-model="form.max_attempts" :min="0" :max="1000" />
-              <span class="mm-muted form-hint">0 表示不限制次数</span>
+              <el-input-number v-model="form.max_attempts" :min="1" :max="1000" />
+              <span class="mm-muted form-hint">允许提交的次数上限（1~1000）</span>
             </el-form-item>
           </template>
           <el-form-item v-if="form.task_type === 'assignment'" label="重复提交">

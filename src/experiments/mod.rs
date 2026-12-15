@@ -3,7 +3,6 @@ pub mod builtins;
 pub mod config;
 mod grading;
 
-use std::path::Path as FsPath;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -341,7 +340,7 @@ pub async fn experiment_payload(
 
 pub(crate) async fn validate_config_for_asset(
     pool: &SqlitePool,
-    assets_dir: &FsPath,
+    app_config: &crate::config::Config,
     config_value: &Value,
     asset_id: i64,
     require_ready: bool,
@@ -369,7 +368,7 @@ pub(crate) async fn validate_config_for_asset(
         require_ready,
     );
     if require_ready && !glb_path.trim().is_empty() {
-        match crate::assets::validate_glb_path_in(assets_dir, &glb_path) {
+        match crate::assets::validate_glb_path_in(app_config, &glb_path) {
             Ok(()) => {}
             Err(message) => report.errors.push(message),
         }
@@ -472,20 +471,6 @@ async fn set_experiment_kps(
             .await?;
         }
     }
-    let existing_links: Vec<(i64,)> =
-        sqlx::query_as("SELECT kp_id FROM kp_experiment_links WHERE experiment_id = ?")
-            .bind(experiment_id)
-            .fetch_all(pool)
-            .await?;
-    for (kp_id,) in existing_links {
-        if !kp_ids.contains(&kp_id) {
-            sqlx::query("DELETE FROM kp_experiment_links WHERE experiment_id = ? AND kp_id = ?")
-                .bind(experiment_id)
-                .bind(kp_id)
-                .execute(pool)
-                .await?;
-        }
-    }
     for (index, kp_id) in kp_ids.iter().enumerate() {
         let order = ((index + 1) * 10) as i64;
         sqlx::query(
@@ -497,31 +482,12 @@ async fn set_experiment_kps(
         .bind(order)
         .execute(pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO kp_experiment_links(kp_id, experiment_id, display_order, learning_note) \
-             VALUES (?, ?, ?, '') ON CONFLICT(kp_id, experiment_id) DO UPDATE SET display_order = excluded.display_order",
-        )
-        .bind(kp_id)
-        .bind(experiment_id)
-        .bind(order)
-        .execute(pool)
-        .await?;
     }
     Ok(())
 }
 
 fn extract_config_input<'a>(obj: &'a Map<String, Value>) -> Option<&'a Value> {
-    if let Some(v) = obj.get("config") {
-        if !v.is_null() {
-            return Some(v);
-        }
-    }
-    if let Some(v) = obj.get("config_json") {
-        if !v.is_null() {
-            return Some(v);
-        }
-    }
-    None
+    obj.get("config").filter(|v| !v.is_null())
 }
 
 fn extract_difficulty(obj: &Map<String, Value>, config: &Value) -> Result<String, ApiError> {
@@ -779,7 +745,7 @@ async fn validate_config(
         .map_err(ApiError::unprocessable)?;
     let report = validate_config_for_asset(
         &state.db,
-        &state.config.assets_dir,
+        &state.config,
         &normalized,
         asset_id,
         true,
@@ -835,7 +801,7 @@ async fn create_experiment(
         .map_err(ApiError::unprocessable)?;
     let report = validate_config_for_asset(
         &state.db,
-        &state.config.assets_dir,
+        &state.config,
         &normalized,
         asset_id,
         false,
@@ -975,7 +941,7 @@ async fn update_experiment(
     let require_ready = exp.status == "published";
     let report = validate_config_for_asset(
         &state.db,
-        &state.config.assets_dir,
+        &state.config,
         &normalized,
         asset_id,
         require_ready,
@@ -1066,7 +1032,7 @@ async fn preview_experiment(
         .map_err(ApiError::unprocessable)?;
     let report = validate_config_for_asset(
         &state.db,
-        &state.config.assets_dir,
+        &state.config,
         &normalized,
         exp.asset_id,
         true,
@@ -1109,7 +1075,7 @@ async fn publish_experiment(
         .map_err(ApiError::unprocessable)?;
     let report = validate_config_for_asset(
         &state.db,
-        &state.config.assets_dir,
+        &state.config,
         &normalized,
         exp.asset_id,
         true,

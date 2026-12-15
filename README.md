@@ -149,13 +149,14 @@ scripts/mechmind.sh restart --build
 scripts/mechmind.sh release --version 0.1.0 \
   --onnxruntime-dir /path/to/onnxruntime-linux-x64-1.31.0/lib
 
-# 在服务器安装
-sudo scripts/mechmind.sh install dist/mechmind-nexus /opt/mechmind-nexus
-sudo nano /etc/mechmind/mechmind.env
+# 把 dist/*.tar.gz 与 .sha256 上传到服务器，解压后安装
+tar -xzf mechmind-nexus-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sudo scripts/mechmind.sh install mechmind-nexus /opt/mechmind-nexus
+sudo nano /etc/mechmind/mechmind.env   # 必填 MECHMIND_JWT_SECRET（模板占位值会被拒绝）
 sudo systemctl start mechmind-backend
 ```
 
-安装脚本只替换代码与配置资产，**不会覆盖 `data/` 和 `models/`**；升级时保留数据库、上传文件和模型。
+安装脚本只替换代码与配置资产，**不会覆盖 `data/`、`models/` 与 `data/uploads/glb` 中用户上传的 GLB**；升级时保留数据库、上传文件和模型。内置 GLB 位于 `assets3d/models`，用户上传的 GLB 位于 `data/uploads/glb`（两者以同一 `glb_path` 相对路径引用）。
 
 数据库、上传目录、模型目录、前端产物、ONNX Runtime 路径与全部 `MECHMIND_*` 配置都只放在环境文件（`.env` / `/etc/mechmind/mechmind.env`）中；systemd 单元只有 `EnvironmentFile=` 指向该文件，不再写任何 `Environment=`。服务默认只监听回环地址，由 Nginx/Caddy 终止 TLS。
 
@@ -201,7 +202,7 @@ scripts/mechmind.sh env > /tmp/mechmind.env
 
 ## 三维资产与虚拟实验
 
-- 三维资产只接受 GLB，服务端不做 CAD 转换；GLB 文件体积较大，不随 Git 仓库发布，克隆后需放入 `assets3d/models/` 或使用发布包。
+- 三维资产只接受 GLB，服务端不做 CAD 转换；GLB 文件体积较大，不随 Git 仓库发布，克隆后需放入 `assets3d/models/` 或使用发布包。教师上传的 GLB 写入 `data/uploads/glb`（持久化数据目录），不随版本替换；下载接口按资产可见性鉴权。
 - 每个模型配一份 `assets3d/manifests/<模型名>.json`，描述节点、运动、爆炸、装配步骤、约束图与可调几何。
 - 参数化图元（曲柄滑块、平行四边形）由前端按几何参数生成；四杆 GLB 支持按杆长沿轴向缩放并重新对齐铰点，约束图与曲线同步更新。
 - 齿轮系的齿形已烘焙在 GLB 中，不提供齿数/模数的假参数。

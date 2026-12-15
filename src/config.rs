@@ -71,6 +71,12 @@ impl Config {
             .ok_or_else(|| {
                 "MECHMIND_JWT_SECRET must be set to at least 32 characters".to_string()
             })?;
+        if is_placeholder_secret(&jwt_secret) {
+            return Err(
+                "MECHMIND_JWT_SECRET is still the public template placeholder; generate a unique secret (e.g. `openssl rand -hex 32`)"
+                    .to_string(),
+            );
+        }
         let models_dir = PathBuf::from(env_or("MECHMIND_MODELS_DIR", "models"));
         let embedding_model_dir = env::var("MECHMIND_EMBEDDING_MODEL_DIR")
             .ok()
@@ -120,3 +126,41 @@ impl Config {
 }
 
 pub const LLM_KEY_ENV_PREFIX: &str = "MECHMIND_LLM_KEY_";
+
+impl Config {
+    /// User-uploaded GLB models live under the writable data directory; bundled
+    /// models live under `assets3d/models`. Both are addressed by the same
+    /// relative `assets.glb_path`.
+    pub fn uploaded_glb_dir(&self) -> PathBuf {
+        self.upload_dir.join("glb")
+    }
+
+    pub fn resolve_glb_file(&self, relative: &str) -> Option<PathBuf> {
+        if relative.is_empty()
+            || relative.contains("..")
+            || relative.contains('\\')
+            || relative.starts_with('/')
+        {
+            return None;
+        }
+        let uploaded = self.uploaded_glb_dir().join(relative);
+        if uploaded.is_file() {
+            return Some(uploaded);
+        }
+        let bundled = self.assets_dir.join("models").join(relative);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+        None
+    }
+}
+
+/// Public template values that must never be accepted as real secrets.
+pub fn is_placeholder_secret(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("replace-with")
+        || lower.contains("change-me")
+        || lower.contains("changeme")
+        || lower == "replace-with-at-least-32-random-characters"
+}

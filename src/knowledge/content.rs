@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,10 @@ pub fn router() -> Router<AppState> {
         .route("/knowledge/index/status", get(index_status))
         .route("/knowledge/index", post(rebuild_index))
         .route("/knowledge/chunks", get(list_chunks).post(create_chunks))
-        .route("/knowledge/chunks/upload", post(upload_chunks))
+        .route(
+            "/knowledge/chunks/upload",
+            post(upload_chunks).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
         .route(
             "/knowledge/chunks/{chunk_id}",
             get(get_chunk).patch(update_chunk).delete(delete_chunk),

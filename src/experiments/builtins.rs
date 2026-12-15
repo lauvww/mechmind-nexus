@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
@@ -9,11 +7,10 @@ use crate::experiments::validate_config_for_asset;
 
 pub async fn seed_builtin_experiments(
     pool: &SqlitePool,
-    assets_dir: &Path,
-    _upload_dir: &Path,
+    config: &crate::config::Config,
     admin_id: Option<i64>,
 ) -> ApiResult<Value> {
-    let experiments_dir = assets_dir.join("experiments");
+    let experiments_dir = config.assets_dir.join("experiments");
     let mut errors: Vec<String> = Vec::new();
     let mut files: Vec<std::path::PathBuf> = Vec::new();
     match tokio::fs::read_dir(&experiments_dir).await {
@@ -155,7 +152,7 @@ pub async fn seed_builtin_experiments(
                 }
             };
         let report =
-            validate_config_for_asset(pool, assets_dir, &normalized, asset_id, true).await?;
+            validate_config_for_asset(pool, config, &normalized, asset_id, true).await?;
         let valid = report
             .get("valid")
             .and_then(|v| v.as_bool())
@@ -226,14 +223,6 @@ pub async fn seed_builtin_experiments(
                 .bind(kp_id)
                 .execute(pool)
                 .await?;
-                sqlx::query(
-                    "INSERT OR IGNORE INTO kp_experiment_links(kp_id, experiment_id, display_order, learning_note) \
-                     VALUES (?, ?, 10, '')",
-                )
-                .bind(kp_id)
-                .bind(existing_id)
-                .execute(pool)
-                .await?;
             }
             updated += 1;
             continue;
@@ -271,14 +260,6 @@ pub async fn seed_builtin_experiments(
             )
             .bind(experiment_id)
             .bind(kp_id)
-            .execute(pool)
-            .await?;
-            sqlx::query(
-                "INSERT OR IGNORE INTO kp_experiment_links(kp_id, experiment_id, display_order, learning_note) \
-                 VALUES (?, ?, 10, '')",
-            )
-            .bind(kp_id)
-            .bind(experiment_id)
             .execute(pool)
             .await?;
         }
