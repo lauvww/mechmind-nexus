@@ -30,6 +30,9 @@ models/**/*.onnx
 models/**/*.safetensors
 models/**/*.bin
 
+# 3D 资产 GLB 模型（本地使用，不随 GitHub 仓库发布）
+*.glb
+
 # 编辑器/系统
 .DS_Store
 .idea/
