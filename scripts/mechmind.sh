@@ -86,14 +86,9 @@ RestrictSUIDSGID=true
 LockPersonality=true
 CapabilityBoundingSet=
 AmbientCapabilities=
-# Explicit, deterministic library load path for the bundled ONNX Runtime.
+# Only the dynamic loader path stays in the unit (it is not an app setting).
+# All MECHMIND_* configuration, including data/model paths, comes from EnvironmentFile.
 Environment=LD_LIBRARY_PATH=/opt/mechmind-nexus/lib
-Environment=MECHMIND_ORT_LIB=/opt/mechmind-nexus/lib/libonnxruntime.so.1
-Environment=MECHMIND_DB_PATH=/opt/mechmind-nexus/data/mechmind.db
-Environment=MECHMIND_UPLOAD_DIR=/opt/mechmind-nexus/data/uploads
-Environment=MECHMIND_MODELS_DIR=/opt/mechmind-nexus/models
-Environment=MECHMIND_ASSETS_DIR=/opt/mechmind-nexus/assets3d
-Environment=MECHMIND_WEB_DIR=/opt/mechmind-nexus/web/dist
 
 [Install]
 WantedBy=multi-user.target

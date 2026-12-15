@@ -158,7 +158,7 @@ sudo systemctl start mechmind-backend
 
 安装脚本只替换代码与配置资产，**不会覆盖 `data/` 和 `models/`**；升级时保留数据库、上传文件和模型。
 
-数据库、上传目录、模型目录、前端产物与 ONNX Runtime 路径全部通过环境变量指定。服务默认只监听回环地址，由 Nginx/Caddy 终止 TLS。
+数据库、上传目录、模型目录、前端产物与 ONNX Runtime 路径全部放在环境文件（`.env` / `/etc/mechmind/mechmind.env`）中；systemd 单元只保留 `EnvironmentFile=` 与动态库加载路径 `LD_LIBRARY_PATH=`。服务默认只监听回环地址，由 Nginx/Caddy 终止 TLS。
 
 ## 项目结构
 
