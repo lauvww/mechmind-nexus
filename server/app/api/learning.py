@@ -22,6 +22,7 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
@@ -53,6 +54,7 @@ from app.services.agents.progress import (
     sync_path_steps_completed,
     touch_progress,
 )
+from app.services.learning import wrong_questions as wrong_question_service
 
 router = APIRouter()
 
@@ -744,6 +746,80 @@ def complete_chapter(
     )
     session.commit()
     return {"progress": _progress_payload(row)}
+
+
+# ---------------------------------------------------------------------------
+# 学生错题本与复习中心
+# ---------------------------------------------------------------------------
+
+
+class WrongQuestionPracticeRequest(BaseModel):
+    answer: str = Field(default="", max_length=4000)
+
+
+@router.get("/wrong-questions", summary="我的错题本列表与统计")
+def list_wrong_questions_api(
+    course_uuid: Optional[str] = Query(default=None),
+    kp_id: Optional[int] = Query(default=None),
+    question_type: Optional[str] = Query(default=None),
+    review_status: Optional[str] = Query(default=None, pattern="^(new|reviewing|mastered)$"),
+    wrong_since: Optional[str] = Query(default=None, description="最近错误时间下界 YYYY-MM-DD"),
+    wrong_until: Optional[str] = Query(default=None, description="最近错误时间上界 YYYY-MM-DD"),
+    sort: str = Query(default="recent", pattern="^(recent|wrong_count|status)$"),
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """错题列表：只返回当前用户自己的错题；顶部统计按全部错题计算。"""
+    return wrong_question_service.list_wrong_questions(
+        session,
+        int(user.id),
+        course_uuid=course_uuid,
+        kp_id=kp_id,
+        question_type=question_type,
+        review_status=review_status,
+        wrong_since=wrong_since,
+        wrong_until=wrong_until,
+        sort=sort,
+    )
+
+
+@router.get("/wrong-questions/stats", summary="我的错题复习统计")
+def wrong_questions_stats_api(
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    data = wrong_question_service.list_wrong_questions(session, int(user.id))
+    return {"stats": data["stats"], "filters": data["filters"]}
+
+
+@router.get("/wrong-questions/{wrong_id}", summary="错题详情")
+def wrong_question_detail_api(
+    wrong_id: int,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    return wrong_question_service.wrong_question_detail(session, int(user.id), wrong_id)
+
+
+@router.get("/wrong-questions/{wrong_id}/attempts", summary="错题历史作答记录")
+def wrong_question_attempts_api(
+    wrong_id: int,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    return wrong_question_service.wrong_question_attempts(session, int(user.id), wrong_id)
+
+
+@router.post("/wrong-questions/{wrong_id}/practice", summary="错题重新练习（复用现有评分）")
+def wrong_question_practice_api(
+    wrong_id: int,
+    payload: WrongQuestionPracticeRequest,
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    return wrong_question_service.practice_wrong_question(
+        session, int(user.id), wrong_id, payload.answer
+    )
 
 
 __all__ = ["router"]

@@ -638,9 +638,9 @@ def update_chunk(
     session.add(row)
     # FTS5 行与正文同事务：正文改了必须重算 search_text/doc_len。
     if "content" in data:
-        fts_index.upsert_chunk_session(session, chunk_id, str(row.content))
+        fts_index.upsert_chunk_session(session, chunk_id, str(row.content), str(row.title))
     else:
-        fts_index.ensure_chunk_session(session, chunk_id, str(row.content))
+        fts_index.ensure_chunk_session(session, chunk_id, str(row.content), str(row.title))
     session.commit()
     session.refresh(row)
     fresh_links = _links_for(session, [chunk_id]).get(chunk_id, [])

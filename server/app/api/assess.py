@@ -21,7 +21,7 @@ from app.core.deps import can_edit, ensure_can_view, get_course_or_404
 from app.core.security import get_current_user
 from app.core.time import iso_utc
 from app.db import get_session
-from app.models import LearningResource, QuizAttempt, QuizItem, User, UserRole
+from app.models import CourseOffering, LearningResource, QuizAttempt, QuizItem, User, UserRole
 from app.services.agents import assess as assess_agent
 
 logger = logging.getLogger(__name__)
@@ -37,10 +37,11 @@ class AnswerItem(BaseModel):
 
 
 class AttemptRequest(BaseModel):
-    """提交一次作答。"""
+    """提交一次作答；``task_id`` 可选，用于关联教学班的测验任务。"""
 
     course_uuid: str = Field(min_length=1)
     resource_id: Optional[int] = None
+    task_id: Optional[int] = None
     answers: list[AnswerItem] = Field(min_length=1)
 
 
@@ -53,6 +54,22 @@ def submit_attempt(
     """批改作答，更新掌握度（EMA），返回逐题结果与薄弱知识点。"""
     course = get_course_or_404(session, body.course_uuid)
     ensure_can_view(user, course)
+
+    if body.task_id is not None:
+        # 教学班测验任务：复用同一批改流程，但由任务服务校验成员/时间/次数，
+        # 并将实际 QuizAttempt 通过提交记录关联到教学任务。
+        from app.services.teaching.task import get_task_or_404, submit_quiz_task
+
+        task = get_task_or_404(session, body.task_id)
+        offering = session.get(CourseOffering, task.offering_id)
+        if offering is None or offering.course_id != course.id:
+            raise HTTPException(status_code=422, detail="教学任务不属于该课程")
+        return submit_quiz_task(
+            session,
+            user,
+            task,
+            answers=[answer.model_dump() for answer in body.answers],
+        )
 
     if body.resource_id is not None:
         resource = session.get(LearningResource, body.resource_id)

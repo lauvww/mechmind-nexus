@@ -843,10 +843,13 @@ def test_runs_list_and_detail(client: TestClient, student_headers, corpus):
     listing = client.get("/api/v1/mechmind/runs", headers=student_headers).json()
     assert listing["count"] >= 1
     run_id = listing["runs"][0]["id"]
+    assert listing["runs"][0]["user_name"], "列表必须显示运行用户"
+    assert listing["runs"][0]["user_email"], "列表必须带用户邮箱"
 
     detail = client.get(f"/api/v1/mechmind/runs/{run_id}", headers=student_headers).json()
     assert detail["trace"], "详情必须包含完整 trace"
     assert isinstance(detail["input"], dict)
+    assert detail["user_name"] and detail["user_email"]
 
 
 def test_student_cannot_list_all_runs(client: TestClient, student_headers):

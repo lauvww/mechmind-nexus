@@ -78,7 +78,10 @@ def init_db(seed_admin: bool = True) -> None:
     with engine.begin() as conn:
         fts_index.ensure_schema(conn)
         chunk_count = int(
-            conn.exec_driver_sql("SELECT COUNT(*) FROM mm_knowledge_chunk").fetchone()[0]
+            conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM mm_knowledge_chunk "
+                "WHERE status='published' AND quality_status='approved'"
+            ).fetchone()[0]
         )
         search_count = int(
             conn.exec_driver_sql("SELECT COUNT(*) FROM mm_chunk_search").fetchone()[0]

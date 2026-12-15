@@ -9,7 +9,7 @@ services:
   api:
     build: .
     image: mechmind-nexus:latest
-    restart: unless-stopped
+    restart: "no"
     # 环境变量沿用 server/.env；里面的相对路径（data/... 与 ../models/...）
     # 正好对得上下面的挂载点，不用改。
     env_file: server/.env

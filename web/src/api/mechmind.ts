@@ -283,6 +283,7 @@ export async function completeStep(stepId: number): Promise<Record<string, unkno
 export async function submitAttempt(payload: {
   course_uuid: string
   resource_id?: number
+  task_id?: number
   answers: Array<{ quiz_item_id: number; answer: string }>
 }): Promise<{
   attempt_id: number
@@ -293,6 +294,10 @@ export async function submitAttempt(payload: {
   mastery: Array<{ kp_id: number; before: number; after: number; attempts: number }>
   weak_knowledge_points: Array<{ kp_id: number; title: string }>
   degraded: boolean
+  wrong_question_ids?: number[]
+  final_score?: number
+  submission?: Record<string, unknown>
+  task?: Record<string, unknown>
 }> {
   const { data } = await http.post('/v1/mechmind/assess/attempts', payload)
   return data

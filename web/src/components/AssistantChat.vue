@@ -59,11 +59,23 @@ const composing = ref(false)
 let abortController: AbortController | null = null
 let componentUnmounted = false
 
-onMounted(loadHistory)
+/**
+ * 只终止“离开浏览器”的请求。
+ * 路由切换、换章节、关抽屉、退出登录都只卸载组件，不应取消已经发出的回答：
+ * 后端继续流式生成并落库，回来时从历史里读到完整答案。
+ */
+function abortOnUnload(): void {
+  abortController?.abort()
+}
+
+onMounted(() => {
+  window.addEventListener('beforeunload', abortOnUnload)
+  void loadHistory()
+})
 
 onBeforeUnmount(() => {
   componentUnmounted = true
-  abortController?.abort()
+  window.removeEventListener('beforeunload', abortOnUnload)
 })
 
 async function loadHistory(): Promise<void> {
@@ -104,10 +116,35 @@ function readableError(text: string): string {
 
 /** 展示层不出现引用编号：证据留在后端，学生只读自然语言。 */
 function displayAnswer(text: string): string {
-  return text
+  const cleaned = text
     .replace(/\[\s*\d+(?:\s*[,，\-–]\s*\d+)*\s*\]/g, '')
     .replace(/[ \t]+([。，；：！？、])/g, '$1')
     .replace(/[ \t]{2,}/g, ' ')
+  return stripMetaNotice(cleaned)
+}
+
+/**
+ * 去掉模型偶尔写在正文开头的“资料范围说明”。
+ * 这是展示层的兜底，根因在提示词：系统不再要求模型声明通用/课程资料。
+ */
+function stripMetaNotice(text: string): string {
+  const lines = text.replace(/^\uFEFF/, '').split('\n')
+  let removed = false
+  while (lines.length) {
+    const raw = lines[0].trim()
+    if (!raw) {
+      lines.shift()
+      continue
+    }
+    const plain = raw.replace(/^>\s*/, '').replace(/[*_`]/g, '')
+    const isMeta =
+      /^(说明|注)[:：]/.test(plain) &&
+      /(通用|非本课程|课程资料|引用编号|资料范围|来源)/.test(plain)
+    if (!isMeta) break
+    lines.shift()
+    removed = true
+  }
+  return removed ? lines.join('\n').replace(/^\s+/, '') : text
 }
 
 async function scrollToBottom(force = false): Promise<void> {

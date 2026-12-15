@@ -128,6 +128,9 @@ class Settings(BaseSettings):
     llm_model_standard: str = ""
     llm_model_pro: str = ""
     llm_embedding_model: str = ""
+    # 推理模型的思考强度（如 deepseek-v4.1-flash 的 reasoning_effort）。
+    # 留空表示不发送该参数；只有上游模型明确支持时才设置，否则可能 400。
+    llm_reasoning_effort: str = ""
     # 是否让 httpx 读取系统代理环境变量（HTTP_PROXY/ALL_PROXY 等）。
     # 默认 False：出站 LLM 请求直连；企业代理环境可设为 True 并安装 httpx[socks]。
     llm_trust_env_proxy: bool = False

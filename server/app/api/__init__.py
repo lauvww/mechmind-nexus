@@ -14,13 +14,16 @@ from app.api import (
     assets3d,
     assistant,
     auth,
+    cohorts,
     courses,
     knowledge,
     learning,
     media,
+    offerings,
     paths,
     resources,
     runs,
+    teaching,
 )
 from app.core.security import get_current_user
 
@@ -42,6 +45,9 @@ for module in (
     assets3d,
     admin_llm,
     runs,
+    cohorts,
+    offerings,
+    teaching,
 ):
     mechmind_router.include_router(module.router)
 

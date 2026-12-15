@@ -156,7 +156,14 @@ def _from_blob(blob: bytes, dim: int) -> np.ndarray:
 def index_state(session: Session) -> dict:
     """向量索引总体状态（运维/CLI 展示用）。"""
     total_chunks = int(
-        session.exec(select(func.count()).select_from(KnowledgeChunk)).one()
+        session.exec(
+            select(func.count())
+            .select_from(KnowledgeChunk)
+            .where(
+                KnowledgeChunk.status == "published",
+                KnowledgeChunk.quality_status == "approved",
+            )
+        ).one()
     )
     rows = session.exec(
         select(ChunkVector.model_name, ChunkVector.dimension).where(
@@ -201,7 +208,10 @@ def _corpus_signature(session: Session, scope: Optional[scope_mod.RetrievalScope
     只用来判断"索引是否可能过期"，不参与检索；只读 id 与哈希，不把正文
     读进内存。范围参数只影响"哪些内容算进来"，因此单课与全库各有一个签名。
     """
-    stmt = select(KnowledgeChunk.id, KnowledgeChunk.content_hash)
+    stmt = select(KnowledgeChunk.id, KnowledgeChunk.content_hash).where(
+        KnowledgeChunk.status == "published",
+        KnowledgeChunk.quality_status == "approved",
+    )
     if scope is not None:
         chunk_ids = scope_mod.visible_chunk_ids(session, scope) or set()
         if not chunk_ids:
@@ -272,7 +282,11 @@ def _chunk_text_for_embedding(text: str) -> str:
         if stripped and set(stripped) <= set("|-: "):
             continue
         lines.append(stripped)
-    return " ".join(part for part in lines if part)
+    text = " ".join(part for part in lines if part)
+    # 模型最大 512 token；超长表格/公式块在分词阶段就会被截断，这里先按
+    # 字符上限收口，避免对 1 万字符的大表做无意义的分词（实测长表会把
+    # 建索引吞吐从 ~30 块/秒拖到个位数）。2,000 字符已远超 512 token。
+    return text[:2000]
 
 
 def build_index(
@@ -320,7 +334,12 @@ def build_index(
         rows.sort(key=lambda row: int(row[0]))
     else:
         rows = list(
-            session.exec(stmt.order_by(KnowledgeChunk.id.asc())).all()  # type: ignore[attr-defined]
+            session.exec(
+                stmt.where(
+                    KnowledgeChunk.status == "published",
+                    KnowledgeChunk.quality_status == "approved",
+                ).order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
+            ).all()
         )
     report.total = len(rows)
 

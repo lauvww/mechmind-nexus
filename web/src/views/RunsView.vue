@@ -128,6 +128,16 @@ function statusType(value: string): string {
 
       <el-table v-loading="loading" :data="runs" size="small">
         <el-table-column prop="id" label="#" width="70" />
+        <el-table-column label="用户" width="140" show-overflow-tooltip>
+          <template #default="{ row }">
+            <el-tooltip
+              :content="row.user_email || row.user_name || `用户 #${row.user_id}`"
+              placement="top"
+            >
+              <span>{{ row.user_name || row.user_email || `用户 #${row.user_id}` }}</span>
+            </el-tooltip>
+          </template>
+        </el-table-column>
         <el-table-column label="功能" width="110">
           <template #default="{ row }">{{ AGENT_LABEL[row.agent_type] ?? row.agent_type }}</template>
         </el-table-column>
@@ -171,6 +181,12 @@ function statusType(value: string): string {
       <template v-if="detail">
         <el-descriptions :column="2" border size="small" class="desc">
           <el-descriptions-item label="编号">{{ detail.id }}</el-descriptions-item>
+          <el-descriptions-item label="用户">
+            {{ detail.user_name || detail.user_email || `用户 #${detail.user_id}` }}
+            <span v-if="detail.user_email && detail.user_email !== detail.user_name" class="mm-muted">
+              （{{ detail.user_email }}）
+            </span>
+          </el-descriptions-item>
           <el-descriptions-item label="功能">{{ AGENT_LABEL[detail.agent_type] ?? detail.agent_type }}</el-descriptions-item>
           <el-descriptions-item label="状态">
             <el-tag size="small" :type="(statusType(detail.status) as any)" effect="plain">

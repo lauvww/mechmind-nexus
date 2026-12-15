@@ -180,9 +180,17 @@ def _tokenize(text: str) -> list[str]:
     return tokenize(text)
 
 
-def search_text_and_len(content: str) -> tuple[str, int]:
-    """把正文转成索引存储形态：空格连接的 token 与 token 数。"""
+def search_text_and_len(content: str, title: str = "") -> tuple[str, int]:
+    """把正文转成索引存储形态：空格连接的 token 与 token 数。
+
+    ``title`` 参数保留只为调用方签名兼容，不参与词法索引：标题已经随
+    引用展示，FTS 仍只索引正文，保持与 BM25Plus 离线基准完全一致。
+    纯公式/符号块没有中文 token 时补一个占位词，保证 FTS 行数不少于
+    有效内容行数，重建对账不会因空 token 失败。
+    """
     terms = _tokenize(content or "")
+    if not terms:
+        terms = ["内容"]
     return " ".join(terms), len(terms)
 
 
@@ -213,26 +221,26 @@ def match_query(terms: Iterable[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def upsert_chunk_session(session, chunk_id: int, content: str) -> None:
+def upsert_chunk_session(session, chunk_id: int, content: str, title: str = "") -> None:
     """写入/更新一条索引行（SQLModel Session；调用方负责 commit）。"""
-    text, doc_len = search_text_and_len(content)
+    text, doc_len = search_text_and_len(content, title)
     _exec(session, _UPSERT_SQL, (int(chunk_id), text, doc_len))
 
 
-def upsert_chunk_conn(conn, chunk_id: int, content: str) -> None:
+def upsert_chunk_conn(conn, chunk_id: int, content: str, title: str = "") -> None:
     """写入/更新一条索引行（DBAPI 连接；与内容写入同一事务）。"""
-    text, doc_len = search_text_and_len(content)
+    text, doc_len = search_text_and_len(content, title)
     _exec(conn, _UPSERT_SQL, (int(chunk_id), text, doc_len))
 
 
-def ensure_chunk_session(session, chunk_id: int, content: str) -> None:
+def ensure_chunk_session(session, chunk_id: int, content: str, title: str = "") -> None:
     """确保索引行存在；已存在则不改写（避免无谓的 FTS 删除+插入）。"""
-    text, doc_len = search_text_and_len(content)
+    text, doc_len = search_text_and_len(content, title)
     _exec(session, _ENSURE_SQL, (int(chunk_id), text, doc_len))
 
 
-def ensure_chunk_conn(conn, chunk_id: int, content: str) -> None:
-    text, doc_len = search_text_and_len(content)
+def ensure_chunk_conn(conn, chunk_id: int, content: str, title: str = "") -> None:
+    text, doc_len = search_text_and_len(content, title)
     _exec(conn, _ENSURE_SQL, (int(chunk_id), text, doc_len))
 
 
@@ -261,7 +269,11 @@ def rebuild(conn, *, progress: Optional[Callable[[str], None]] = None) -> dict:
     ensure_schema(conn)
     _drop_triggers(conn)
     _exec(conn, f"DELETE FROM {SEARCH_TABLE}")
-    cursor = _exec(conn, "SELECT id, content FROM mm_knowledge_chunk ORDER BY id")
+    cursor = _exec(
+        conn,
+        "SELECT id, content FROM mm_knowledge_chunk "
+        "WHERE status='published' AND quality_status='approved' ORDER BY id",
+    )
     batch: list[tuple[int, str, int]] = []
     total = 0
     for chunk_id, content in cursor:
@@ -296,7 +308,13 @@ def rebuild(conn, *, progress: Optional[Callable[[str], None]] = None) -> dict:
     finally:
         # 无论成功/回退，都恢复触发器（CREATE IF NOT EXISTS 幂等）。
         ensure_schema(conn)
-    expected = int(_exec(conn, "SELECT COUNT(*) FROM mm_knowledge_chunk").fetchone()[0])
+    expected = int(
+        _exec(
+            conn,
+            "SELECT COUNT(*) FROM mm_knowledge_chunk "
+            "WHERE status='published' AND quality_status='approved'",
+        ).fetchone()[0]
+    )
     actual = int(_exec(conn, f"SELECT COUNT(*) FROM {SEARCH_TABLE}").fetchone()[0])
     fts_actual = len(_fts_rowids(conn))
     if expected != actual or expected != fts_actual:
@@ -338,7 +356,13 @@ def fts_row_count(conn) -> int:
 
 def reconcile(conn) -> dict:
     """文档数/差异/完整性对账；返回可判定的计数与样本。"""
-    chunk_count = int(_exec(conn, "SELECT COUNT(*) FROM mm_knowledge_chunk").fetchone()[0])
+    chunk_count = int(
+        _exec(
+            conn,
+            "SELECT COUNT(*) FROM mm_knowledge_chunk "
+            "WHERE status='published' AND quality_status='approved'",
+        ).fetchone()[0]
+    )
     search_count = int(_exec(conn, f"SELECT COUNT(*) FROM {SEARCH_TABLE}").fetchone()[0])
     fts_ids = _fts_rowids(conn)
     fts_count = len(fts_ids)
@@ -349,7 +373,8 @@ def reconcile(conn) -> dict:
     missing = int(
         _exec(
             conn,
-            f"SELECT COUNT(*) FROM mm_knowledge_chunk ch WHERE NOT EXISTS "
+            f"SELECT COUNT(*) FROM mm_knowledge_chunk ch WHERE "
+            f"ch.status='published' AND ch.quality_status='approved' AND NOT EXISTS "
             f"(SELECT 1 FROM {SEARCH_TABLE} s WHERE s.chunk_id=ch.id)",
         ).fetchone()[0]
     )
@@ -357,7 +382,8 @@ def reconcile(conn) -> dict:
         _exec(
             conn,
             f"SELECT COUNT(*) FROM {SEARCH_TABLE} s WHERE NOT EXISTS "
-            f"(SELECT 1 FROM mm_knowledge_chunk ch WHERE ch.id=s.chunk_id)",
+            f"(SELECT 1 FROM mm_knowledge_chunk ch WHERE ch.id=s.chunk_id "
+            f"AND ch.status='published' AND ch.quality_status='approved')",
         ).fetchone()[0]
     )
     # FTS 自身与 content table 的 rowid 对账：external-content 表允许出现
@@ -370,7 +396,7 @@ def reconcile(conn) -> dict:
         conn,
         f"SELECT ch.id, ch.content, s.search_text, s.doc_len "
         f"FROM mm_knowledge_chunk ch JOIN {SEARCH_TABLE} s ON s.chunk_id=ch.id "
-        f"ORDER BY ch.id",
+        f"WHERE ch.status='published' AND ch.quality_status='approved' ORDER BY ch.id",
     )
     for chunk_id, content, search_text, doc_len in cursor:
         expected, expected_len = search_text_and_len(content or "")
@@ -430,7 +456,13 @@ def _dbstat_bytes(conn, prefix: str) -> Optional[int]:
 
 def status(conn) -> dict:
     """索引状态：条数、磁盘占用、词表规模、最近一次 bm25 台账。"""
-    chunk_count = int(_exec(conn, "SELECT COUNT(*) FROM mm_knowledge_chunk").fetchone()[0])
+    chunk_count = int(
+        _exec(
+            conn,
+            "SELECT COUNT(*) FROM mm_knowledge_chunk "
+            "WHERE status='published' AND quality_status='approved'",
+        ).fetchone()[0]
+    )
     search_count = int(_exec(conn, f"SELECT COUNT(*) FROM {SEARCH_TABLE}").fetchone()[0])
     fts_count = fts_row_count(conn)
     try:

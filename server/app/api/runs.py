@@ -34,9 +34,20 @@ _SUMMARY_FIELDS = (
 )
 
 
-def _summary(run: AgentRun) -> dict:
+def _user_fields(user: Optional[User], user_id: int) -> dict[str, str]:
+    """运行记录的用户标识；账号被删除时仍保留可读的编号。"""
+    if user is None:
+        return {"user_name": f"用户 #{user_id}", "user_email": ""}
+    return {
+        "user_name": user.username or user.email,
+        "user_email": user.email,
+    }
+
+
+def _summary(run: AgentRun, users: Optional[dict[int, User]] = None) -> dict:
     """列表用的摘要（不含 trace 全量，避免响应过大）。"""
     payload: dict[str, Any] = {field: getattr(run, field) for field in _SUMMARY_FIELDS}
+    payload.update(_user_fields((users or {}).get(run.user_id), run.user_id))
     payload["started_at"] = iso_utc(run.started_at)
     payload["finished_at"] = iso_utc(run.finished_at)
     payload["citation_count"] = len(run.citations or [])
@@ -74,7 +85,17 @@ def list_runs(
             statement.order_by(AgentRun.id.desc()).offset(offset).limit(limit)  # type: ignore[attr-defined]
         ).all()
     )
-    return {"count": len(rows), "offset": offset, "runs": [_summary(row) for row in rows]}
+    # 一次批量取用户，避免列表 N+1；账号删除后 _user_fields 回退到编号。
+    user_ids = {run.user_id for run in rows}
+    users = {
+        int(row.id): row
+        for row in session.exec(select(User).where(User.id.in_(user_ids))).all()  # type: ignore[attr-defined]
+    } if user_ids else {}
+    return {
+        "count": len(rows),
+        "offset": offset,
+        "runs": [_summary(row, users) for row in rows],
+    }
 
 
 @router.get("/runs/{run_id}", summary="执行轨迹详情")
@@ -90,8 +111,10 @@ def get_run(
     if run.user_id != user.id and user.role != UserRole.ADMIN:
         raise HTTPException(status_code=403, detail="无权查看他人的运行记录")
 
+    run_user = session.get(User, run.user_id)
     return {
         **{field: getattr(run, field) for field in _SUMMARY_FIELDS},
+        **_user_fields(run_user, run.user_id),
         "started_at": iso_utc(run.started_at),
         "finished_at": iso_utc(run.finished_at),
         "input": run.input,

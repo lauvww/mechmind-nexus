@@ -613,6 +613,11 @@ async def generate_stream(
         payload = _chat_payload(provider, messages, model, temperature=temperature)
         payload["stream"] = True
         payload["stream_options"] = {"include_usage": True}
+        # 只有运维显式配置时才要求思考过程；不支持该参数的上游不要设置，
+        # 否则会直接 400。Sivan 的 deepseek-v4.1-flash 需要 medium 才会返回
+        # reasoning_content，默认请求只返回正文。
+        if settings.llm_reasoning_effort:
+            payload["reasoning_effort"] = settings.llm_reasoning_effort
         url = f"{provider.base_url}/chat/completions"
 
         parts: list[str] = []

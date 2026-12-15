@@ -9,6 +9,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { useCourseStore } from '@/stores/course'
+import QuizQuestionInput from '@/components/QuizQuestionInput.vue'
 import type { MasteryRow, QuizItemView, Resource } from '@/api/types'
 
 const route = useRoute()
@@ -105,24 +106,6 @@ async function choose(quiz: Resource): Promise<void> {
   result.value = null
   Object.keys(answers).forEach((key) => delete answers[Number(key)])
   items.value = await mech.quizItems(quiz.id)
-}
-
-function optionsOf(item: QuizItemView): string[] {
-  return item.options ?? []
-}
-
-function optionLetter(index: number): string {
-  return String.fromCharCode(65 + index)
-}
-
-function toggleMulti(item: QuizItemView, value: string): void {
-  const current = (answers[item.id] ?? '').split(',').filter(Boolean)
-  const next = current.includes(value) ? current.filter((v) => v !== value) : [...current, value]
-  answers[item.id] = next.join(',')
-}
-
-function isMultiChecked(item: QuizItemView, value: string): boolean {
-  return (answers[item.id] ?? '').split(',').includes(value)
 }
 
 async function submit(): Promise<void> {
@@ -278,46 +261,12 @@ const scoreText = computed(() => {
               </div>
             </template>
 
-            <div v-for="(item, index) in items" :key="item.id" class="question">
-              <div class="stem">
-                <span class="num">{{ index + 1 }}.</span>
-                <span>{{ item.stem }}</span>
-                <el-tag size="small" effect="plain" class="type-tag">
-                  {{ { single_choice: '单选', multi_choice: '多选', true_false: '判断', short_answer: '简答' }[item.question_type] }}
-                </el-tag>
-              </div>
-
-              <el-radio-group
-                v-if="item.question_type === 'single_choice' || item.question_type === 'true_false'"
-                v-model="answers[item.id]"
-                class="options"
-              >
-                <el-radio
-                  v-for="(option, optIndex) in item.question_type === 'true_false' ? ['true', 'false'] : optionsOf(item)"
-                  :key="optIndex"
-                  :value="item.question_type === 'true_false' ? option : optionLetter(optIndex)"
-                >
-                  {{ item.question_type === 'true_false' ? (option === 'true' ? '正确' : '错误') : `${optionLetter(optIndex)}. ${option}` }}
-                </el-radio>
-              </el-radio-group>
-
-              <div v-else-if="item.question_type === 'multi_choice'" class="options">
-                <el-checkbox
-                  v-for="(option, optIndex) in optionsOf(item)"
-                  :key="optIndex"
-                  :model-value="isMultiChecked(item, optionLetter(optIndex))"
-                  @change="toggleMulti(item, optionLetter(optIndex))"
-                >
-                  {{ optionLetter(optIndex) }}. {{ option }}
-                </el-checkbox>
-              </div>
-
-              <el-input
-                v-else
-                v-model="answers[item.id]"
-                type="textarea"
-                :rows="3"
-                placeholder="请分点作答"
+            <template v-for="(item, index) in items" :key="item.id">
+              <QuizQuestionInput
+                :item="item"
+                :index="index"
+                :model-value="answers[item.id] ?? ''"
+                @update:model-value="answers[item.id] = $event"
               />
 
               <div v-if="detailFor(item.id)" class="feedback">
@@ -332,7 +281,7 @@ const scoreText = computed(() => {
                   {{ detailFor(item.id)!.feedback }}
                 </div>
               </div>
-            </div>
+            </template>
 
             <div class="submit-row">
               <el-button type="primary" :loading="submitting" @click="submit">提交作答</el-button>
@@ -480,38 +429,11 @@ const scoreText = computed(() => {
   gap: 8px;
 }
 
-.question {
-  padding: 14px 0;
-  border-bottom: 1px dashed var(--mm-border);
-}
-
-.stem {
-  display: flex;
-  gap: 6px;
-  align-items: baseline;
-  font-weight: 500;
-}
-
-.num {
-  color: var(--mm-primary);
-  font-weight: 600;
-}
-
-.type-tag {
-  margin-left: auto;
-}
-
-.options {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 10px;
-  padding-left: 20px;
-}
-
 .feedback {
   margin-top: 8px;
   padding-left: 20px;
+  padding-bottom: 12px;
+  border-bottom: 1px dashed var(--mm-border);
 }
 
 .feedback-text {

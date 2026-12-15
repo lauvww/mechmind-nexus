@@ -57,13 +57,15 @@ def test_prompt_with_context_asks_for_citations():
     assert "[编号]" in user
 
 
-def test_prompt_without_context_tells_model_to_use_general_knowledge():
-    """没有资料时提示词必须明确要求用通用知识并声明来源性质。"""
+def test_prompt_without_context_answers_without_meta_notice():
+    """没有资料时仍直接回答，但不能把资料范围说明写进用户看到的正文。"""
     messages = tutor_agent.build_prompt("问题", "", "")
     user = messages[1]["content"]
     assert "本轮没有检索到相关课程资料" in user
-    assert "通用专业知识" in user
+    assert "直接回答" in user
     assert "不要编造引用编号" in user
+    assert "通用专业知识" not in user
+    assert "非本课程资料" not in user
 
 
 def test_prompt_includes_learning_profile():

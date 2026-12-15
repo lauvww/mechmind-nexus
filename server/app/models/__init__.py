@@ -4,9 +4,26 @@
 新增模型文件后必须在这里 import 一次，否则 ``init_db`` 不会建表。
 """
 
+from app.models.academic_term import TERM_STATUSES, AcademicTerm
 from app.models.asset_category import AssetCategory
+from app.models.cohort import (
+    COHORT_MEMBER_STATUSES,
+    COHORT_STATUSES,
+    CohortMember,
+    StudentCohort,
+)
 from app.models.content import MediaFile
 from app.models.course import Course, CourseStatus, KnowledgePoint, PointStatus, new_uuid
+from app.models.course_offering import (
+    ENROLLMENT_SOURCES,
+    OFFERING_MEMBER_STATUSES,
+    OFFERING_STATUSES,
+    TEACHING_ROLES,
+    CourseOffering,
+    CourseOfferingCohort,
+    CourseOfferingMember,
+    CourseOfferingTeacher,
+)
 from app.models.knowledge import (
     CHUNK_STATUSES,
     CONTENT_TYPES,
@@ -38,8 +55,19 @@ from app.models.resources import (
     QuizItem,
 )
 from app.models.runs import AgentRun, LLMProvider, TokenUsage
+from app.models.teaching_task import (
+    GRADING_STATUSES,
+    PARTICIPATION_STATUSES,
+    TASK_STATUSES,
+    TASK_TYPES,
+    TeachingTask,
+    TeachingTaskParticipation,
+    TeachingTaskQuestion,
+    TeachingTaskSubmission,
+)
 from app.models.user import User, UserRole, utcnow
 from app.models.vector import ChunkVector, EmbeddingMeta
+from app.models.wrong_question import WRONG_REVIEW_STATUSES, WrongQuestion
 
 __all__ = [
     # 用户 / 课程 / 内容
@@ -88,4 +116,31 @@ __all__ = [
     "AssetCategory",
     "RESOURCE_TYPES",
     "utcnow",
+    # 教学组织：学期 / 行政班 / 教学班
+    "AcademicTerm",
+    "TERM_STATUSES",
+    "StudentCohort",
+    "CohortMember",
+    "COHORT_STATUSES",
+    "COHORT_MEMBER_STATUSES",
+    "CourseOffering",
+    "CourseOfferingCohort",
+    "CourseOfferingTeacher",
+    "CourseOfferingMember",
+    "OFFERING_STATUSES",
+    "TEACHING_ROLES",
+    "ENROLLMENT_SOURCES",
+    "OFFERING_MEMBER_STATUSES",
+    # 教学任务
+    "TeachingTask",
+    "TeachingTaskQuestion",
+    "TeachingTaskParticipation",
+    "TeachingTaskSubmission",
+    "TASK_TYPES",
+    "TASK_STATUSES",
+    "PARTICIPATION_STATUSES",
+    "GRADING_STATUSES",
+    # 错题本
+    "WrongQuestion",
+    "WRONG_REVIEW_STATUSES",
 ]

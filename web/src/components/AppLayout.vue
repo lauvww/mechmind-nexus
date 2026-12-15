@@ -15,6 +15,10 @@ const activeMenu = computed(() => {
   // 三维模型是全局页（/assets），课程内二级页（knowledge/resources/…）统一高亮「课程」。
   if (route.path === '/assets' || route.path.startsWith('/assets')) return '/assets'
   if (route.path.startsWith('/courses')) return '/courses'
+  if (route.path.startsWith('/teaching')) return '/teaching'
+  if (route.path.startsWith('/cohorts')) return '/cohorts'
+  if (route.path.startsWith('/my-tasks')) return '/my-tasks'
+  if (route.path.startsWith('/wrong-questions')) return '/wrong-questions'
   if (route.path.startsWith('/assistant')) return '/assistant'
   if (route.path.startsWith('/runs')) return '/runs'
   if (route.path.startsWith('/admin')) return '/admin'
@@ -42,6 +46,22 @@ function logout(): void {
         <el-menu-item index="/courses">
           <el-icon><Collection /></el-icon>
           <span>课程</span>
+        </el-menu-item>
+        <el-menu-item v-if="auth.isTeacher" index="/teaching">
+          <el-icon><School /></el-icon>
+          <span>教学工作台</span>
+        </el-menu-item>
+        <el-menu-item v-if="!auth.isTeacher" index="/my-tasks">
+          <el-icon><Tickets /></el-icon>
+          <span>我的任务</span>
+        </el-menu-item>
+        <el-menu-item v-if="!auth.isTeacher" index="/wrong-questions">
+          <el-icon><Notebook /></el-icon>
+          <span>错题本</span>
+        </el-menu-item>
+        <el-menu-item v-if="auth.isAdmin" index="/cohorts">
+          <el-icon><OfficeBuilding /></el-icon>
+          <span>行政班管理</span>
         </el-menu-item>
         <el-menu-item index="/assets">
           <el-icon><Box /></el-icon>

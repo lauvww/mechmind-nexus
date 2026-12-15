@@ -262,12 +262,12 @@ def insert_chunk_row(
         raise ValueError("知识内容正文不能为空")
     digest = compute_content_hash(content)
     row = conn.execute(
-        "select id, content from mm_knowledge_chunk where content_hash=? order by id limit 1",
+        "select id, title, content from mm_knowledge_chunk where content_hash=? order by id limit 1",
         (digest,),
     ).fetchone()
     if row is not None:
         # 复用旧内容时确保 FTS 行存在（历史库可能还没有回填）。
-        fts_index.ensure_chunk_conn(conn, int(row[0]), row[1] or "")
+        fts_index.ensure_chunk_conn(conn, int(row[0]), row[2] or "", row[1] or "")
         return int(row[0]), False
 
     resolved_type = content_type if content_type in ("text", "formula", "example", "reference") else "text"
@@ -291,7 +291,7 @@ def insert_chunk_row(
     )
     chunk_id = int(cur.lastrowid)
     # 索引行与正文同一事务写入；提交由调用方统一负责。
-    fts_index.upsert_chunk_conn(conn, chunk_id, content)
+    fts_index.upsert_chunk_conn(conn, chunk_id, content, title or "")
     return chunk_id, True
 
 
@@ -329,7 +329,9 @@ def create_chunk(
             order_index=order_index or int(existing.id or 0),
         )
         # 历史库/旧数据可能没有 FTS 行；复用内容时补齐（同一事务）。
-        fts_index.ensure_chunk_session(session, int(existing.id or 0), existing.content)
+        fts_index.ensure_chunk_session(
+            session, int(existing.id or 0), existing.content, existing.title
+        )
         if commit:
             session.commit()
             session.refresh(existing)
@@ -349,7 +351,7 @@ def create_chunk(
     session.add(row)
     session.flush()
     # FTS 索引行与正文同一事务；commit=False 时由调用方统一提交。
-    fts_index.upsert_chunk_session(session, int(row.id or 0), content)
+    fts_index.upsert_chunk_session(session, int(row.id or 0), content, row.title)
     _link_chunk(
         session,
         chunk_id=int(row.id or 0),

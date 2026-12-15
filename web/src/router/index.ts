@@ -67,7 +67,61 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '练习测评' },
       },
       {
-        // 三维模型只有这一个入口（侧边栏），不依赖课程上下文，列表取全库已发布资产。
+        // 教师教学工作台：默认当前学期教学班，管理教学任务、批改与学习分析。
+        path: 'teaching',
+        name: 'teaching',
+        component: () => import('@/views/TeachingDashboardView.vue'),
+        meta: { title: '教学工作台', teacher: true },
+      },
+      {
+        path: 'teaching/classes/:offeringId',
+        name: 'teaching-class',
+        component: () => import('@/views/TeachingClassView.vue'),
+        meta: { title: '教学班', teacher: true },
+      },
+      {
+        path: 'teaching/classes/:offeringId/tasks/new',
+        name: 'teaching-task-new',
+        component: () => import('@/views/TeachingTaskView.vue'),
+        meta: { title: '新建教学任务', teacher: true },
+      },
+      {
+        path: 'teaching/classes/:offeringId/tasks/:taskId',
+        name: 'teaching-task-edit',
+        component: () => import('@/views/TeachingTaskView.vue'),
+        meta: { title: '编辑教学任务', teacher: true },
+      },
+      {
+        path: 'teaching/submissions/:submissionId',
+        name: 'teaching-submission',
+        component: () => import('@/views/TeachingSubmissionView.vue'),
+        meta: { title: '作业批改', teacher: true },
+      },
+      {
+        path: 'cohorts',
+        name: 'cohorts',
+        component: () => import('@/views/CohortManagementView.vue'),
+        meta: { title: '行政班管理', admin: true },
+      },
+      {
+        path: 'my-tasks',
+        name: 'my-tasks',
+        component: () => import('@/views/MyTasksView.vue'),
+        meta: { title: '我的任务' },
+      },
+      {
+        path: 'wrong-questions',
+        name: 'wrong-questions',
+        component: () => import('@/views/WrongQuestionsView.vue'),
+        meta: { title: '错题本' },
+      },
+      {
+        path: 'wrong-questions/:wrongId',
+        name: 'wrong-question-detail',
+        component: () => import('@/views/WrongQuestionDetailView.vue'),
+        meta: { title: '错题详情' },
+      },
+      {
         path: 'assets',
         name: 'assets3d-all',
         component: () => import('@/views/Assets3DView.vue'),

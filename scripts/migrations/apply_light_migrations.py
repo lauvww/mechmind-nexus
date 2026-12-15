@@ -100,6 +100,7 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     22: ("删除已废弃的内容块表 mm_content_block", []),
     23: ("删除知识点简介列 description", []),
     24: ("FTS5 检索索引（mm_chunk_search / mm_chunk_fts）", []),
+    25: ("班级教学工作台、教学任务与错题本表", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -562,6 +563,226 @@ def _apply_progress_table_migration(conn, version: int, name: str) -> list[str]:
     return changed
 
 
+def _apply_teaching_tables_migration(conn, version: int, name: str) -> list[str]:
+    """建教学组织、教学任务与错题本相关表（v25）。
+
+    与 ``app/models`` 中 SQLModel 定义逐列对应，保证不启动应用也能完成迁移；
+    已有表只补索引，不删改任何现有数据。重复执行幂等。
+    """
+    changed: list[str] = []
+    table_statements: dict[str, str] = {
+        "mm_academic_term": """
+            CREATE TABLE IF NOT EXISTS mm_academic_term (
+                id INTEGER NOT NULL PRIMARY KEY,
+                academic_year VARCHAR(32) NOT NULL,
+                term_name VARCHAR(64) NOT NULL,
+                start_date DATE,
+                end_date DATE,
+                status VARCHAR(16) NOT NULL DEFAULT 'active',
+                created_at DATETIME NOT NULL,
+                CONSTRAINT ux_mm_term_year_name UNIQUE (academic_year, term_name)
+            )
+        """,
+        "mm_student_cohort": """
+            CREATE TABLE IF NOT EXISTS mm_student_cohort (
+                id INTEGER NOT NULL PRIMARY KEY,
+                name VARCHAR(200) NOT NULL,
+                cohort_code VARCHAR(64) NOT NULL,
+                major VARCHAR(120) NOT NULL DEFAULT '',
+                grade VARCHAR(32) NOT NULL DEFAULT '',
+                enrollment_year INTEGER,
+                status VARCHAR(16) NOT NULL DEFAULT 'active',
+                created_at DATETIME NOT NULL
+            )
+        """,
+        "mm_cohort_member": """
+            CREATE TABLE IF NOT EXISTS mm_cohort_member (
+                id INTEGER NOT NULL PRIMARY KEY,
+                cohort_id INTEGER NOT NULL REFERENCES mm_student_cohort (id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES mm_user (id) ON DELETE CASCADE,
+                joined_at DATETIME NOT NULL,
+                left_at DATETIME,
+                status VARCHAR(16) NOT NULL DEFAULT 'active'
+            )
+        """,
+        "mm_course_offering": """
+            CREATE TABLE IF NOT EXISTS mm_course_offering (
+                id INTEGER NOT NULL PRIMARY KEY,
+                course_id INTEGER NOT NULL REFERENCES mm_course (id) ON DELETE CASCADE,
+                term_id INTEGER NOT NULL REFERENCES mm_academic_term (id) ON DELETE CASCADE,
+                section_name VARCHAR(64) NOT NULL,
+                name VARCHAR(200) NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                enrollment_code VARCHAR(64) NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'active',
+                start_date DATE,
+                end_date DATE,
+                created_by INTEGER REFERENCES mm_user (id) ON DELETE SET NULL,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL,
+                CONSTRAINT ux_mm_offering_section UNIQUE (course_id, term_id, section_name)
+            )
+        """,
+        "mm_course_offering_cohort": """
+            CREATE TABLE IF NOT EXISTS mm_course_offering_cohort (
+                id INTEGER NOT NULL PRIMARY KEY,
+                offering_id INTEGER NOT NULL REFERENCES mm_course_offering (id) ON DELETE CASCADE,
+                cohort_id INTEGER NOT NULL REFERENCES mm_student_cohort (id) ON DELETE CASCADE,
+                created_at DATETIME NOT NULL,
+                CONSTRAINT ux_mm_offering_cohort UNIQUE (offering_id, cohort_id)
+            )
+        """,
+        "mm_course_offering_teacher": """
+            CREATE TABLE IF NOT EXISTS mm_course_offering_teacher (
+                id INTEGER NOT NULL PRIMARY KEY,
+                offering_id INTEGER NOT NULL REFERENCES mm_course_offering (id) ON DELETE CASCADE,
+                teacher_id INTEGER NOT NULL REFERENCES mm_user (id) ON DELETE CASCADE,
+                teaching_role VARCHAR(16) NOT NULL DEFAULT 'instructor',
+                assigned_at DATETIME NOT NULL,
+                ended_at DATETIME,
+                is_active BOOLEAN NOT NULL DEFAULT 1
+            )
+        """,
+        "mm_course_offering_member": """
+            CREATE TABLE IF NOT EXISTS mm_course_offering_member (
+                id INTEGER NOT NULL PRIMARY KEY,
+                offering_id INTEGER NOT NULL REFERENCES mm_course_offering (id) ON DELETE CASCADE,
+                student_id INTEGER NOT NULL REFERENCES mm_user (id) ON DELETE CASCADE,
+                enrollment_source VARCHAR(16) NOT NULL DEFAULT 'manual',
+                enrolled_at DATETIME NOT NULL,
+                withdrawn_at DATETIME,
+                status VARCHAR(16) NOT NULL DEFAULT 'active',
+                CONSTRAINT ux_mm_offering_member UNIQUE (offering_id, student_id)
+            )
+        """,
+        "mm_teaching_task": """
+            CREATE TABLE IF NOT EXISTS mm_teaching_task (
+                id INTEGER NOT NULL PRIMARY KEY,
+                offering_id INTEGER NOT NULL REFERENCES mm_course_offering (id) ON DELETE CASCADE,
+                task_type VARCHAR(16) NOT NULL,
+                title VARCHAR(300) NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                knowledge_point_id INTEGER REFERENCES mm_knowledge_point (id) ON DELETE SET NULL,
+                start_at DATETIME,
+                due_at DATETIME,
+                status VARCHAR(16) NOT NULL DEFAULT 'draft',
+                max_attempts INTEGER NOT NULL DEFAULT 1,
+                total_points FLOAT NOT NULL DEFAULT 100.0,
+                rubric_json JSON NOT NULL DEFAULT '[]',
+                allow_resubmission BOOLEAN NOT NULL DEFAULT 0,
+                created_by INTEGER REFERENCES mm_user (id) ON DELETE SET NULL,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL,
+                published_at DATETIME
+            )
+        """,
+        "mm_teaching_task_question": """
+            CREATE TABLE IF NOT EXISTS mm_teaching_task_question (
+                id INTEGER NOT NULL PRIMARY KEY,
+                task_id INTEGER NOT NULL REFERENCES mm_teaching_task (id) ON DELETE CASCADE,
+                quiz_item_id INTEGER NOT NULL REFERENCES mm_quiz_item (id) ON DELETE CASCADE,
+                points FLOAT NOT NULL DEFAULT 1.0,
+                order_index INTEGER NOT NULL DEFAULT 1,
+                CONSTRAINT ux_mm_task_question UNIQUE (task_id, quiz_item_id)
+            )
+        """,
+        "mm_teaching_task_participation": """
+            CREATE TABLE IF NOT EXISTS mm_teaching_task_participation (
+                id INTEGER NOT NULL PRIMARY KEY,
+                task_id INTEGER NOT NULL REFERENCES mm_teaching_task (id) ON DELETE CASCADE,
+                student_id INTEGER NOT NULL REFERENCES mm_user (id) ON DELETE CASCADE,
+                status VARCHAR(16) NOT NULL DEFAULT 'not_started',
+                started_at DATETIME,
+                submitted_at DATETIME,
+                completed_at DATETIME,
+                updated_at DATETIME NOT NULL,
+                CONSTRAINT ux_mm_task_participation UNIQUE (task_id, student_id)
+            )
+        """,
+        "mm_teaching_task_submission": """
+            CREATE TABLE IF NOT EXISTS mm_teaching_task_submission (
+                id INTEGER NOT NULL PRIMARY KEY,
+                task_id INTEGER NOT NULL REFERENCES mm_teaching_task (id) ON DELETE CASCADE,
+                student_id INTEGER NOT NULL REFERENCES mm_user (id) ON DELETE CASCADE,
+                submission_no INTEGER NOT NULL DEFAULT 1,
+                answer_text TEXT NOT NULL DEFAULT '',
+                attachment_refs JSON NOT NULL DEFAULT '[]',
+                submitted_at DATETIME NOT NULL,
+                grading_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+                ai_score_ratio FLOAT,
+                teacher_score_ratio FLOAT,
+                final_score FLOAT,
+                rubric_result_json JSON NOT NULL DEFAULT '{}',
+                ai_feedback TEXT NOT NULL DEFAULT '',
+                teacher_feedback TEXT NOT NULL DEFAULT '',
+                graded_by INTEGER REFERENCES mm_user (id) ON DELETE SET NULL,
+                graded_at DATETIME,
+                quiz_attempt_id INTEGER REFERENCES mm_quiz_attempt (id) ON DELETE SET NULL,
+                created_at DATETIME NOT NULL,
+                CONSTRAINT ux_mm_task_submission_no UNIQUE (task_id, student_id, submission_no)
+            )
+        """,
+        "mm_wrong_question": """
+            CREATE TABLE IF NOT EXISTS mm_wrong_question (
+                id INTEGER NOT NULL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES mm_user (id) ON DELETE CASCADE,
+                quiz_item_id INTEGER NOT NULL REFERENCES mm_quiz_item (id) ON DELETE CASCADE,
+                first_wrong_attempt_id INTEGER REFERENCES mm_quiz_attempt (id) ON DELETE SET NULL,
+                latest_wrong_attempt_id INTEGER REFERENCES mm_quiz_attempt (id) ON DELETE SET NULL,
+                wrong_count INTEGER NOT NULL DEFAULT 1,
+                consecutive_correct_count INTEGER NOT NULL DEFAULT 0,
+                review_status VARCHAR(16) NOT NULL DEFAULT 'new',
+                first_wrong_at DATETIME NOT NULL,
+                last_wrong_at DATETIME NOT NULL,
+                last_reviewed_at DATETIME,
+                mastered_at DATETIME,
+                updated_at DATETIME NOT NULL,
+                CONSTRAINT ux_mm_wrong_user_item UNIQUE (user_id, quiz_item_id)
+            )
+        """,
+    }
+    for table, ddl in table_statements.items():
+        exists = conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        if exists is None:
+            conn.exec_driver_sql(ddl)
+            changed.append(f"create {table}")
+    index_statements = [
+        "CREATE INDEX IF NOT EXISTS ix_mm_term_status ON mm_academic_term(status)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_mm_cohort_code ON mm_student_cohort(cohort_code)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_cohort_status ON mm_student_cohort(status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_cohort_member_cohort ON mm_cohort_member(cohort_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_cohort_member_user ON mm_cohort_member(user_id, status)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_cohort_member_active_user ON mm_cohort_member(user_id) WHERE status = 'active'",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_mm_course_offering_enrollment_code ON mm_course_offering(enrollment_code)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_offering_term ON mm_course_offering(term_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_offering_course ON mm_course_offering(course_id)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_offering_teacher_offering ON mm_course_offering_teacher(offering_id, is_active)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_offering_teacher_teacher ON mm_course_offering_teacher(teacher_id, is_active)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_offering_teacher_active ON mm_course_offering_teacher(offering_id, teacher_id) WHERE is_active = 1",
+        "CREATE INDEX IF NOT EXISTS ix_mm_offering_member_offering ON mm_course_offering_member(offering_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_offering_member_student ON mm_course_offering_member(student_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_teaching_task_offering ON mm_teaching_task(offering_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_teaching_task_type ON mm_teaching_task(task_type)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_teaching_task_due ON mm_teaching_task(due_at)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_task_question_task ON mm_teaching_task_question(task_id, order_index)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_task_participation_student ON mm_teaching_task_participation(student_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_task_submission_task ON mm_teaching_task_submission(task_id, student_id)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_task_submission_grading ON mm_teaching_task_submission(grading_status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_wrong_user_status ON mm_wrong_question(user_id, review_status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_wrong_last_wrong ON mm_wrong_question(user_id, last_wrong_at)",
+    ]
+    for statement in index_statements:
+        conn.exec_driver_sql(statement)
+    already = conn.exec_driver_sql(
+        "SELECT version FROM mm_schema_migration WHERE version = ?", (version,)
+    ).fetchone()
+    if already is None:
+        _record(conn, version, name)
+    return changed
+
+
 def apply_migrations() -> int:
     from app.db import engine
 
@@ -595,6 +816,8 @@ def apply_migrations() -> int:
                     changed = _apply_point_description_drop_migration(conn, version, name)
                 elif version == 24:
                     changed = _apply_fts5_migration(conn, version, name)
+                elif version == 25:
+                    changed = _apply_teaching_tables_migration(conn, version, name)
                 elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:

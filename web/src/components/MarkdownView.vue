@@ -8,7 +8,8 @@
  * - `$...$` / `$$...$$` 数学公式由标准 `@mdit/plugin-katex` 渲染；
  * - 远程图片不自动加载，渲染成可点的外链入口（离线演示不挂破图）。
  */
-import { computed } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import renderMathInElement from 'katex/contrib/auto-render'
 import { renderMarkdown } from '@/utils/markdown'
 
 const props = withDefaults(
@@ -21,10 +22,35 @@ const props = withDefaults(
 )
 
 const html = computed(() => renderMarkdown(props.content))
+const root = ref<HTMLElement | null>(null)
+
+/**
+ * 知识库里的 `<table>` 是原始 HTML，Markdown 的 KaTeX 插件不会进入 HTML 块。
+ * 表格单元格里的 `$...$` 渲染后仍是源码；挂载后对真实 DOM 再做一次 KaTeX
+ * auto-render，把 HTML 表格和普通 Markdown 里的公式统一成同一套排版。
+ */
+function renderEmbeddedMath(): void {
+  if (!root.value) return
+  renderMathInElement(root.value, {
+    delimiters: [
+      { left: '$$', right: '$$', display: true },
+      { left: '$', right: '$', display: false },
+    ],
+    throwOnError: false,
+    strict: false,
+    ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'],
+  })
+}
+
+onMounted(() => nextTick(renderEmbeddedMath))
+watch(
+  () => props.content,
+  () => nextTick(renderEmbeddedMath),
+)
 </script>
 
 <template>
-  <div class="mm-markdown" :class="{ 'is-compact': compact }" v-html="html" />
+  <div ref="root" class="mm-markdown" :class="{ 'is-compact': compact }" v-html="html" />
 </template>
 
 <style scoped>

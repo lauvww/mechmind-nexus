@@ -37,8 +37,8 @@ logger = logging.getLogger(__name__)
 # 模型标识：换模型后旧向量必须重建，写入 mm_chunk_vector.model 供校验
 MODEL_NAME = "ibm-granite/granite-embedding-97m-multilingual-r2"
 EMBEDDING_DIM = 384
-# 分块正文最长 1,127 字符（实测全库最大），512 token 已完全覆盖；
-# 查询也可能很长（学生粘贴整段题目），同样截断到 512。
+# 常规分块控制在 ~1,800 字符；超长表格已按行拆分，少数单行大表仍可能
+# 超过 512 token，超出部分不参与向量（FTS5 仍覆盖全文）。查询同样截断到 512。
 MAX_TOKENS = 512
 # 模型自带的特殊 token（tokenizer.json 的 post_processor 自动加 BOS/EOS）
 # 注意：**不要**用这个 pad_id 手工补齐 batch——这份 quint8 导出的 attention_mask

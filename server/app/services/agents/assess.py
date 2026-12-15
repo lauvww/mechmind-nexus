@@ -527,6 +527,12 @@ def run_assessment(
             created_at=utcnow(),
         )
         session.add(attempt)
+        # 先 flush 拿到 attempt.id，供错题本记录关联原始作答；仍在同一事务内提交，
+        # 作答记录、掌握度与错题本不会出现部分写入。
+        session.flush()
+        from app.services.learning import wrong_questions
+
+        affected_wrong_ids = wrong_questions.record_attempt(session, attempt)
         session.commit()
         session.refresh(attempt)
 
@@ -541,6 +547,7 @@ def run_assessment(
             "weak_knowledge_points": [
                 {"kp_id": kp_id, "title": titles.get(kp_id, "")} for kp_id in weak_kp_ids
             ],
+            "wrong_question_ids": affected_wrong_ids,
             "degraded": attempt.degraded,
         }
         finish_run(

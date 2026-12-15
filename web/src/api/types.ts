@@ -367,6 +367,8 @@ export interface SearchHit {
 export interface AgentRun {
   id: number
   user_id: number
+  user_name?: string
+  user_email?: string
   agent_type: string
   course_uuid: string | null
   status: string

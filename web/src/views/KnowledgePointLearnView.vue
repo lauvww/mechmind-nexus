@@ -127,8 +127,23 @@ const PAGE_SIZE = 30
 /** 从分页接口继续加载的正文（首屏之外），按分区缓存在前端。 */
 const extraItems = reactive<Record<string, ChapterSectionItem[]>>({})
 const loadingSection = reactive<Record<string, boolean>>({})
+/** 拓展/参考分区默认收起，避免把历史语料一次铺满学生页面。 */
+const extraOpen = reactive<Record<string, boolean>>({})
+
+function isExtraSection(key: string): boolean {
+  return key === 'supplementary' || key === 'reference'
+}
+
+function isSectionOpen(key: string): boolean {
+  return !isExtraSection(key) || Boolean(extraOpen[key])
+}
+
+function toggleExtra(key: string): void {
+  extraOpen[key] = !extraOpen[key]
+}
 
 function sectionItems(key: string): ChapterSectionItem[] {
+  if (!isSectionOpen(key)) return []
   const summary = detail.value?.sections?.[key]
   return [...(summary?.items ?? []), ...(extraItems[key] ?? [])]
 }
@@ -142,6 +157,7 @@ function remainingCount(key: string): number {
 }
 
 async function showMore(key: string): Promise<void> {
+  if (!isSectionOpen(key)) return
   const loaded = sectionItems(key).length
   if (loadingSection[key]) return
   if (loaded >= totalCount(key)) return
@@ -174,7 +190,7 @@ function setupAutoLoad(): void {
   if (!sentinel || typeof IntersectionObserver === 'undefined') return
   autoObserver = new IntersectionObserver((entries) => {
     if (!entries.some((entry) => entry.isIntersecting)) return
-    const keys = sectionKeys.value.filter((key) => remainingCount(key) > 0)
+    const keys = sectionKeys.value.filter((key) => isSectionOpen(key) && remainingCount(key) > 0)
     if (!keys.length) return
     keys.forEach(showMore)
   })
@@ -185,6 +201,18 @@ function sectionEmptyText(key: string): string {
   if (key === 'core') return '本章还没有核心知识正文'
   if (key === 'supplementary') return '暂无拓展知识'
   return '暂无参考资料'
+}
+
+/** 正文开头若重复了条目标题，不再重复渲染一次（标题已由 doc-title 显示）。 */
+function displayContent(content: string, title: string): string {
+  const lines = (content || '').split('\n')
+  let first = 0
+  while (first < lines.length && !lines[first].trim()) first += 1
+  const heading = lines[first]?.match(/^#{1,6}\s+(.+?)\s*$/)
+  if (!heading || !title || heading[1].trim() !== title.trim()) return content
+  lines.splice(first, 1)
+  while (first < lines.length && !lines[first].trim()) lines.splice(first, 1)
+  return lines.join('\n')
 }
 
 /** 三维演示只在确实关联了已发布资产时出现，否则整个分区不渲染。 */
@@ -359,27 +387,34 @@ const RESOURCE_TONE: Record<string, string> = {
       </el-alert>
 
       <!-- 正文分区 -->
-      <section v-for="key in sectionKeys" :key="key" class="section">
+      <section v-for="key in sectionKeys" :key="key" class="section" :class="{ 'section-collapsed': !isSectionOpen(key) }">
         <div class="section-head">
           <h3>{{ detail.section_labels?.[key] ?? key }}</h3>
           <span class="mm-muted">
-            共 {{ totalCount(key) }} 篇<span v-if="remainingCount(key) > 0">，已显示 {{ sectionItems(key).length }} 篇</span>
+            <template v-if="!isSectionOpen(key)">共 {{ totalCount(key) }} 篇，默认收起</template>
+            <template v-else>共 {{ totalCount(key) }} 篇<span v-if="remainingCount(key) > 0">，已显示 {{ sectionItems(key).length }} 篇</span></template>
           </span>
-        </div>
-        <el-empty v-if="!sectionItems(key).length" :description="sectionEmptyText(key)" :image-size="60" />
-        <article v-for="(item, index) in sectionItems(key)" :key="`${key}-${index}`" class="doc">
-          <h4 v-if="item.title" class="doc-title">{{ item.title }}</h4>
-          <MarkdownView
-            v-for="(segment, index) in splitContentSegments(item.content)"
-            :key="index"
-            :content="segment"
-          />
-        </article>
-        <div v-if="remainingCount(key) > 0" class="more-row">
-          <el-button text type="primary" @click="showMore(key)">
-            显示更多（还有 {{ remainingCount(key) }} 篇）
+          <el-button v-if="isExtraSection(key)" text type="primary" size="small" @click="toggleExtra(key)">
+            {{ isSectionOpen(key) ? '收起' : '展开' }}
           </el-button>
         </div>
+        <template v-if="isSectionOpen(key)">
+          <el-empty v-if="!sectionItems(key).length" :description="sectionEmptyText(key)" :image-size="60" />
+          <article v-for="(item, index) in sectionItems(key)" :key="`${key}-${index}`" class="doc">
+            <h4 v-if="item.title" class="doc-title">{{ item.title }}</h4>
+            <MarkdownView
+              v-for="(segment, index) in splitContentSegments(displayContent(item.content, item.title))"
+              :key="index"
+              :content="segment"
+            />
+          </article>
+          <div v-if="remainingCount(key) > 0" class="more-row">
+            <el-button text type="primary" @click="showMore(key)">
+              显示更多（还有 {{ remainingCount(key) }} 篇）
+            </el-button>
+          </div>
+        </template>
+        <p v-else class="extra-hint">展开后按滚动加载，共 {{ totalCount(key) }} 篇</p>
       </section>
 
       <div ref="loadMoreSentinel" class="load-sentinel" aria-hidden="true"></div>
@@ -742,6 +777,21 @@ const RESOURCE_TONE: Record<string, string> = {
 .section-head h3 {
   margin: 0;
   font-size: 16px;
+}
+
+.section-head .el-button {
+  margin-left: auto;
+}
+
+.section-collapsed .section-head {
+  margin-bottom: 0;
+}
+
+.extra-hint {
+  margin: 0;
+  color: var(--mm-muted);
+  font-size: 13px;
+  line-height: 1.7;
 }
 
 .doc {
