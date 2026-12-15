@@ -14,11 +14,10 @@ import {
 } from '@/three/assemblyModel'
 import type { AssemblyViewer } from '@/three/assemblyViewer'
 import {
-  DEFAULT_CRANK_SLIDER_GEOMETRY,
-  crankSliderGeometryError,
-  rebuildCrankSliderManifest,
-  type CrankSliderGeometry,
-} from '@/three/primitiveModel'
+  fourBarAppliedValues,
+  parameterValueMap,
+  rebuildGeometryManifest,
+} from '@/three/geometryAdapter'
 import type {
   ExperimentConfig,
   ExperimentOutputConfig,
@@ -71,8 +70,8 @@ export interface RuntimeState {
   simTime: number
   period: number
   params: Record<string, number>
-  appliedGeometry: CrankSliderGeometry
-  pendingGeometry: CrankSliderGeometry
+  appliedGeometry: Record<string, number>
+  pendingGeometry: Record<string, number>
   curve: CurveSeries | null
   trajectories: TrajectorySeries[]
   motionSystem: 'kinematics' | 'motions' | 'none'
@@ -129,8 +128,10 @@ export class ExperimentRuntime {
   private motionNodes: Record<string, MotionNode>
 
   private params: Record<string, number> = {}
-  private appliedGeometry: CrankSliderGeometry = { ...DEFAULT_CRANK_SLIDER_GEOMETRY }
-  private pendingGeometry: CrankSliderGeometry = { ...DEFAULT_CRANK_SLIDER_GEOMETRY }
+  private appliedGeometry: Record<string, number> = {}
+  private pendingGeometry: Record<string, number> = {}
+  /** 当前几何适配器（manifest.geometry.adapter，优先） */
+  private geometryAdapter: string | null = null
 
   private playing = false
   private playable = true
@@ -189,15 +190,20 @@ export class ExperimentRuntime {
     if (this.paramByBinding.has('driver.direction')) {
       this.direction = Number(this.paramByBinding.get('driver.direction')!.default)
     }
-    if (options.config.model_binding?.geometry_adapter === 'crank_slider') {
-      const geometry = this.geometryFromParams(this.params)
-      this.appliedGeometry = { ...geometry }
-      this.pendingGeometry = { ...geometry }
-      // manifest 里的 primitive/kinematics 由几何参数生成（默认参数与种子资产一致）
-      const rebuilt = rebuildCrankSliderManifest(this.manifestRaw, geometry)
-      this.manifestRaw = rebuilt
-      this.manifest = parseManifest(rebuilt)
-      this.motionNodes = motionNodesOf(this.manifest)
+    const geometrySpec = this.manifestRaw.geometry as { adapter?: string } | undefined
+    this.geometryAdapter =
+      options.config.model_binding?.geometry_adapter ?? geometrySpec?.adapter ?? null
+    this.appliedGeometry = this.initialGeometryValues()
+    this.pendingGeometry = { ...this.appliedGeometry }
+    if (this.geometryAdapter) {
+      // 默认参数与种子资产一致；primitive 资产按默认几何重建一次，
+      // 四杆 GLB 由 viewer 在 load/adoptRoot 时按 manifest.geometry 应用顶点映射。
+      const result = rebuildGeometryManifest(this.manifestRaw, this.geometryAdapter, this.params)
+      if (result.ok) {
+        this.manifestRaw = result.manifest
+        this.manifest = parseManifest(result.manifest)
+        this.motionNodes = motionNodesOf(this.manifest)
+      }
     }
   }
 
@@ -207,11 +213,8 @@ export class ExperimentRuntime {
 
   init(): void {
     if (this.motionSystem === 'kinematics') {
-      if (
-        this.config.model_binding?.geometry_adapter === 'crank_slider' &&
-        this.rebuildGeometry
-      ) {
-        // 按实验配置默认几何重建一次，避免配置默认值与资产默认图元不一致
+      if (this.geometryAdapter && this.rebuildGeometry) {
+        // 按实验配置默认几何重建一次，避免配置默认值与资产默认图元/源杆长不一致
         this.rebuildGeometry(this.manifestRaw)
       }
       const info = this.viewer.experimentKinematicsInfo()
@@ -264,19 +267,45 @@ export class ExperimentRuntime {
     return Number(this.params[param.key] ?? param.default) || 0
   }
 
-  private geometryFromParams(values: Record<string, number>): CrankSliderGeometry {
-    const read = (binding: string, fallback: number): number => {
-      const param = this.paramByBinding.get(binding)
-      if (!param) return fallback
-      const value = Number(values[param.key] ?? param.default)
-      return Number.isFinite(value) ? value : fallback
+  private initialGeometryValues(): Record<string, number> {
+    const geometrySpec = this.manifestRaw.geometry as
+      | { parameters?: Array<{ key: string; default: number }> }
+      | undefined
+    const out: Record<string, number> = {}
+    if (geometrySpec?.parameters?.length) {
+      for (const parameter of geometrySpec.parameters) out[parameter.key] = parameter.default
+    } else if (this.manifestRaw.geometry && 'links' in (this.manifestRaw.geometry as object)) {
+      Object.assign(out, fourBarAppliedValues(this.manifestRaw.geometry as never))
     }
-    return {
-      crankLength: read('geometry.crank_length', DEFAULT_CRANK_SLIDER_GEOMETRY.crankLength),
-      rodLength: read('geometry.rod_length', DEFAULT_CRANK_SLIDER_GEOMETRY.rodLength),
-      sliderLength: read('geometry.slider_length', DEFAULT_CRANK_SLIDER_GEOMETRY.sliderLength),
-      sliderHeight: read('geometry.slider_height', DEFAULT_CRANK_SLIDER_GEOMETRY.sliderHeight),
+    for (const param of this.parameters) {
+      if (param.binding.startsWith('geometry.')) {
+        const key = param.binding.slice('geometry.'.length)
+        const value = Number(this.params[param.key] ?? param.default)
+        if (Number.isFinite(value)) out[key] = value
+      }
     }
+    return out
+  }
+
+  /** 当前面板参数 → 几何适配器的原始键值表（geometry.xxx → xxx）。 */
+  private geometryValuesFromParams(source: Record<string, number> = this.params): Record<string, number> {
+    const geometrySpec = this.manifestRaw.geometry as
+      | { parameters?: Array<{ key: string; default: number }> }
+      | undefined
+    const specValues = geometrySpec?.parameters?.length
+      ? parameterValueMap(geometrySpec as never, source)
+      : {}
+    const out: Record<string, number> = {}
+    for (const parameter of geometrySpec?.parameters ?? []) {
+      if (out[parameter.key] === undefined) out[parameter.key] = specValues[parameter.key] ?? parameter.default
+    }
+    for (const param of this.parameters) {
+      if (!param.binding.startsWith('geometry.')) continue
+      const key = param.binding.slice('geometry.'.length)
+      const value = Number(source[param.key] ?? param.default)
+      if (Number.isFinite(value)) out[key] = value
+    }
+    return out
   }
 
   getState(): RuntimeState {
@@ -459,7 +488,7 @@ export class ExperimentRuntime {
         return
       default:
         if (param.binding.startsWith('geometry.')) {
-          this.pendingGeometry = this.geometryFromParams({ ...this.params, [key]: number })
+          this.pendingGeometry = this.geometryValuesFromParams({ ...this.params, [key]: number })
           this.geometryDirty = true
           this.geometryError = ''
         }
@@ -470,8 +499,8 @@ export class ExperimentRuntime {
 
   /** 提交几何参数：校验 → 重建几何/约束 → 预扫 → 重初始化 → 重算曲线。 */
   commitGeometry(values?: Record<string, number>): boolean {
-    const param = this.config.model_binding?.geometry_adapter
-    if (param !== 'crank_slider') {
+    const adapter = this.geometryAdapter
+    if (!adapter) {
       this.geometryError = '当前资产不支持几何参数化重建'
       this.emitState()
       return false
@@ -479,20 +508,23 @@ export class ExperimentRuntime {
     if (values) {
       for (const [key, value] of Object.entries(values)) {
         const p = this.paramByKey.get(key)
-        if (!p) continue
-        this.params[key] = Number(value)
+        if (p) this.params[key] = Number(value)
+        // 也接受 geometry 原始 key（crank_length 等），例如重放旧记录时
+        else if (key in (this.manifestRaw.geometry as object ?? {})) this.params[key] = Number(value)
       }
     }
-    const next = this.geometryFromParams(this.params)
-    const invalid = crankSliderGeometryError(next)
-    if (invalid) {
-      this.geometryError = invalid
+    const nextValues = this.geometryValuesFromParams(this.params)
+    const previousRaw = this.manifestRaw
+    const rebuilt = rebuildGeometryManifest(previousRaw, adapter, nextValues)
+    if (!rebuilt.ok) {
+      this.geometryError = rebuilt.error
       this.geometryDirty = false
       this.pendingGeometry = { ...this.appliedGeometry }
       // 回滚参数面板显示到上一次有效几何
       for (const p of this.parameters) {
         if (p.binding.startsWith('geometry.')) {
-          this.params[p.key] = this.geometryFromValue(p.binding, this.appliedGeometry)
+          const key = p.binding.slice('geometry.'.length)
+          if (key in this.appliedGeometry) this.params[p.key] = this.appliedGeometry[key]
         }
       }
       this.emitState()
@@ -500,15 +532,14 @@ export class ExperimentRuntime {
     }
     const wasPlaying = this.playing
     this.pause()
-    const previousRaw = this.manifestRaw
-    const nextRaw = rebuildCrankSliderManifest(previousRaw, next)
     if (!this.callbacks || !this.viewer) return false
-    // Asset3DViewer wrapper 注入的 rebuildPrimitiveManifest（运行时由 workspace 回调）
+    // Asset3DViewer wrapper 注入的 rebuildModelManifest（运行时由 workspace 回调）
     if (!this.rebuildGeometry) {
       this.geometryError = '未连接模型重建入口，无法应用几何参数'
       this.emitState()
       return false
     }
+    const nextRaw = rebuilt.manifest
     if (!this.rebuildGeometry(nextRaw)) {
       this.manifestRaw = previousRaw
       this.manifest = parseManifest(previousRaw)
@@ -521,21 +552,43 @@ export class ExperimentRuntime {
     this.manifestRaw = nextRaw
     this.manifest = parseManifest(nextRaw)
     this.motionNodes = motionNodesOf(this.manifest)
-    this.appliedGeometry = { ...next }
-    this.pendingGeometry = { ...next }
+    this.appliedGeometry = { ...nextValues }
+    this.pendingGeometry = { ...nextValues }
     this.geometryDirty = false
     this.geometryError = ''
     // 重新初始化求解器并从当前有效角度验证
-    this.viewer.resetExperimentKinematics()
-    this.angleDeg = this.initialAngle()
-    const solved =
-      Math.abs(this.angleDeg) < 1e-9 || this.viewer.solveExperimentAngle(this.angleDeg)
-    if (!solved) {
-      this.error = this.viewer.experimentKinematicsInfo().error || '几何重建后初始姿态求解失败'
-      this.scanError = this.error
-      this.playable = false
-      this.emitState()
-      return false
+    if (this.motionSystem === 'kinematics') {
+      const preflight = this.viewer.sampleExperimentKinematics(this.sampleAngles())
+      if (!preflight.ok) {
+        // 完整周期预扫失败：保留上一个有效模型（回滚 manifest 并重新应用旧几何）
+        this.manifestRaw = previousRaw
+        this.manifest = parseManifest(previousRaw)
+        this.motionNodes = motionNodesOf(this.manifest)
+        this.rebuildGeometry(previousRaw)
+        this.pendingGeometry = { ...this.appliedGeometry }
+        this.geometryDirty = false
+        this.geometryError = `几何参数导致机构无法完成整周运动：${preflight.error ?? '求解失败'}`
+        // 回滚面板显示到上一个有效几何
+        for (const p of this.parameters) {
+          if (!p.binding.startsWith('geometry.')) continue
+          const key = p.binding.slice('geometry.'.length)
+          if (key in this.appliedGeometry) this.params[p.key] = this.appliedGeometry[key]
+        }
+        this.resampleCurve()
+        this.emitState()
+        return false
+      }
+      this.viewer.resetExperimentKinematics()
+      this.angleDeg = this.initialAngle()
+      const solved =
+        Math.abs(this.angleDeg) < 1e-9 || this.viewer.solveExperimentAngle(this.angleDeg)
+      if (!solved) {
+        this.error = this.viewer.experimentKinematicsInfo().error || '几何重建后初始姿态求解失败'
+        this.scanError = this.error
+        this.playable = false
+        this.emitState()
+        return false
+      }
     }
     this.error = ''
     this.resampleCurve()
@@ -545,23 +598,8 @@ export class ExperimentRuntime {
     return this.playable
   }
 
-  /** 由 workspace 注入：用新 manifest 重建 primitive 几何（同一 Viewer）。 */
+  /** 由 workspace 注入：用新 manifest 重建模型（primitive 重建 / GLB 四杆热更新）。 */
   rebuildGeometry: ((manifest: Record<string, unknown>) => boolean) | null = null
-
-  private geometryFromValue(binding: string, geometry: CrankSliderGeometry): number {
-    switch (binding) {
-      case 'geometry.crank_length':
-        return geometry.crankLength
-      case 'geometry.rod_length':
-        return geometry.rodLength
-      case 'geometry.slider_length':
-        return geometry.sliderLength
-      case 'geometry.slider_height':
-        return geometry.sliderHeight
-      default:
-        return 0
-    }
-  }
 
   // ------------------------------------------------------------------
   // 采样与输出
@@ -820,17 +858,11 @@ export class ExperimentRuntime {
   snapshotForSave(): Record<string, any> {
     const live = this.lastLive ?? this.computeLive()
     const parameterValues = { ...this.params }
-    if (this.config.model_binding?.geometry_adapter === 'crank_slider') {
-      for (const [binding, field] of [
-        ['geometry.crank_length', 'crankLength'],
-        ['geometry.rod_length', 'rodLength'],
-        ['geometry.slider_length', 'sliderLength'],
-        ['geometry.slider_height', 'sliderHeight'],
-      ] as const) {
-        const param = this.paramByBinding.get(binding)
-        if (param) {
-          parameterValues[param.key] = (this.appliedGeometry as unknown as Record<string, number>)[field]
-        }
+    if (this.geometryAdapter) {
+      for (const param of this.parameters) {
+        if (!param.binding.startsWith('geometry.')) continue
+        const key = param.binding.slice('geometry.'.length)
+        if (key in this.appliedGeometry) parameterValues[param.key] = this.appliedGeometry[key]
       }
     }
     return {

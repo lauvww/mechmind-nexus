@@ -1,13 +1,5 @@
 [
   {
-    "name": "对心曲柄滑块机构",
-    "course": "机械原理",
-    "kp_code": "mp08",
-    "category": "平面四杆机构",
-    "status": "published",
-    "glb": "常用机构/平面四杆机构/曲柄滑块机构.glb"
-  },
-  {
     "name": "双曲柄机构",
     "course": "机械原理",
     "kp_code": "mp08",
@@ -214,5 +206,13 @@
     "category": "带传动",
     "status": "published",
     "glb": "机械传动/带传动/同步带与同步带轮.glb"
+  },
+  {
+    "name": "参数化曲柄滑块机构",
+    "course": "机械原理",
+    "kp_code": "mp08",
+    "category": "平面四杆机构",
+    "status": "published",
+    "glb": null
   }
 ]

@@ -1,0 +1,134 @@
+{
+  "asset_name": "蜗轮蜗杆传动",
+  "title": "蜗轮蜗杆传动关系实验",
+  "description": "调节蜗杆输入转速，读取蜗轮转速与转向，理解蜗杆传动的大传动比与反向特征。",
+  "experiment_type": "transmission",
+  "difficulty": "intermediate",
+  "config": {
+    "version": 1,
+    "model_binding": {
+      "motion_system": "motions",
+      "driver_node": "蜗杆",
+      "output_nodes": [
+        "蜗杆",
+        "蜗轮"
+      ]
+    },
+    "parameters": [
+      {
+        "key": "input_rpm",
+        "label": "输入转速",
+        "unit": "r/min",
+        "type": "number",
+        "min": 10,
+        "max": 120,
+        "step": 5,
+        "default": 60,
+        "binding": "driver.rpm"
+      },
+      {
+        "key": "playback_speed",
+        "label": "播放速度",
+        "unit": "倍",
+        "type": "number",
+        "min": 0.25,
+        "max": 4,
+        "step": 0.25,
+        "default": 1,
+        "binding": "playback.speed"
+      },
+      {
+        "key": "playback_direction",
+        "label": "播放方向",
+        "unit": "",
+        "type": "number",
+        "min": -1,
+        "max": 1,
+        "step": 2,
+        "default": 1,
+        "binding": "driver.direction"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "worm_rpm",
+        "label": "蜗杆转速",
+        "unit": "r/min",
+        "source": "motion_rpm",
+        "node": "蜗杆"
+      },
+      {
+        "key": "wheel_rpm",
+        "label": "蜗轮转速",
+        "unit": "r/min",
+        "source": "motion_rpm",
+        "node": "蜗轮"
+      }
+    ],
+    "sampling": {
+      "angle_step": 5,
+      "full_cycle": true
+    },
+    "questions": {
+      "prediction": [
+        {
+          "key": "worm_ratio",
+          "prompt": "蜗杆输入 30 r/min、蜗轮输出 -1 r/min 时，传动比 n蜗杆/n蜗轮是多少？",
+          "type": "number",
+          "expected": -30,
+          "tolerance": 0.2,
+          "unit": "",
+          "points": 20
+        }
+      ],
+      "analysis": [
+        {
+          "key": "wheel_at_60",
+          "prompt": "蜗杆输入改为 60 r/min 时，蜗轮转速为多少 r/min？",
+          "type": "number",
+          "expected": -2,
+          "tolerance": 0.05,
+          "unit": "r/min",
+          "points": 25
+        },
+        {
+          "key": "worm_feature",
+          "prompt": "说明蜗杆传动在转向和传动比方面的特征。",
+          "type": "text",
+          "points": 25
+        }
+      ]
+    },
+    "evaluation": {
+      "criteria": [
+        {
+          "key": "prediction",
+          "label": "实验预测",
+          "weight": 0.2,
+          "description": "先根据原理预测再动手，预测答案正确。"
+        },
+        {
+          "key": "operation",
+          "label": "参数操作与记录",
+          "weight": 0.3,
+          "description": "按要求调节参数、完整运行并保存观察记录。"
+        },
+        {
+          "key": "analysis",
+          "label": "数据分析",
+          "weight": 0.3,
+          "description": "读取真实数据、结合曲线回答问题。"
+        },
+        {
+          "key": "conclusion",
+          "label": "结论与报告",
+          "weight": 0.2,
+          "description": "结论完整、表达清晰，能联系机械原理知识。"
+        }
+      ]
+    },
+    "guide": {
+      "goal": "理解蜗杆传动的传动比、转向关系与运动特点。"
+    }
+  }
+}

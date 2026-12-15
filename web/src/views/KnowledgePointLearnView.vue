@@ -7,7 +7,7 @@
  * 学习资源 → 三维演示（仅有关联资产时）→ 章节练习 → 上一章 / 完成本章 / 下一章。
  * 「AI 助教」在右侧抽屉里打开，边看知识点边提问，不跳转到整页助手。
  *
- * 正文按 `mm_chunk_knowledge_point.relation_type` 分区渲染，长内容分段但
+ * 正文按 `chunk_knowledge_points.relation_type` 分区渲染，长内容分段但
  * **不截断**公式与表格（见 utils/contentSplit.ts）；不显示原始书籍信息、
  * chunk id 与数据库记录堆列。
  *

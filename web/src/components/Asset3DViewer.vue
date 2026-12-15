@@ -512,36 +512,57 @@ function joints() {
   return viewer.value?.jointWorldPositions() ?? {}
 }
 
-/** 实验运行时：用新 manifest 重建参数化图元几何（同一 Viewer/canvas，不重载 GLB）。 */
-function rebuildPrimitiveManifest(nextManifest: Record<string, unknown>): boolean {
+/** 实验运行时：按新 manifest 热更新几何（primitive 原地重建或 GLB 四杆顶点重映射）。 */
+function rebuildModelManifest(nextManifest: Record<string, unknown>): boolean {
   const instance = viewer.value
   if (!instance) return false
   try {
     const parsed = parseManifest(nextManifest)
-    if (!parsed.primitive) throw new Error('manifest 缺少 primitive 定义')
-    manifestError.value = ''
-    parsedManifest.value = parsed
-    instance.loadPrimitive(parsed)
-    loadedGlbPath = ''
-    parts.value = instance.partList()
-    assemblyTotal.value = instance.assemblyProgress().total
-    assemblyDone.value = 0
-    explode.value = 0
-    playing.value = false
-    activeNode.value = ''
-    pickBubble.value = null
-    status.value = 'ready'
-    message.value = ''
-    syncSection()
-    emit('loaded', instance.allNodeNames())
-    return true
+    if (status.value !== 'ready') return false
+    if (parsed.primitive) {
+      manifestError.value = ''
+      parsedManifest.value = parsed
+      instance.updatePrimitive(parsed)
+      parts.value = instance.partList()
+      assemblyTotal.value = instance.assemblyProgress().total
+      assemblyDone.value = 0
+      explode.value = 0
+      playing.value = false
+      activeNode.value = ''
+      pickBubble.value = null
+      status.value = 'ready'
+      message.value = ''
+      syncSection()
+      emit('loaded', instance.allNodeNames())
+      return true
+    }
+    if (parsed.geometry) {
+      manifestError.value = ''
+      parsedManifest.value = parsed
+      instance.updateManifest(parsed)
+      parts.value = instance.partList()
+      assemblyTotal.value = instance.assemblyProgress().total
+      assemblyDone.value = 0
+      explode.value = 0
+      playing.value = false
+      activeNode.value = ''
+      pickBubble.value = null
+      syncSection()
+      emit('loaded', instance.allNodeNames())
+      return true
+    }
+    throw new Error('manifest 既没有 primitive 也没有 geometry，无法热更新几何')
   } catch (error) {
-    console.error('参数化模型重建失败', error)
-    status.value = 'error'
-    message.value = `参数化模型重建失败：${(error as Error).message}`
+    console.error('模型几何重建失败', error)
+    message.value = `模型几何重建失败：${(error as Error).message}`
     messageKind.value = 'error'
     return false
   }
+}
+
+/** 兼容旧调用名：参数化图元重建。 */
+function rebuildPrimitiveManifest(nextManifest: Record<string, unknown>): boolean {
+  return rebuildModelManifest(nextManifest)
 }
 
 function getViewer() {
@@ -564,6 +585,7 @@ defineExpose({
   getViewer,
   getParsedManifest,
   rebuildPrimitiveManifest,
+  rebuildModelManifest,
   snapshot,
   joints,
   memoryInfo,
@@ -634,7 +656,7 @@ watch(
     }
     // 切 GLB 资产时 glbPath 也会变，watch(glbPath) 先触发并开始异步 load()。
     // 但 load() 要等下载完，此刻 Viewer 里还是**上一件**的 root；此时拿新 manifest
-    // 去 updateManifest，collectUnits 会对着旧 root 找新节点，21 个全判"不存在"，
+    // 去 updateManifest，collectUnits 会对着上一版 root 找新节点，21 个全判"不存在"，
     // 刷出几十条假警告（实测切资产时必现，零件清单却是对的，极易误判成模型坏了）。
     // 所以只要检测到"该加载的还没加载完"，就直接让给 load()。
     if (props.glbPath !== loadedGlbPath) return

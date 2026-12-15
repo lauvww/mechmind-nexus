@@ -140,12 +140,12 @@ export async function listWrongQuestions(params?: {
   wrong_until?: string
   sort?: string
 }): Promise<WrongQuestionList> {
-  const { data } = await http.get<WrongQuestionList>('/v1/mechmind/wrong-questions', { params })
+  const { data } = await http.get<WrongQuestionList>('/wrong-questions', { params })
   return data
 }
 
 export async function getWrongQuestionDetail(wrongId: number): Promise<WrongQuestionDetail> {
-  const { data } = await http.get<WrongQuestionDetail>(`/v1/mechmind/wrong-questions/${wrongId}`)
+  const { data } = await http.get<WrongQuestionDetail>(`/wrong-questions/${wrongId}`)
   return data
 }
 
@@ -154,7 +154,7 @@ export async function getWrongQuestionAttempts(wrongId: number): Promise<{
   quiz_item_id: number
   history: WrongHistoryItem[]
 }> {
-  const { data } = await http.get(`/v1/mechmind/wrong-questions/${wrongId}/attempts`)
+  const { data } = await http.get(`/wrong-questions/${wrongId}/attempts`)
   return data
 }
 
@@ -163,7 +163,7 @@ export async function practiceWrongQuestion(
   answer: string,
 ): Promise<WrongPracticeResult> {
   const { data } = await http.post<WrongPracticeResult>(
-    `/v1/mechmind/wrong-questions/${wrongId}/practice`,
+    `/wrong-questions/${wrongId}/practice`,
     { answer },
   )
   return data

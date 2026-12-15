@@ -196,20 +196,12 @@ async function ask(): Promise<void> {
           void scrollThinking()
         } else if (event.event === 'delta') {
           turn.answer += (event.data as { text: string }).text
-        } else if (event.event === 'replace') {
-          // 后端在降级/引用校验失败时用最终摘录整体替换已流出的模型文本。
-          turn.answer = (event.data as { text: string }).text
-        } else if (event.event === 'profile_updated') {
-          emit('profile-updated', event.data as {
-            dimensions: Record<string, string | string[]>
-            confidence: Record<string, number>
-          })
+        } else if (event.event === 'citations') {
+          // 引用由服务端在本次证据集合内校验；前端不展示内部证据编号。
         } else if (event.event === 'done') {
-          const done = event.data as { degraded?: boolean; profile_pending?: boolean }
-          turn.degraded = Boolean(done.degraded)
+          const done = event.data as { answer?: string; error?: string }
+          if (done.answer && !turn.answer) turn.answer = done.answer
           turn.streaming = false
-          // 服务端明确告知"抽取还没落库"时才轮询；它说已完成就不必再请求。
-          if (done.profile_pending) emit('profile-pending')
         } else if (event.event === 'error') {
           turn.error = readableError((event.data as { message: string }).message)
           turn.streaming = false

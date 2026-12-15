@@ -9,7 +9,7 @@ import type {
 
 /** 课程学习首页：章节状态、课程进度、掌握度、学习路径与学习建议。 */
 export async function getLearningOverview(courseUuid: string): Promise<LearningOverview> {
-  const { data } = await http.get<LearningOverview>(`/v1/mechmind/courses/${courseUuid}/learning`)
+  const { data } = await http.get<LearningOverview>(`/courses/${courseUuid}/learning`)
   return data
 }
 
@@ -19,7 +19,7 @@ export async function getChapterDetail(
   knowledgePointId: number,
 ): Promise<ChapterDetail> {
   const { data } = await http.get<ChapterDetail>(
-    `/v1/mechmind/courses/${courseUuid}/chapters/${knowledgePointId}`,
+    `/courses/${courseUuid}/chapters/${knowledgePointId}`,
   )
   return data
 }
@@ -33,7 +33,7 @@ export async function getChapterSection(
   limit = 30,
 ): Promise<ChapterSectionPage> {
   const { data } = await http.get<ChapterSectionPage>(
-    `/v1/mechmind/courses/${courseUuid}/chapters/${knowledgePointId}/sections/${section}`,
+    `/courses/${courseUuid}/chapters/${knowledgePointId}/sections/${section}`,
     { params: { offset, limit } },
   )
   return data
@@ -48,7 +48,7 @@ export async function touchChapter(
   knowledgePointId: number,
 ): Promise<ChapterProgress> {
   const { data } = await http.post<{ progress: ChapterProgress }>(
-    `/v1/mechmind/courses/${courseUuid}/chapters/${knowledgePointId}/progress`,
+    `/courses/${courseUuid}/chapters/${knowledgePointId}/progress`,
   )
   return data.progress
 }
@@ -59,7 +59,7 @@ export async function completeChapter(
   knowledgePointId: number,
 ): Promise<ChapterProgress> {
   const { data } = await http.post<{ progress: ChapterProgress }>(
-    `/v1/mechmind/courses/${courseUuid}/chapters/${knowledgePointId}/complete`,
+    `/courses/${courseUuid}/chapters/${knowledgePointId}/complete`,
   )
   return data.progress
 }

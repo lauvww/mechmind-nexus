@@ -108,13 +108,6 @@ function generateTemplate(): string {
     difficulty: form.difficulty,
     guide: {
       goal: `通过参数调节与运动观察，理解${asset?.name ?? '机械机构'}的运动规律。`,
-      principle: '请在此填写实验原理（可结合课程知识点）。',
-      steps: [
-        '先在「实验预测」中提交预测。',
-        '调节参数并开始实验，观察机构运动。',
-        '记录观察数据，结合曲线完成分析。',
-      ],
-      instructions: ['运动参数实时生效；几何参数（如支持）提交后重建模型并重算曲线。'],
     },
     questions: { prediction: [], analysis: [] },
     evaluation: {
@@ -171,12 +164,28 @@ function generateTemplate(): string {
     return JSON.stringify(
       {
         ...base,
-        model_binding: { motion_system: 'kinematics', geometry_adapter: null },
+        model_binding: {
+          motion_system: 'kinematics',
+          ...(manifest.geometry?.adapter ? { geometry_adapter: manifest.geometry.adapter } : {}),
+        },
         parameters: [
           { key: 'input_rpm', label: '输入转速', unit: 'r/min', type: 'number', min: 5, max: 120, step: 5, default: driverRpm, binding: 'driver.rpm' },
           { key: 'initial_angle', label: '初始转角', unit: 'deg', type: 'number', min: 0, max: 360, step: 1, default: 0, binding: 'driver.angle' },
           { key: 'playback_speed', label: '播放速度', unit: '倍', type: 'number', min: 0.25, max: 4, step: 0.25, default: 1, binding: 'playback.speed' },
           { key: 'playback_direction', label: '播放方向', unit: '', type: 'number', min: -1, max: 1, step: 2, default: 1, binding: 'driver.direction' },
+          ...(Array.isArray(manifest.geometry?.parameters)
+            ? manifest.geometry.parameters.map((p: any) => ({
+                key: p.key,
+                label: p.label,
+                unit: p.unit ?? 'mm',
+                type: 'number',
+                min: p.min,
+                max: p.max,
+                step: p.step,
+                default: p.default,
+                binding: `geometry.${p.key}`,
+              }))
+            : []),
         ],
         outputs,
         sampling: { angle_step: 2, full_cycle: true },
@@ -209,6 +218,19 @@ function generateTemplate(): string {
           { key: 'input_rpm', label: '输入转速', unit: 'r/min', type: 'number', min: 10, max: 120, step: 5, default: 60, binding: 'driver.rpm' },
           { key: 'playback_speed', label: '播放速度', unit: '倍', type: 'number', min: 0.25, max: 4, step: 0.25, default: 1, binding: 'playback.speed' },
           { key: 'playback_direction', label: '播放方向', unit: '', type: 'number', min: -1, max: 1, step: 2, default: 1, binding: 'driver.direction' },
+          ...(Array.isArray(manifest.geometry?.parameters)
+            ? manifest.geometry.parameters.map((p: any) => ({
+                key: p.key,
+                label: p.label,
+                unit: p.unit ?? 'mm',
+                type: 'number',
+                min: p.min,
+                max: p.max,
+                step: p.step,
+                default: p.default,
+                binding: `geometry.${p.key}`,
+              }))
+            : []),
         ],
         outputs,
         sampling: { angle_step: 5, full_cycle: true },
@@ -281,7 +303,7 @@ async function openEdit(row: ExperimentPayload): Promise<void> {
   dialogVisible.value = true
   try {
     const detail = await api.getExperiment(row.id)
-    form.configText = JSON.stringify(detail.config_json ?? {}, null, 2)
+    form.configText = JSON.stringify(detail.config ?? {}, null, 2)
     if (form.course_uuid) {
       kpLoading.value = true
       const course = await coursesApi.getCourse(form.course_uuid)
@@ -305,7 +327,7 @@ async function validateForm(): Promise<void> {
     validation.value = await api.validateConfig({
       asset_id: form.asset_id,
       experiment_type: form.experiment_type,
-      config_json: config,
+      config,
     })
   } finally {
     validating.value = false
@@ -330,7 +352,7 @@ async function saveExperiment(): Promise<void> {
       title: form.title.trim(),
       description: form.description,
       experiment_type: form.experiment_type,
-      config_json: config,
+      config,
       knowledge_point_ids: form.kp_ids,
     }
     if (editingId.value) {
@@ -655,19 +677,19 @@ function goCenter(): void {
                 <div class="preview-meta">知识点：
                   <span v-for="kp in previewExp.knowledge_points" :key="kp.id">{{ kp.title }}；</span>
                 </div>
-                <h4>可调参数（{{ previewExp.config_json?.parameters?.length ?? 0 }}）</h4>
-                <div v-for="p in previewExp.config_json?.parameters ?? []" :key="p.key" class="preview-param">
+                <h4>可调参数（{{ previewExp.config?.parameters?.length ?? 0 }}）</h4>
+                <div v-for="p in previewExp.config?.parameters ?? []" :key="p.key" class="preview-param">
                   <b>{{ p.label }}</b>（{{ p.unit || '—' }}） {{ p.min }}~{{ p.max }}，默认 {{ p.default }} → <code>{{ p.binding }}</code>
                 </div>
-                <h4>输出数据（{{ previewExp.config_json?.outputs?.length ?? 0 }}）</h4>
-                <div v-for="o in previewExp.config_json?.outputs ?? []" :key="o.key" class="preview-param">
+                <h4>输出数据（{{ previewExp.config?.outputs?.length ?? 0 }}）</h4>
+                <div v-for="o in previewExp.config?.outputs ?? []" :key="o.key" class="preview-param">
                   <b>{{ o.label }}</b>（{{ o.unit || '—' }}） → <code>{{ o.source }}</code>
                 </div>
                 <h4>教学流程问题</h4>
                 <div class="preview-meta">
-                  预测 {{ previewExp.config_json?.questions?.prediction?.length ?? 0 }} 题 ·
-                  分析 {{ previewExp.config_json?.questions?.analysis?.length ?? 0 }} 题 ·
-                  评价标准 {{ previewExp.config_json?.evaluation?.criteria?.length ?? 0 }} 项
+                  预测 {{ previewExp.config?.questions?.prediction?.length ?? 0 }} 题 ·
+                  分析 {{ previewExp.config?.questions?.analysis?.length ?? 0 }} 题 ·
+                  评价标准 {{ previewExp.config?.evaluation?.criteria?.length ?? 0 }} 项
                 </div>
               </div>
             </el-col>

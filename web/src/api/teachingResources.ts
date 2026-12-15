@@ -7,7 +7,7 @@ import type {
   TeachingResourcesResponse,
 } from './types'
 
-const BASE = '/v1/mechmind'
+const BASE = ''
 
 export async function getTeachingResources(
   kpId: number,

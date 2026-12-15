@@ -71,7 +71,7 @@ function toPureNode(node: MindmapNodeData): IPureNode {
   const titleText = plainNote(node.title)
   const title = escapeHtml(oneLine(titleText, 46)) || '（无标题）'
   let rawNote = plainNote(node.note)
-  // 降级模板的 note 常常以同样的标题开头，去掉重复前缀再截断。
+  // 兼容旧数据里 note 以同样标题开头的情况，去掉重复前缀再截断。
   if (titleText && rawNote.startsWith(titleText)) {
     rawNote = rawNote.slice(titleText.length).trim()
   }

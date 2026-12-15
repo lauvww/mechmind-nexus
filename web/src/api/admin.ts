@@ -5,11 +5,10 @@ import type { LLMProvider } from './types'
 export interface ProviderInput {
   name: string
   base_url: string
-  api_key?: string
-  model_fast?: string
+  key_env?: string
   model_standard?: string
   model_pro?: string
-  embedding_model?: string
+  priority?: number
   input_price_per_mtok?: number
   output_price_per_mtok?: number
   is_enabled?: boolean
@@ -17,12 +16,12 @@ export interface ProviderInput {
 }
 
 export async function listProviders(): Promise<LLMProvider[]> {
-  const { data } = await http.get<{ providers: LLMProvider[] }>('/v1/mechmind/admin/llm/providers')
+  const { data } = await http.get<{ providers: LLMProvider[] }>('/admin/llm/providers')
   return data.providers
 }
 
 export async function createProvider(payload: ProviderInput): Promise<LLMProvider> {
-  const { data } = await http.post<LLMProvider>('/v1/mechmind/admin/llm/providers', payload)
+  const { data } = await http.post<LLMProvider>('/admin/llm/providers', payload)
   return data
 }
 
@@ -31,20 +30,20 @@ export async function updateProvider(
   payload: ProviderInput,
 ): Promise<LLMProvider> {
   const { data } = await http.patch<LLMProvider>(
-    `/v1/mechmind/admin/llm/providers/${providerId}`,
+    `/admin/llm/providers/${providerId}`,
     payload,
   )
   return data
 }
 
 export async function deleteProvider(providerId: number): Promise<void> {
-  await http.delete(`/v1/mechmind/admin/llm/providers/${providerId}`)
+  await http.delete(`/admin/llm/providers/${providerId}`)
 }
 
 export async function testProvider(
   providerId: number,
 ): Promise<{ ok: boolean; error: string | null; checked_at: string | null }> {
-  const { data } = await http.post(`/v1/mechmind/admin/llm/providers/${providerId}/test`)
+  const { data } = await http.post(`/admin/llm/providers/${providerId}/test`)
   return data
 }
 
@@ -73,7 +72,7 @@ export interface UsageReport {
 }
 
 export async function usageReport(days = 30): Promise<UsageReport> {
-  const { data } = await http.get<UsageReport>('/v1/mechmind/admin/llm/usage', {
+  const { data } = await http.get<UsageReport>('/admin/llm/usage', {
     params: { days },
   })
   return data
@@ -88,6 +87,6 @@ export async function providerStatus(): Promise<{
   embedding_model?: string
   reason?: string
 }> {
-  const { data } = await http.get('/v1/mechmind/admin/llm/status')
+  const { data } = await http.get('/admin/llm/status')
   return data
 }

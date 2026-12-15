@@ -45,12 +45,12 @@ export interface ExperimentConfig {
     motion_system: 'kinematics' | 'motions' | 'none'
     driver_node?: string | null
     output_nodes?: string[]
-    geometry_adapter?: 'crank_slider' | null
+    geometry_adapter?: 'crank_slider' | 'four_bar' | 'parallelogram' | null
   }
   parameters: ExperimentParameterConfig[]
   outputs: ExperimentOutputConfig[]
   sampling?: { angle_step: number; full_cycle: boolean }
-  guide: { goal: string; principle?: string; steps?: string[]; instructions?: string[] }
+  guide?: { goal?: string }
   questions: { prediction?: ExperimentQuestion[]; analysis?: ExperimentQuestion[] }
   evaluation?: {
     criteria: Array<{ key: string; label: string; weight: number; description?: string }>
@@ -119,12 +119,7 @@ export interface ExperimentPayload {
   attempt_count?: number
   submitted_count?: number
   my_latest_attempt?: ExperimentAttemptBrief | null
-  config_json?: ExperimentConfig
-  config?: ExperimentConfig
-  guide?: ExperimentConfig['guide']
-  questions?: ExperimentConfig['questions']
-  evaluation?: ExperimentConfig['evaluation']
-  sampling?: ExperimentConfig['sampling']
+  config: ExperimentConfig
   asset?: ExperimentAsset
   validation?: ValidationReport
 }
@@ -160,13 +155,12 @@ export interface ExperimentAttempt {
   analysis_answers: Record<string, any>
   result_json: Record<string, any>
   score_detail: Record<string, any> | null
-  config_snapshot?: ExperimentConfig
-  experiment_config?: ExperimentConfig
+  config_snapshot: ExperimentConfig
   knowledge_points?: ExperimentKnowledgePoint[]
   result_summary?: Record<string, any>
 }
 
-const BASE = '/v1/mechmind/experiments'
+const BASE = '/experiments'
 
 export async function listCatalog(params?: Record<string, any>): Promise<{ count: number; experiments: ExperimentPayload[] }> {
   const res = await http.get(`${BASE}/catalog`, { params })

@@ -43,6 +43,30 @@ export async function deleteMedia(media_uuid: string): Promise<void> {
   await http.delete(`/media/${media_uuid}`)
 }
 
+export interface AssetModelUpload {
+  glb_path: string
+  size: number
+}
+
+/**
+ * 上传三维模型 GLB 到 assets3d/models（教师/管理员）。
+ * 返回相对 assets3d/models 的路径，直接写入 assets.glb_path；不走 /media。
+ */
+export async function uploadAssetModel(file: File, glbPath?: string): Promise<AssetModelUpload> {
+  const data = new FormData()
+  if (glbPath && glbPath.trim()) data.append('glb_path', glbPath.trim())
+  data.append('file', file)
+  const { data: result } = await http.post<AssetModelUpload>('/assets3d/models', data, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })
+  return result
+}
+
+export async function listAssetModels(): Promise<string[]> {
+  const { data } = await http.get<{ models: string[] }>('/assets3d/models')
+  return data.models
+}
+
 // ---------------------------------------------------------------------------
 // 知识库
 // ---------------------------------------------------------------------------
@@ -50,14 +74,14 @@ export async function deleteMedia(media_uuid: string): Promise<void> {
 export type { IndexStatus, KnowledgeChunk, SearchHit } from './types'
 
 export async function indexStatus(courseUuid: string): Promise<IndexStatus> {
-  const { data } = await http.get<IndexStatus>('/v1/mechmind/knowledge/index/status', {
+  const { data } = await http.get<IndexStatus>('/knowledge/index/status', {
     params: { course_uuid: courseUuid },
   })
   return data
 }
 
 export async function rebuildIndex(courseUuid: string): Promise<Record<string, unknown>> {
-  const { data } = await http.post('/v1/mechmind/knowledge/index', null, {
+  const { data } = await http.post('/knowledge/index', null, {
     params: { course_uuid: courseUuid },
   })
   return data
@@ -68,7 +92,7 @@ export async function listChunks(
   kpId?: number,
 ): Promise<KnowledgeChunk[]> {
   const { data } = await http.get<{ chunks: KnowledgeChunk[] }>(
-    '/v1/mechmind/knowledge/chunks',
+    '/knowledge/chunks',
     { params: { course_uuid: courseUuid, kp_id: kpId } },
   )
   return data.chunks
@@ -81,19 +105,19 @@ export async function createChunks(payload: {
   text: string
   content_type?: string
 }): Promise<{ chunks: number; created: number; reused: number; items: KnowledgeChunk[] }> {
-  const { data } = await http.post('/v1/mechmind/knowledge/chunks', payload)
+  const { data } = await http.post('/knowledge/chunks', payload)
   return data
 }
 
 export async function uploadChunks(form: FormData): Promise<{ chunks: number; created: number; reused: number }> {
-  const { data } = await http.post('/v1/mechmind/knowledge/chunks/upload', form, {
+  const { data } = await http.post('/knowledge/chunks/upload', form, {
     headers: { 'Content-Type': 'multipart/form-data' },
   })
   return data
 }
 
 export async function deleteChunk(chunkId: number): Promise<void> {
-  await http.delete(`/v1/mechmind/knowledge/chunks/${chunkId}`)
+  await http.delete(`/knowledge/chunks/${chunkId}`)
 }
 
 export async function searchKnowledge(
@@ -108,7 +132,7 @@ export async function searchKnowledge(
   candidates: SearchHit[]
   citations: unknown[]
 }> {
-  const { data } = await http.get('/v1/mechmind/knowledge/search', {
+  const { data } = await http.get('/knowledge/search', {
     params: { course_uuid: courseUuid, q: query, kp_id: kpId ?? undefined },
   })
   return data
@@ -119,7 +143,7 @@ export async function searchKnowledge(
 // ---------------------------------------------------------------------------
 
 export async function getLearningProfile(): Promise<Profile> {
-  const { data } = await http.get<Profile>('/v1/mechmind/assistant/profile')
+  const { data } = await http.get<Profile>('/assistant/profile')
   return data
 }
 
@@ -130,7 +154,7 @@ export async function askAssistantStream(
   context?: { course_uuid?: string; kp_id?: number },
 ): Promise<void> {
   await postSse(
-    '/v1/mechmind/assistant/ask/stream',
+    '/assistant/ask/stream',
     {
       question,
       course_uuid: context?.course_uuid,
@@ -154,7 +178,7 @@ export async function assistantHistory(
     created_at: string | null
   }>
 > {
-  const { data } = await http.get('/v1/mechmind/assistant/history', { params: { limit } })
+  const { data } = await http.get('/assistant/history', { params: { limit } })
   return data.runs
 }
 
@@ -176,7 +200,7 @@ export async function generateResource(payload: {
   run_id?: number
   trace?: TraceEvent[]
 }> {
-  const { data } = await http.post('/v1/mechmind/resources/generate', payload)
+  const { data } = await http.post('/resources/generate', payload)
   return data
 }
 
@@ -185,7 +209,7 @@ export async function generateResourceStream(
   onEvent: (event: SseEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  await postSse('/v1/mechmind/resources/generate/stream', payload, onEvent, signal)
+  await postSse('/resources/generate/stream', payload, onEvent, signal)
 }
 
 export async function listResources(params: {
@@ -194,7 +218,7 @@ export async function listResources(params: {
   status?: string
   kp_id?: number
 }): Promise<Resource[]> {
-  const { data } = await http.get<{ resources: Resource[] }>('/v1/mechmind/resources', { params })
+  const { data } = await http.get<{ resources: Resource[] }>('/resources', { params })
   return data.resources
 }
 
@@ -206,18 +230,18 @@ export async function listResourcesWithTotal(params: {
   kp_id?: number
   limit?: number
 }): Promise<{ items: Resource[]; total: number }> {
-  const { data } = await http.get<{ resources: Resource[]; total: number }>('/v1/mechmind/resources', { params })
+  const { data } = await http.get<{ resources: Resource[]; total: number }>('/resources', { params })
   return { items: data.resources, total: data.total ?? data.resources.length }
 }
 
 export async function getResource(resourceId: number): Promise<Resource> {
-  const { data } = await http.get<Resource>(`/v1/mechmind/resources/${resourceId}`)
+  const { data } = await http.get<Resource>(`/resources/${resourceId}`)
   return data
 }
 
 export async function quizItems(resourceId: number): Promise<QuizItemView[]> {
   const { data } = await http.get<{ items: QuizItemView[] }>(
-    `/v1/mechmind/resources/${resourceId}/quiz-items`,
+    `/resources/${resourceId}/quiz-items`,
   )
   return data.items
 }
@@ -227,7 +251,7 @@ export async function reviewResource(
   decision: 'approve' | 'reject',
   note: string,
 ): Promise<Resource> {
-  const { data } = await http.post<Resource>(`/v1/mechmind/resources/${resourceId}/review`, {
+  const { data } = await http.post<Resource>(`/resources/${resourceId}/review`, {
     decision,
     note,
   })
@@ -235,7 +259,7 @@ export async function reviewResource(
 }
 
 export async function deleteResource(resourceId: number): Promise<void> {
-  await http.delete(`/v1/mechmind/resources/${resourceId}`)
+  await http.delete(`/resources/${resourceId}`)
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +278,7 @@ export async function generatePath(
   path?: null
   reason?: string
 }> {
-  const { data } = await http.post('/v1/mechmind/paths/generate', {
+  const { data } = await http.post('/paths/generate', {
     course_uuid: courseUuid,
     goal,
   })
@@ -265,21 +289,21 @@ export async function currentPath(courseUuid?: string): Promise<{
   exists: boolean
   path: LearningPath | null
 }> {
-  const { data } = await http.get('/v1/mechmind/paths/current', {
+  const { data } = await http.get('/paths/current', {
     params: courseUuid ? { course_uuid: courseUuid } : undefined,
   })
   return data
 }
 
 export async function listPaths(courseUuid?: string): Promise<LearningPath[]> {
-  const { data } = await http.get<{ paths: LearningPath[] }>('/v1/mechmind/paths', {
+  const { data } = await http.get<{ paths: LearningPath[] }>('/paths', {
     params: courseUuid ? { course_uuid: courseUuid } : undefined,
   })
   return data.paths
 }
 
 export async function completeStep(stepId: number): Promise<Record<string, unknown>> {
-  const { data } = await http.post(`/v1/mechmind/paths/steps/${stepId}/complete`)
+  const { data } = await http.post(`/paths/steps/${stepId}/complete`)
   return data
 }
 
@@ -306,24 +330,24 @@ export async function submitAttempt(payload: {
   submission?: Record<string, unknown>
   task?: Record<string, unknown>
 }> {
-  const { data } = await http.post('/v1/mechmind/assess/attempts', payload)
+  const { data } = await http.post('/assess/attempts', payload)
   return data
 }
 
 export async function getMastery(courseUuid?: string): Promise<MasteryRow[]> {
-  const { data } = await http.get<{ mastery: MasteryRow[] }>('/v1/mechmind/assess/mastery', {
+  const { data } = await http.get<{ mastery: MasteryRow[] }>('/assess/mastery', {
     params: courseUuid ? { course_uuid: courseUuid } : undefined,
   })
   return data.mastery
 }
 
 export async function getAttempt(attemptId: number): Promise<Record<string, any>> {
-  const { data } = await http.get(`/v1/mechmind/assess/attempts/${attemptId}`)
+  const { data } = await http.get(`/assess/attempts/${attemptId}`)
   return data
 }
 
 export async function listAttempts(courseUuid?: string): Promise<Array<Record<string, unknown>>> {
-  const { data } = await http.get('/v1/mechmind/assess/attempts', {
+  const { data } = await http.get('/assess/attempts', {
     params: courseUuid ? { course_uuid: courseUuid } : undefined,
   })
   return data.attempts
@@ -335,12 +359,12 @@ export async function listAttempts(courseUuid?: string): Promise<Array<Record<st
 
 /** 3D 资源目录树（含没有资产的目录）。 */
 export async function listAssetCategories(): Promise<AssetCategory[]> {
-  const { data } = await http.get<{ categories: AssetCategory[] }>('/v1/mechmind/assets3d/categories')
+  const { data } = await http.get<{ categories: AssetCategory[] }>('/assets3d/categories')
   return data.categories
 }
 
 export async function listAssets(courseUuid?: string, includeDrafts = false): Promise<Asset3D[]> {
-  const { data } = await http.get<{ assets: Asset3D[] }>('/v1/mechmind/assets3d', {
+  const { data } = await http.get<{ assets: Asset3D[] }>('/assets3d', {
     params: {
       ...(courseUuid ? { course_uuid: courseUuid } : {}),
       ...(includeDrafts ? { include_drafts: true } : {}),
@@ -359,7 +383,7 @@ export async function createAsset(payload: {
   hotspots?: Array<Record<string, unknown>>
   status?: string
 }): Promise<Asset3D> {
-  const { data } = await http.post<Asset3D>('/v1/mechmind/assets3d', payload)
+  const { data } = await http.post<Asset3D>('/assets3d', payload)
   return data
 }
 
@@ -375,12 +399,12 @@ export async function updateAsset(
     kp_id: number | null
   }>,
 ): Promise<Asset3D> {
-  const { data } = await http.patch<Asset3D>(`/v1/mechmind/assets3d/${assetId}`, payload)
+  const { data } = await http.patch<Asset3D>(`/assets3d/${assetId}`, payload)
   return data
 }
 
 export async function deleteAsset(assetId: number): Promise<void> {
-  await http.delete(`/v1/mechmind/assets3d/${assetId}`)
+  await http.delete(`/assets3d/${assetId}`)
 }
 
 // ---------------------------------------------------------------------------
@@ -395,11 +419,11 @@ export async function listRuns(params?: {
   limit?: number
   offset?: number
 }): Promise<AgentRun[]> {
-  const { data } = await http.get<{ runs: AgentRun[] }>('/v1/mechmind/runs', { params })
+  const { data } = await http.get<{ runs: AgentRun[] }>('/runs', { params })
   return data.runs
 }
 
 export async function getRun(runId: number): Promise<AgentRun> {
-  const { data } = await http.get<AgentRun>(`/v1/mechmind/runs/${runId}`)
+  const { data } = await http.get<AgentRun>(`/runs/${runId}`)
   return data
 }

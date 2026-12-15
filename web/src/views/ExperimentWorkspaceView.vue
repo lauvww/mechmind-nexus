@@ -70,7 +70,7 @@ let resumeAttempt: ExperimentAttempt | null = null
 const resumeConfig = ref<ExperimentConfig | null>(null)
 
 const config = computed(
-  () => resumeConfig.value ?? meta.value?.config_json ?? meta.value?.config ?? null,
+  () => resumeConfig.value ?? meta.value?.config ?? null,
 )
 const parameters = computed<ExperimentParameterConfig[]>(() => config.value?.parameters ?? [])
 const predictionQuestions = computed<ExperimentQuestion[]>(
@@ -80,10 +80,17 @@ const analysisQuestions = computed<ExperimentQuestion[]>(
   () => config.value?.questions?.analysis ?? [],
 )
 const kps = computed(() => meta.value?.knowledge_points ?? [])
-const guide = computed(() => config.value?.guide ?? { goal: '' })
+const guide = computed(() => config.value?.guide ?? {})
 const submitted = computed(() => attempt.value?.status === 'submitted')
 const isLocked = computed(() => submitted.value)
 const previewMedia = computed(() => mediaUrl(meta.value?.asset_glb_path ?? ''))
+// 通用实验步骤（不再依赖每个实验的 guide.steps / guide.instructions 教学文案）
+const genericSteps = [
+  '在「实验预测」中先提交你的预测答案。',
+  '在左侧「参数控制」中调整输入转速、方向与播放速度；如支持几何参数，修改后应用几何参数重建模型。',
+  '播放、暂停、单步或拖动转角观察机构运动，在「结果观察」中记录关键位置数据。',
+  '结合右侧实时数据与完整周期曲线完成「实验分析」，提交实验报告。',
+]
 const viewerManifest = computed(() => meta.value?.asset?.manifest ?? null)
 const curve = computed(() => runtimeState.value?.curve ?? null)
 const trajectories = computed(() => runtimeState.value?.trajectories ?? [])
@@ -134,15 +141,14 @@ onMounted(async () => {
       try {
         resumeAttempt = await api.getAttempt(resumeAttemptId.value)
         if (resumeAttempt?.experiment_id === experimentId.value) {
-          resumeConfig.value =
-            resumeAttempt.config_snapshot ?? resumeAttempt.experiment_config ?? null
+          resumeConfig.value = resumeAttempt.config_snapshot ?? null
         }
       } catch (error) {
         attemptError.value = `读取实验记录失败：${(error as Error).message}`
       }
     }
     meta.value = loaded
-    const initCfg = resumeConfig.value ?? loaded.config_json ?? loaded.config
+    const initCfg = resumeConfig.value ?? loaded.config
     for (const q of initCfg?.parameters ?? []) paramValues[q.key] = q.default
   } catch (error) {
     loadError.value = (error as Error).message || '实验加载失败'
@@ -177,7 +183,7 @@ function initRuntime(): void {
     },
   })
   instance.rebuildGeometry = (manifest) =>
-    Boolean(viewerRef.value?.rebuildPrimitiveManifest?.(manifest))
+    Boolean(viewerRef.value?.rebuildModelManifest?.(manifest))
   runtime.value = instance
   instance.init()
   runtimeState.value = instance.getState()
@@ -544,7 +550,7 @@ function answerPlaceholder(q: ExperimentQuestion): string {
         <aside class="panel left-panel">
           <div class="panel-section">
             <h3 class="section-title">实验目标</h3>
-            <p class="goal-text">{{ guide.goal }}</p>
+            <p class="goal-text">{{ guide.goal || meta.description }}</p>
             <div v-if="kps.length" class="kp-list">
               <el-tag v-for="kp in kps" :key="kp.id" size="small" effect="plain">
                 {{ kp.course_name }} · {{ kp.title }}
@@ -636,12 +642,11 @@ function answerPlaceholder(q: ExperimentQuestion): string {
           <div class="panel-section">
             <h3 class="section-title">实验步骤</h3>
             <ol class="step-list">
-              <li v-for="(step, index) in guide.steps ?? []" :key="index">{{ step }}</li>
+              <li v-for="(step, index) in genericSteps" :key="index">{{ step }}</li>
             </ol>
-            <h3 class="section-title" style="margin-top: 12px">操作说明</h3>
-            <ul class="instruction-list">
-              <li v-for="(item, index) in guide.instructions ?? []" :key="index">{{ item }}</li>
-            </ul>
+            <p class="geometry-hint" style="margin-top: 8px">
+              运动求解、几何重建与曲线采样均在浏览器端完成；{{ geometryParams.length ? '几何参数修改后自动重建模型并重算曲线，非法组合会保留上一个有效模型并提示原因。' : '当前实验的模型几何尺寸固定，不提供几何参数调整。' }}
+            </p>
           </div>
         </aside>
 
@@ -909,9 +914,11 @@ function answerPlaceholder(q: ExperimentQuestion): string {
                 <span>播放速度 / 方向</span>
                 <b>{{ paramValues['playback_speed'] ?? 1 }}× / {{ (paramValues['playback_direction'] ?? 1) > 0 ? '正向' : '反向' }}</b>
               </div>
-              <div v-if="geometryParams.length" class="summary-card">
-                <span>曲柄 / 连杆</span>
-                <b>{{ runtimeState?.appliedGeometry.crankLength }} / {{ runtimeState?.appliedGeometry.rodLength }} mm</b>
+              <div v-for="param in geometryParams" :key="`summary-${param.key}`" class="summary-card">
+                <span>{{ param.label }}（已应用）</span>
+                <b>
+                  {{ runtimeState?.appliedGeometry[param.binding.replace('geometry.', '')] ?? param.default }} {{ param.unit }}
+                </b>
               </div>
             </div>
           </div>

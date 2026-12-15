@@ -1,0 +1,207 @@
+{
+  "asset_name": "参数化曲柄滑块机构",
+  "title": "曲柄滑块机构运动分析实验",
+  "description": "通过调节输入转速、曲柄转角与几何尺寸，观察曲柄整周转动与滑块往复移动的关系，采集并分析曲柄转角—滑块位移曲线。",
+  "experiment_type": "kinematics",
+  "difficulty": "basic",
+  "config": {
+    "version": 1,
+    "model_binding": {
+      "motion_system": "kinematics",
+      "geometry_adapter": "crank_slider"
+    },
+    "parameters": [
+      {
+        "key": "input_rpm",
+        "label": "输入转速",
+        "unit": "r/min",
+        "type": "number",
+        "min": 10,
+        "max": 120,
+        "step": 5,
+        "default": 60,
+        "binding": "driver.rpm"
+      },
+      {
+        "key": "initial_angle",
+        "label": "曲柄初始转角",
+        "unit": "deg",
+        "type": "number",
+        "min": 0,
+        "max": 360,
+        "step": 1,
+        "default": 0,
+        "binding": "driver.angle"
+      },
+      {
+        "key": "playback_speed",
+        "label": "播放速度",
+        "unit": "倍",
+        "type": "number",
+        "min": 0.25,
+        "max": 4,
+        "step": 0.25,
+        "default": 1,
+        "binding": "playback.speed"
+      },
+      {
+        "key": "playback_direction",
+        "label": "播放方向",
+        "unit": "",
+        "type": "number",
+        "min": -1,
+        "max": 1,
+        "step": 2,
+        "default": 1,
+        "binding": "driver.direction"
+      },
+      {
+        "key": "crank_length",
+        "label": "曲柄长度 r",
+        "unit": "mm",
+        "type": "number",
+        "min": 60,
+        "max": 200,
+        "step": 5,
+        "default": 140,
+        "binding": "geometry.crank_length"
+      },
+      {
+        "key": "rod_length",
+        "label": "连杆长度 l",
+        "unit": "mm",
+        "type": "number",
+        "min": 180,
+        "max": 600,
+        "step": 10,
+        "default": 360,
+        "binding": "geometry.rod_length"
+      },
+      {
+        "key": "slider_length",
+        "label": "滑块长度",
+        "unit": "mm",
+        "type": "number",
+        "min": 40,
+        "max": 120,
+        "step": 5,
+        "default": 80,
+        "binding": "geometry.slider_length"
+      },
+      {
+        "key": "slider_height",
+        "label": "滑块高度",
+        "unit": "mm",
+        "type": "number",
+        "min": 30,
+        "max": 100,
+        "step": 5,
+        "default": 50,
+        "binding": "geometry.slider_height"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "driver_angle",
+        "label": "曲柄转角",
+        "unit": "deg",
+        "source": "driver_angle"
+      },
+      {
+        "key": "slider_position",
+        "label": "滑块位置 x_C",
+        "unit": "mm",
+        "source": "point_x",
+        "body": "slider",
+        "point": "C"
+      }
+    ],
+    "sampling": {
+      "angle_step": 2,
+      "full_cycle": true
+    },
+    "questions": {
+      "prediction": [
+        {
+          "key": "period_60rpm",
+          "prompt": "输入转速为 60 r/min 时，曲柄旋转一周所需周期是多少秒？（保留两位小数）",
+          "type": "number",
+          "expected": 1.0,
+          "tolerance": 0.02,
+          "unit": "s",
+          "points": 20
+        },
+        {
+          "key": "slider_right_end",
+          "prompt": "对心曲柄滑块机构中，滑块到达最右端时曲柄转角为？",
+          "type": "choice",
+          "options": [
+            "0°",
+            "90°",
+            "180°",
+            "270°"
+          ],
+          "expected": "0°",
+          "points": 15
+        }
+      ],
+      "analysis": [
+        {
+          "key": "stroke_140_360",
+          "prompt": "当曲柄长度 140 mm、连杆长度 360 mm 时，滑块最大位置与最小位置之差（行程）约为多少 mm？",
+          "type": "number",
+          "expected": 280,
+          "tolerance": 1,
+          "unit": "mm",
+          "points": 25
+        },
+        {
+          "key": "period_120rpm",
+          "prompt": "将输入转速改为 120 r/min 后，运动周期变为多少秒？",
+          "type": "number",
+          "expected": 0.5,
+          "tolerance": 0.02,
+          "unit": "s",
+          "points": 20
+        },
+        {
+          "key": "curve_feature",
+          "prompt": "结合曲柄转角—滑块位移曲线，说明滑块位移随曲柄转角变化的特征。",
+          "type": "text",
+          "points": 20
+        }
+      ]
+    },
+    "evaluation": {
+      "criteria": [
+        {
+          "key": "prediction",
+          "label": "实验预测",
+          "weight": 0.2,
+          "description": "先根据原理预测再动手，预测答案正确。"
+        },
+        {
+          "key": "operation",
+          "label": "参数操作与记录",
+          "weight": 0.3,
+          "description": "按要求调节参数、完整运行并保存观察记录。"
+        },
+        {
+          "key": "analysis",
+          "label": "数据分析",
+          "weight": 0.3,
+          "description": "读取真实数据、结合曲线回答问题。"
+        },
+        {
+          "key": "conclusion",
+          "label": "结论与报告",
+          "weight": 0.2,
+          "description": "结论完整、表达清晰，能联系机械原理知识。"
+        }
+      ]
+    },
+    "guide": {
+      "goal": "理解对心曲柄滑块机构的组成；掌握输入转速与运动周期的关系；能根据真实求解结果分析曲柄转角与滑块位移的关系及几何参数的影响。"
+    }
+  }
+}

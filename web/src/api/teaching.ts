@@ -368,7 +368,7 @@ export interface KnowledgeAnalyticsRow {
 // ---------------------------------------------------------------------------
 
 export async function listTerms(status?: string): Promise<TeachingTerm[]> {
-  const { data } = await http.get<{ terms: TeachingTerm[] }>('/v1/mechmind/teaching/terms', {
+  const { data } = await http.get<{ terms: TeachingTerm[] }>('/teaching/terms', {
     params: status ? { status } : undefined,
   })
   return data.terms
@@ -381,7 +381,7 @@ export async function createTerm(payload: {
   end_date?: string | null
   status?: string
 }): Promise<TeachingTerm> {
-  const { data } = await http.post<TeachingTerm>('/v1/mechmind/teaching/terms', payload)
+  const { data } = await http.post<TeachingTerm>('/teaching/terms', payload)
   return data
 }
 
@@ -389,7 +389,7 @@ export async function updateTerm(
   termId: number,
   payload: Partial<Pick<TeachingTerm, 'academic_year' | 'term_name' | 'start_date' | 'end_date' | 'status'>>,
 ): Promise<TeachingTerm> {
-  const { data } = await http.patch<TeachingTerm>(`/v1/mechmind/teaching/terms/${termId}`, payload)
+  const { data } = await http.patch<TeachingTerm>(`/teaching/terms/${termId}`, payload)
   return data
 }
 
@@ -398,7 +398,7 @@ export async function updateTerm(
 // ---------------------------------------------------------------------------
 
 export async function listCohorts(status?: string): Promise<Cohort[]> {
-  const { data } = await http.get<{ cohorts: Cohort[] }>('/v1/mechmind/cohorts', {
+  const { data } = await http.get<{ cohorts: Cohort[] }>('/cohorts', {
     params: status ? { status } : undefined,
   })
   return data.cohorts
@@ -406,7 +406,7 @@ export async function listCohorts(status?: string): Promise<Cohort[]> {
 
 export async function getCohort(cohortId: number): Promise<Cohort & { members: CohortMember[] }> {
   const { data } = await http.get<Cohort & { members: CohortMember[] }>(
-    `/v1/mechmind/cohorts/${cohortId}`,
+    `/cohorts/${cohortId}`,
   )
   return data
 }
@@ -418,7 +418,7 @@ export async function createCohort(payload: {
   grade?: string
   enrollment_year?: number | null
 }): Promise<Cohort> {
-  const { data } = await http.post<Cohort>('/v1/mechmind/cohorts', payload)
+  const { data } = await http.post<Cohort>('/cohorts', payload)
   return data
 }
 
@@ -426,22 +426,22 @@ export async function updateCohort(
   cohortId: number,
   payload: Partial<Pick<Cohort, 'name' | 'cohort_code' | 'major' | 'grade' | 'enrollment_year' | 'status'>>,
 ): Promise<Cohort> {
-  const { data } = await http.patch<Cohort>(`/v1/mechmind/cohorts/${cohortId}`, payload)
+  const { data } = await http.patch<Cohort>(`/cohorts/${cohortId}`, payload)
   return data
 }
 
 export async function archiveCohort(cohortId: number): Promise<Cohort> {
-  const { data } = await http.post<Cohort>(`/v1/mechmind/cohorts/${cohortId}/archive`)
+  const { data } = await http.post<Cohort>(`/cohorts/${cohortId}/archive`)
   return data
 }
 
 export async function addCohortMember(cohortId: number, payload: { student_id?: number; email?: string }): Promise<CohortMember> {
-  const { data } = await http.post<CohortMember>(`/v1/mechmind/cohorts/${cohortId}/members`, payload)
+  const { data } = await http.post<CohortMember>(`/cohorts/${cohortId}/members`, payload)
   return data
 }
 
 export async function removeCohortMember(cohortId: number, userId: number): Promise<CohortMember> {
-  const { data } = await http.delete<CohortMember>(`/v1/mechmind/cohorts/${cohortId}/members/${userId}`)
+  const { data } = await http.delete<CohortMember>(`/cohorts/${cohortId}/members/${userId}`)
   return data
 }
 
@@ -451,7 +451,7 @@ export async function transferCohortMember(
   targetCohortId: number,
 ): Promise<CohortMember> {
   const { data } = await http.post<CohortMember>(
-    `/v1/mechmind/cohorts/${cohortId}/members/${userId}/transfer`,
+    `/cohorts/${cohortId}/members/${userId}/transfer`,
     { target_cohort_id: targetCohortId },
   )
   return data
@@ -462,7 +462,7 @@ export async function searchTeachingUsers(params: {
   query?: string
   limit?: number
 }): Promise<TeachingUser[]> {
-  const { data } = await http.get<{ users: TeachingUser[] }>('/v1/mechmind/teaching/users', { params })
+  const { data } = await http.get<{ users: TeachingUser[] }>('/teaching/users', { params })
   return data.users
 }
 
@@ -471,7 +471,7 @@ export async function searchTeachingUsers(params: {
 // ---------------------------------------------------------------------------
 
 export async function getTeachingOverview(termId?: number): Promise<TeachingOverview> {
-  const { data } = await http.get<TeachingOverview>('/v1/mechmind/teaching/overview', {
+  const { data } = await http.get<TeachingOverview>('/teaching/overview', {
     params: termId ? { term_id: termId } : undefined,
   })
   return data
@@ -487,7 +487,7 @@ export async function createOffering(payload: {
   start_date?: string | null
   end_date?: string | null
 }): Promise<Offering> {
-  const { data } = await http.post<Offering>('/v1/mechmind/offerings', payload)
+  const { data } = await http.post<Offering>('/offerings', payload)
   return data
 }
 
@@ -496,12 +496,12 @@ export async function listOfferings(params?: {
   status?: string
   course_uuid?: string
 }): Promise<Offering[]> {
-  const { data } = await http.get<{ offerings: Offering[] }>('/v1/mechmind/offerings', { params })
+  const { data } = await http.get<{ offerings: Offering[] }>('/offerings', { params })
   return data.offerings
 }
 
 export async function getOffering(offeringId: number): Promise<Offering> {
-  const { data } = await http.get<Offering>(`/v1/mechmind/offerings/${offeringId}`)
+  const { data } = await http.get<Offering>(`/offerings/${offeringId}`)
   return data
 }
 
@@ -517,18 +517,18 @@ export async function updateOffering(
     end_date: string | null
   }>,
 ): Promise<Offering> {
-  const { data } = await http.patch<Offering>(`/v1/mechmind/offerings/${offeringId}`, payload)
+  const { data } = await http.patch<Offering>(`/offerings/${offeringId}`, payload)
   return data
 }
 
 export async function archiveOffering(offeringId: number): Promise<Offering> {
-  const { data } = await http.post<Offering>(`/v1/mechmind/offerings/${offeringId}/archive`)
+  const { data } = await http.post<Offering>(`/offerings/${offeringId}/archive`)
   return data
 }
 
 export async function listOfferingCohorts(offeringId: number): Promise<OfferingCohort[]> {
   const { data } = await http.get<{ cohorts: OfferingCohort[] }>(
-    `/v1/mechmind/offerings/${offeringId}/cohorts`,
+    `/offerings/${offeringId}/cohorts`,
   )
   return data.cohorts
 }
@@ -538,7 +538,7 @@ export async function linkOfferingCohort(
   cohortId: number,
 ): Promise<{ link: OfferingCohort; added_count: number; offering: Offering }> {
   const { data } = await http.post<{ link: OfferingCohort; added_count: number; offering: Offering }>(
-    `/v1/mechmind/offerings/${offeringId}/cohorts`,
+    `/offerings/${offeringId}/cohorts`,
     { cohort_id: cohortId },
   )
   return data
@@ -549,14 +549,14 @@ export async function syncOfferingCohort(
   cohortId: number,
 ): Promise<{ added_count: number; offering: Offering }> {
   const { data } = await http.post<{ added_count: number; offering: Offering }>(
-    `/v1/mechmind/offerings/${offeringId}/cohorts/${cohortId}/sync`,
+    `/offerings/${offeringId}/cohorts/${cohortId}/sync`,
   )
   return data
 }
 
 export async function unlinkOfferingCohort(offeringId: number, cohortId: number): Promise<Offering> {
   const { data } = await http.delete<{ offering: Offering }>(
-    `/v1/mechmind/offerings/${offeringId}/cohorts/${cohortId}`,
+    `/offerings/${offeringId}/cohorts/${cohortId}`,
   )
   return data.offering
 }
@@ -566,7 +566,7 @@ export async function listOfferingTeachers(offeringId: number): Promise<{
   active_count: number
 }> {
   const { data } = await http.get<{ teachers: OfferingTeacher[]; active_count: number }>(
-    `/v1/mechmind/offerings/${offeringId}/teachers`,
+    `/offerings/${offeringId}/teachers`,
   )
   return data
 }
@@ -576,7 +576,7 @@ export async function assignOfferingTeacher(
   payload: { teacher_id?: number; email?: string; teaching_role: string },
 ): Promise<OfferingTeacher> {
   const { data } = await http.post<OfferingTeacher>(
-    `/v1/mechmind/offerings/${offeringId}/teachers`,
+    `/offerings/${offeringId}/teachers`,
     payload,
   )
   return data
@@ -588,7 +588,7 @@ export async function updateOfferingTeacher(
   teaching_role: string,
 ): Promise<OfferingTeacher> {
   const { data } = await http.patch<OfferingTeacher>(
-    `/v1/mechmind/offerings/${offeringId}/teachers/${teacherId}`,
+    `/offerings/${offeringId}/teachers/${teacherId}`,
     { teaching_role },
   )
   return data
@@ -599,7 +599,7 @@ export async function removeOfferingTeacher(
   teacherId: number,
 ): Promise<OfferingTeacher> {
   const { data } = await http.delete<OfferingTeacher>(
-    `/v1/mechmind/offerings/${offeringId}/teachers/${teacherId}`,
+    `/offerings/${offeringId}/teachers/${teacherId}`,
   )
   return data
 }
@@ -609,7 +609,7 @@ export async function listOfferingMembers(
   params?: { query?: string; status?: string },
 ): Promise<OfferingMember[]> {
   const { data } = await http.get<{ members: OfferingMember[] }>(
-    `/v1/mechmind/offerings/${offeringId}/members`,
+    `/offerings/${offeringId}/members`,
     { params },
   )
   return data.members
@@ -620,7 +620,7 @@ export async function addOfferingMember(
   payload: { student_id?: number; email?: string },
 ): Promise<OfferingMember> {
   const { data } = await http.post<OfferingMember>(
-    `/v1/mechmind/offerings/${offeringId}/members`,
+    `/offerings/${offeringId}/members`,
     payload,
   )
   return data
@@ -628,13 +628,13 @@ export async function addOfferingMember(
 
 export async function removeOfferingMember(offeringId: number, studentId: number): Promise<OfferingMember> {
   const { data } = await http.delete<OfferingMember>(
-    `/v1/mechmind/offerings/${offeringId}/members/${studentId}`,
+    `/offerings/${offeringId}/members/${studentId}`,
   )
   return data
 }
 
 export async function joinOffering(enrollmentCode: string): Promise<Offering> {
-  const { data } = await http.post<Offering>('/v1/mechmind/offerings/join', {
+  const { data } = await http.post<Offering>('/offerings/join', {
     enrollment_code: enrollmentCode,
   })
   return data
@@ -664,44 +664,44 @@ export async function listOfferingTasks(
   params?: { task_type?: string; status?: string },
 ): Promise<TeachingTask[]> {
   const { data } = await http.get<{ tasks: TeachingTask[] }>(
-    `/v1/mechmind/offerings/${offeringId}/tasks`,
+    `/offerings/${offeringId}/tasks`,
     { params },
   )
   return data.tasks
 }
 
 export async function createTask(offeringId: number, payload: TaskCreatePayload): Promise<TeachingTask> {
-  const { data } = await http.post<TeachingTask>(`/v1/mechmind/offerings/${offeringId}/tasks`, payload)
+  const { data } = await http.post<TeachingTask>(`/offerings/${offeringId}/tasks`, payload)
   return data
 }
 
 export async function getTask(taskId: number): Promise<TeachingTask> {
-  const { data } = await http.get<TeachingTask>(`/v1/mechmind/teaching/tasks/${taskId}`)
+  const { data } = await http.get<TeachingTask>(`/teaching/tasks/${taskId}`)
   return data
 }
 
 export async function updateTask(taskId: number, payload: Record<string, any>): Promise<TeachingTask> {
-  const { data } = await http.patch<TeachingTask>(`/v1/mechmind/teaching/tasks/${taskId}`, payload)
+  const { data } = await http.patch<TeachingTask>(`/teaching/tasks/${taskId}`, payload)
   return data
 }
 
 export async function publishTask(taskId: number): Promise<TeachingTask> {
-  const { data } = await http.post<TeachingTask>(`/v1/mechmind/teaching/tasks/${taskId}/publish`)
+  const { data } = await http.post<TeachingTask>(`/teaching/tasks/${taskId}/publish`)
   return data
 }
 
 export async function closeTask(taskId: number): Promise<TeachingTask> {
-  const { data } = await http.post<TeachingTask>(`/v1/mechmind/teaching/tasks/${taskId}/close`)
+  const { data } = await http.post<TeachingTask>(`/teaching/tasks/${taskId}/close`)
   return data
 }
 
 export async function archiveTask(taskId: number): Promise<TeachingTask> {
-  const { data } = await http.post<TeachingTask>(`/v1/mechmind/teaching/tasks/${taskId}/archive`)
+  const { data } = await http.post<TeachingTask>(`/teaching/tasks/${taskId}/archive`)
   return data
 }
 
 export async function getTaskStats(taskId: number): Promise<TaskStats & { title: string; total_points: number; due_at: string | null }> {
-  const { data } = await http.get(`/v1/mechmind/teaching/tasks/${taskId}/stats`)
+  const { data } = await http.get(`/teaching/tasks/${taskId}/stats`)
   return data
 }
 
@@ -710,7 +710,7 @@ export async function listOfferingSubmissions(
   params?: { task_id?: number; student_id?: number; grading_status?: string; task_type?: string },
 ): Promise<Submission[]> {
   const { data } = await http.get<{ submissions: Submission[] }>(
-    `/v1/mechmind/offerings/${offeringId}/submissions`,
+    `/offerings/${offeringId}/submissions`,
     { params },
   )
   return data.submissions
@@ -721,20 +721,20 @@ export async function listTaskSubmissions(
   params?: { student_id?: number; grading_status?: string },
 ): Promise<Submission[]> {
   const { data } = await http.get<{ submissions: Submission[] }>(
-    `/v1/mechmind/teaching/tasks/${taskId}/submissions`,
+    `/teaching/tasks/${taskId}/submissions`,
     { params },
   )
   return data.submissions
 }
 
 export async function getSubmission(submissionId: number): Promise<Submission> {
-  const { data } = await http.get<Submission>(`/v1/mechmind/teaching/submissions/${submissionId}`)
+  const { data } = await http.get<Submission>(`/teaching/submissions/${submissionId}`)
   return data
 }
 
 export async function aiSuggestSubmission(submissionId: number): Promise<Submission> {
   const { data } = await http.post<Submission>(
-    `/v1/mechmind/teaching/submissions/${submissionId}/ai-suggest`,
+    `/teaching/submissions/${submissionId}/ai-suggest`,
   )
   return data
 }
@@ -748,7 +748,7 @@ export async function gradeSubmission(
   },
 ): Promise<Submission> {
   const { data } = await http.post<Submission>(
-    `/v1/mechmind/teaching/submissions/${submissionId}/grade`,
+    `/teaching/submissions/${submissionId}/grade`,
     payload,
   )
   return data
@@ -763,28 +763,28 @@ export async function listMyTasks(params?: {
   task_type?: string
   offering_id?: number
 }): Promise<StudentTask[]> {
-  const { data } = await http.get<{ tasks: StudentTask[] }>('/v1/mechmind/my/tasks', { params })
+  const { data } = await http.get<{ tasks: StudentTask[] }>('/my/tasks', { params })
   return data.tasks
 }
 
 export async function getMyTask(taskId: number): Promise<StudentTask> {
-  const { data } = await http.get<StudentTask>(`/v1/mechmind/my/tasks/${taskId}`)
+  const { data } = await http.get<StudentTask>(`/my/tasks/${taskId}`)
   return data
 }
 
 export async function startMyTask(taskId: number): Promise<StudentTask> {
-  const { data } = await http.post<StudentTask>(`/v1/mechmind/my/tasks/${taskId}/start`)
+  const { data } = await http.post<StudentTask>(`/my/tasks/${taskId}/start`)
   return data
 }
 
 export async function completeMyTask(taskId: number): Promise<StudentTask> {
-  const { data } = await http.post<StudentTask>(`/v1/mechmind/my/tasks/${taskId}/complete`)
+  const { data } = await http.post<StudentTask>(`/my/tasks/${taskId}/complete`)
   return data
 }
 
 export async function listMyTaskSubmissions(taskId: number): Promise<Submission[]> {
   const { data } = await http.get<{ submissions: Submission[] }>(
-    `/v1/mechmind/my/tasks/${taskId}/submissions`,
+    `/my/tasks/${taskId}/submissions`,
   )
   return data.submissions
 }
@@ -794,7 +794,7 @@ export async function submitAssignmentTask(
   payload: { answer_text: string; attachment_refs: string[] },
 ): Promise<Submission> {
   const { data } = await http.post<Submission>(
-    `/v1/mechmind/my/tasks/${taskId}/submissions`,
+    `/my/tasks/${taskId}/submissions`,
     payload,
   )
   return data
@@ -805,7 +805,7 @@ export async function submitAssignmentTask(
 // ---------------------------------------------------------------------------
 
 export async function getAnalyticsOverview(offeringId: number): Promise<Record<string, any>> {
-  const { data } = await http.get(`/v1/mechmind/offerings/${offeringId}/analytics/overview`)
+  const { data } = await http.get(`/offerings/${offeringId}/analytics/overview`)
   return data
 }
 
@@ -813,7 +813,7 @@ export async function getTaskAnalytics(offeringId: number): Promise<{
   tasks: Array<TeachingTask & { task_id: number; stats: TaskStats }>
   summary: Record<string, number>
 }> {
-  const { data } = await http.get(`/v1/mechmind/offerings/${offeringId}/analytics/tasks`)
+  const { data } = await http.get(`/offerings/${offeringId}/analytics/tasks`)
   return data
 }
 
@@ -822,7 +822,7 @@ export async function getQuizAnalytics(offeringId: number): Promise<{
   high_error_questions: Array<QuizQuestionAnalytics & { task_id: number; task_title: string }>
   has_data?: boolean
 }> {
-  const { data } = await http.get(`/v1/mechmind/offerings/${offeringId}/analytics/quizzes`)
+  const { data } = await http.get(`/offerings/${offeringId}/analytics/quizzes`)
   return data
 }
 
@@ -833,7 +833,7 @@ export async function getKnowledgeAnalytics(offeringId: number): Promise<{
   student_differences: Array<Record<string, any>>
   has_data: boolean
 }> {
-  const { data } = await http.get(`/v1/mechmind/offerings/${offeringId}/analytics/knowledge`)
+  const { data } = await http.get(`/offerings/${offeringId}/analytics/knowledge`)
   return data
 }
 
@@ -842,7 +842,7 @@ export async function getStudentPerformance(
   studentId: number,
 ): Promise<Record<string, any>> {
   const { data } = await http.get(
-    `/v1/mechmind/offerings/${offeringId}/analytics/students/${studentId}`,
+    `/offerings/${offeringId}/analytics/students/${studentId}`,
   )
   return data
 }

@@ -53,20 +53,13 @@ export class SseRequestError extends Error {
 
 http.interceptors.response.use(
   (response) => response,
-  (error: AxiosError<{ detail?: unknown }>) => {
+  (error: AxiosError<{ code?: string; message?: string }>) => {
     const status = error.response?.status
-    const detail = error.response?.data?.detail
-    let message = error.message || '请求失败'
-
-    if (typeof detail === 'string') {
-      message = detail
-    } else if (Array.isArray(detail)) {
-      // FastAPI 校验错误：取第一条的 msg
-      const first = detail[0] as { msg?: string } | undefined
-      message = first?.msg ?? message
-    } else if (detail && typeof detail === 'object') {
-      message = JSON.stringify(detail)
-    }
+    const payload = error.response?.data
+    const message =
+      (payload && typeof payload === 'object' && typeof payload.message === 'string' && payload.message) ||
+      error.message ||
+      '请求失败'
 
     // 登录/注册接口的 401 是“密码错误”，不是会话过期；不能清掉别的标签页令牌。
     const isAuthRequest = Boolean(error.config?.url?.includes('/auth/login') || error.config?.url?.includes('/auth/register'))
@@ -118,8 +111,8 @@ export async function postSse(
     const text = await response.text()
     let detail = text.slice(0, 300)
     try {
-      const parsed = JSON.parse(text) as { detail?: unknown }
-      if (typeof parsed.detail === 'string') detail = parsed.detail
+      const parsed = JSON.parse(text) as { message?: unknown }
+      if (typeof parsed.message === 'string') detail = parsed.message
     } catch {
       // 非 JSON 错误响应保留截断文本
     }

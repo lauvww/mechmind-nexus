@@ -384,5 +384,28 @@
         "rpm": 30
       }
     ]
+  },
+  "geometry": {
+    "adapter": "parallelogram",
+    "parameters": [
+      {
+        "key": "crank_length",
+        "label": "曲柄长（两连架杆）",
+        "unit": "mm",
+        "default": 170,
+        "min": 110,
+        "max": 230,
+        "step": 5
+      },
+      {
+        "key": "coupler_length",
+        "label": "连杆长",
+        "unit": "mm",
+        "default": 300,
+        "min": 220,
+        "max": 420,
+        "step": 10
+      }
+    ]
   }
 }

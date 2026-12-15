@@ -31,6 +31,12 @@ import {
   type MechanismBuild,
   type MechanismSpec,
 } from './kinematics'
+import {
+  applyLinkTransformNormal,
+  applyLinkTransformToPoint,
+  linkTransform,
+  solveFourBarGeometry,
+} from './geometryAdapter'
 
 export type ViewPreset = 'front' | 'side' | 'top' | 'iso'
 
@@ -196,6 +202,19 @@ export class AssemblyViewer {
   private kinematicPositions = new Map<string, THREE.Vector3>()
   /** 机构的约束图声明；有它时运动走 Newton 求解而不是固定转速 */
   private kinematics: MechanismSpec | null = null
+  /** 四杆 GLB 当前生效的杆件缩放/位姿（相对源点），供重新对齐与诊断用 */
+  private fourBarLinks = new Map<string, {
+    node: THREE.Object3D
+    pivot: [number, number]
+    tip: [number, number]
+    sourcePivot: Vec3
+    sourceTip: Vec3
+  }>()
+  /** 四杆 GLB 每个 mesh 的源顶点坐标（幂等重应用/多参数变更用） */
+  private fourBarSourcePositions = new WeakMap<THREE.Mesh, Float32Array>()
+  private fourBarSourceNormals = new WeakMap<THREE.Mesh, Float32Array>()
+  /** 装配姿态下各节点的初始 TRS（运动学写回/热更新前恢复，避免旋转累积） */
+  private sourceTransforms = new Map<THREE.Object3D, { position: THREE.Vector3; quaternion: THREE.Quaternion }>()
   /** 持有热启动状态的求解器；每帧复用，保证同一条装配分支 */
   private kinematicsSolver: MechanismSolver | null = null
   /** 求解器需要的 scale / home（构件 id → 根坐标系建模位置） */
@@ -445,6 +464,9 @@ export class AssemblyViewer {
       return
     }
     this.adoptRoot(object)
+    // 四杆 GLB 的可调几何：按 manifest.geometry 对杆件做沿长度轴的缩放并重新对齐铰点。
+    // 必须在 setupKinematics 之前完成（求解器读取建模位姿与点坐标）；失败不静默。
+    this.applyFourBarGeometry()
     // GLB 资产也可以带 kinematics：约束图的点由源几何实测（manifest.kinematics.points），
     // 于是 GLB 与参数化图元走同一条通用约束求解器。
     if (manifest?.kinematics) this.setupKinematics()
@@ -474,6 +496,95 @@ export class AssemblyViewer {
     this.primitiveBuild = build
     this.adoptRoot(build.root)
     this.setupKinematics()
+  }
+
+  /**
+   * 热更新 primitive 几何（同一 Viewer / 同一 canvas）：实验工作区调曲柄滑块或
+   * 平行四边形尺寸时调用。按新 manifest.primitive 生成毫米几何并写回现有节点的
+   * 几何与 TRS，保留材质/剖切/相机/爆炸状态，然后按新 kinematics 重新 setup。
+   * 不换 root 对象（kinematicsNodes 等外部引用仍指向同一批 Object3D）。
+   */
+  updatePrimitive(manifest: AssemblyManifest | null): void {
+    if (!manifest?.primitive || !this.root) throw new Error('manifest 缺少 primitive 定义')
+    const oldManifest = this.manifest
+    const build = buildPrimitiveModel(manifest.primitive)
+    // 与 GLB 路径一致：保留新 primitive 的归一化几何，再把 prim 的节点树写回当前根。
+    // 这里直接以新 build.root 为几何来源；旧节点保留材质，不做 destroy。
+    if (this.disposed) {
+      this.disposeObject(build.root)
+      return
+    }
+    const targets = new Map<string, THREE.Object3D>()
+    this.root.traverse((child) => {
+      if (child.name) targets.set(child.name, child)
+    })
+    const sources = new Map<string, THREE.Object3D>()
+    build.root.traverse((child) => {
+      if (child.name) sources.set(child.name, child)
+    })
+    // 逐节点写回：节点 position/quaternion/scale + mesh 的 BufferGeometry
+    for (const [name, source] of sources) {
+      const target = targets.get(name)
+      if (!target) continue
+      target.position.copy(source.position)
+      target.quaternion.copy(source.quaternion)
+      target.scale.copy(source.scale)
+      const sm = source as THREE.Mesh
+      const tm = target as THREE.Mesh
+      if (sm.isMesh && tm.isMesh && tm.geometry) {
+        tm.geometry.dispose()
+        tm.geometry = sm.geometry.clone()
+        tm.geometry.computeBoundingBox()
+        tm.geometry.computeBoundingSphere()
+      }
+    }
+    // 释放临时重建树里没有被转移的几何（已被 clone，避免内存泄漏）
+    build.root.traverse((child) => {
+      const mesh = child as THREE.Mesh
+      if (mesh.isMesh && mesh.geometry) mesh.geometry.dispose()
+    })
+    this.manifest = manifest
+    // 归一化 scale 随新几何变化，kinematics 的 mm→scene 换算取自 primitiveBuild.scale。
+    this.primitiveBuild = {
+      root: this.root,
+      scale: build.scale,
+    }
+    // 新几何可能改变节点位置（杆长变了）；清掉上一位姿的求解缓存后重设求解器。
+    this.kinematicsError = null
+    this.kinematicsSolver = null
+    this.kinematicsBuild = null
+    this.kinematics = null
+    this.kinematicsNodes.clear()
+    this.jointLocals.clear()
+    this.kinematicPositions.clear()
+    for (const [object, source] of this.sourceTransforms) {
+      void object
+      void source
+    }
+    this.updateSourceTransformsFromRoot()
+    this.root.updateMatrixWorld(true)
+    this.applyExplodeConfig()
+    this.collectUnits()
+    this.collectMotions()
+    this.buildAssemblyQueue()
+    this.modelBox.setFromObject(this.root)
+    this.layoutDatumPlanes()
+    if (manifest.kinematics) this.setupKinematics()
+    void oldManifest
+  }
+
+  /** primitive 热更新后，节点 TRS 已改变：重新记录源 TRS 并同步爆炸基准。 */
+  private updateSourceTransformsFromRoot(): void {
+    if (!this.root) return
+    this.sourceTransforms.clear()
+    this.root.traverse((child) => {
+      if (child.name) {
+        this.sourceTransforms.set(child, {
+          position: child.position.clone(),
+          quaternion: child.quaternion.clone(),
+        })
+      }
+    })
   }
 
   /**
@@ -528,6 +639,131 @@ export class AssemblyViewer {
       this.kinematicsNodes.set(body.id, node)
     }
     return { scale, home, homeQuaternion, homeWorldMatrix }
+  }
+
+  /**
+   * 四杆 GLB 几何参数化：沿杆长轴非等比拉伸并旋转/平移对齐到新铰点。
+   *
+   * 源 GLB 实测（两款 trimesh 导出）：节点无 TRS，网格顶点烘焙在根坐标系里，
+   * 杆件端点就在 `manifest.kinematics.points` 的源坐标（mm × scale）。节点原点
+   * 不在铰点上（双曲柄）或原点在节点矩阵平移里（另一类导出），所以不能靠改
+   * node.position/scale（那会绕节点原点缩放、截面一起变胖、还会和求解器写回冲突）。
+   *
+   * 做法：对每个杆件节点下的 mesh，在其**局部顶点坐标**里应用「以源固定铰为
+   * 基点、沿杆长方向乘 axialScale、截面不缩放、再旋转平移到新铰点」的映射；mesh
+   * 的局部矩阵（无旋转缩放时）把映射原样带到根坐标系。每次都从保存的源顶点
+   * 重算，保证重复提交参数幂等。法线按余切（1/axialScale）同样映射后归一化。
+   */
+  private applyFourBarGeometry(): void {
+    const spec = this.manifest?.geometry
+    if (!spec || spec.adapter !== 'four_bar' || !this.root || !this.manifest?.kinematics) return
+    if (this.primitiveBuild) return
+    const dims = this.manifest.dimensions_mm
+    const scale = dims && dims.length ? 1 / Math.max(...dims) : (this.manifest.scale_to_unit ?? 0)
+    if (!scale || !Number.isFinite(scale) || scale <= 0) {
+      throw new Error('四杆 GLB 缺少 dimensions_mm / scale_to_unit，无法换算杆长轴')
+    }
+    const values: Record<string, number> = {}
+    for (const parameter of spec.parameters ?? []) {
+      const link = (spec.links ?? []).find((item) => item.parameter === parameter.key)
+      values[parameter.key] = link?.length ?? parameter.default
+    }
+    const solved = solveFourBarGeometry(spec, this.manifest.kinematics, values, true)
+    if (!solved.ok) throw new Error(`四杆几何与 manifest 不一致：${solved.error}`)
+    // 约束图点坐标必须与视觉几何同步到同一目标姿态：把求解出的新铰点写回 viewer
+    // 使用的 kinematics.points（manifest.geometry 的 target_* 同步记录）。
+    this.manifest.kinematics = { ...this.manifest.kinematics, points: solved.solved.points }
+    this.root.updateMatrixWorld(true)
+    const rootInverse = this.root.matrixWorld.clone().invert()
+    for (const link of solved.solved.links) {
+      const node = this.root.getObjectByName(link.node)
+      if (!node) throw new Error(`几何声明里的节点「${link.node}」不在场景里`)
+      const transform = linkTransform(
+        link.sourcePivot,
+        link.sourceTip,
+        link.pivot,
+        link.tip,
+        scale,
+      )
+      if (!transform) throw new Error(`杆件「${link.node}」源/目标铰点退化`)
+      const meshes: THREE.Mesh[] = []
+      node.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) meshes.push(child as THREE.Mesh)
+      })
+      if (!this.sourceTransforms.has(node)) {
+        this.sourceTransforms.set(node, {
+          position: node.position.clone(),
+          quaternion: node.quaternion.clone(),
+        })
+      }
+      for (const mesh of meshes) {
+        if (!this.sourceTransforms.has(mesh)) {
+          this.sourceTransforms.set(mesh, {
+            position: mesh.position.clone(),
+            quaternion: mesh.quaternion.clone(),
+          })
+        }
+        const geometry = mesh.geometry
+        const position = geometry.getAttribute('position') as THREE.BufferAttribute | undefined
+        if (!position) continue
+        mesh.updateMatrixWorld(true)
+        const localToRoot = rootInverse.clone().multiply(mesh.matrixWorld)
+        // mesh 局部矩阵无旋转/缩放（实测 GLB）时，局部坐标 == 根坐标系；一般情况
+        // 下把顶点转到根坐标系应用映射再转回局部。
+        const rootToLocal = localToRoot.clone().invert()
+        let source = this.fourBarSourcePositions.get(mesh)
+        if (!source) {
+          source = new Float32Array(position.array as Float32Array)
+          this.fourBarSourcePositions.set(mesh, source)
+        }
+        const out = position.array as Float32Array
+        const v = new THREE.Vector3()
+        for (let i = 0; i < position.count; i += 1) {
+          v.set(source[i * 3], source[i * 3 + 1], source[i * 3 + 2])
+          v.applyMatrix4(localToRoot)
+          const moved = applyLinkTransformToPoint([v.x, v.y, v.z], transform)
+          v.set(moved[0], moved[1], moved[2])
+          v.applyMatrix4(rootToLocal)
+          out[i * 3] = v.x
+          out[i * 3 + 1] = v.y
+          out[i * 3 + 2] = v.z
+        }
+        position.needsUpdate = true
+        geometry.computeBoundingBox()
+        geometry.computeBoundingSphere()
+
+        const normal = geometry.getAttribute('normal') as THREE.BufferAttribute | undefined
+        if (!normal) continue
+        let sourceNormal = this.fourBarSourceNormals.get(mesh)
+        if (!sourceNormal) {
+          sourceNormal = new Float32Array(normal.array as Float32Array)
+          this.fourBarSourceNormals.set(mesh, sourceNormal)
+        }
+        const normalToRoot = new THREE.Matrix4().extractRotation(localToRoot)
+        const rootToNormal = normalToRoot.clone().invert()
+        const outN = normal.array as Float32Array
+        for (let i = 0; i < normal.count; i += 1) {
+          v.set(sourceNormal[i * 3], sourceNormal[i * 3 + 1], sourceNormal[i * 3 + 2])
+          v.applyMatrix4(normalToRoot)
+          const moved = applyLinkTransformNormal([v.x, v.y, v.z], transform)
+          v.set(moved[0], moved[1], moved[2])
+          v.applyMatrix4(rootToNormal)
+          v.normalize()
+          outN[i * 3] = v.x
+          outN[i * 3 + 1] = v.y
+          outN[i * 3 + 2] = v.z
+        }
+        normal.needsUpdate = true
+      }
+      this.fourBarLinks.set(link.node, {
+        node,
+        pivot: link.pivot,
+        tip: link.tip,
+        sourcePivot: link.sourcePivot,
+        sourceTip: link.sourceTip,
+      })
+    }
+    this.root.updateMatrixWorld(true)
   }
 
   /**
@@ -901,6 +1137,10 @@ export class AssemblyViewer {
   }
 
   private resetLoadState(): void {
+    this.fourBarLinks.clear()
+    this.fourBarSourcePositions = new WeakMap()
+    this.fourBarSourceNormals = new WeakMap()
+    this.sourceTransforms.clear()
     this.explodeTarget = 0
     this.explodeCurrent = 0
     this.playing = false
@@ -1008,6 +1248,16 @@ export class AssemblyViewer {
     object.scale.setScalar(1)
     this.scene.add(object)
     object.updateMatrixWorld(true)
+    // 记录所有带名字节点的初始 TRS（当前 adoptRoot 是在任何运动学写回前调用）
+    this.sourceTransforms.clear()
+    object.traverse((child) => {
+      if (child.name) {
+        this.sourceTransforms.set(child, {
+          position: child.position.clone(),
+          quaternion: child.quaternion.clone(),
+        })
+      }
+    })
 
     this.unifyMaterials()
     this.collectUnits()
@@ -2462,6 +2712,28 @@ export class AssemblyViewer {
       this.manifest = manifest
       return
     }
+    // 四杆 GLB 几何热更新：先校验新几何与源 manifest 自洽（不合法直接保留旧模型，
+    // 不能把场景改到一半抛出）。校验在还原任何 TRS 之前完成，失败时旧模型保持原状。
+    if (manifest?.geometry?.adapter === 'four_bar' && !this.primitiveBuild) {
+      if (!manifest.kinematics) throw new Error('四杆几何更新缺少 kinematics')
+      const values: Record<string, number> = {}
+      for (const parameter of manifest.geometry.parameters ?? []) {
+        const link = (manifest.geometry.links ?? []).find((item) => item.parameter === parameter.key)
+        values[parameter.key] = link?.length ?? parameter.default
+      }
+      const dims = manifest.dimensions_mm
+      const scale = dims && dims.length ? 1 / Math.max(...dims) : (manifest.scale_to_unit ?? 0)
+      if (!scale || !Number.isFinite(scale) || scale <= 0) {
+        throw new Error('四杆 GLB 缺少 dimensions_mm / scale_to_unit，无法换算杆长轴')
+      }
+      const precheck = solveFourBarGeometry(manifest.geometry, manifest.kinematics, values, true)
+      if (!precheck.ok) throw new Error(precheck.error)
+      for (const link of precheck.solved.links) {
+        if (!this.root.getObjectByName(link.node)) {
+          throw new Error(`几何声明里的节点「${link.node}」不在场景里`)
+        }
+      }
+    }
     this.restorePathMotions()
     this.manifest = manifest
     // 编辑器删掉某个节点后，旧高亮和旧关节缓存不能继续指向已不在清单里的对象。
@@ -2492,6 +2764,27 @@ export class AssemblyViewer {
     this.kinematics = null
     this.kinematicsNodes.clear()
     this.kinematicPositions.clear()
+    // 先把矩阵刷新到装配姿态，再重新采集：否则 collectUnits 用到的包围盒还是
+    // 上一次爆炸后的世界矩阵，爆炸方向会算错。缩放模式保持不变（不重置 root.scale）。
+    // 把上次求解/爆炸写进节点的位姿还原成源 GLB TRS，再按新 manifest 应用几何与求解。
+    // 否则 applyFourBarGeometry 读取的 mesh.matrixWorld 是上一姿态（转动过），拉伸轴会偏。
+    for (const [object, source] of this.sourceTransforms) {
+      object.position.copy(source.position)
+      object.quaternion.copy(source.quaternion)
+    }
+    // 四杆 GLB 的热几何更新：新 manifest 的 kinematics/geometry 变了就重新应用杆长缩放与铰点对齐。
+    // 必须在 collectUnits / setupKinematics 之前，这样包围盒与求解器 home 都对应新几何。
+    try {
+      this.applyFourBarGeometry()
+    } catch (error) {
+      this.kinematicsError = (error as Error).message
+      this.emit(`四杆几何更新失败：${this.kinematicsError}`, 'error')
+    }
+    this.root.updateMatrixWorld(true)
+    this.applyExplodeConfig()
+    this.collectUnits()
+    this.collectMotions()
+    this.buildAssemblyQueue()
     if (manifest?.kinematics) {
       try {
         this.setupKinematics()
@@ -2500,13 +2793,6 @@ export class AssemblyViewer {
         this.emit(`运动学热更新失败：${this.kinematicsError}`, 'error')
       }
     }
-    // 先把矩阵刷新到装配姿态，再重新采集：否则 collectUnits 用到的包围盒还是
-    // 上一次爆炸后的世界矩阵，爆炸方向会算错。缩放模式保持不变（不重置 root.scale）。
-    this.root.updateMatrixWorld(true)
-    this.applyExplodeConfig()
-    this.collectUnits()
-    this.collectMotions()
-    this.buildAssemblyQueue()
   }
 
   // ------------------------------------------------------------------
@@ -2538,9 +2824,73 @@ export class AssemblyViewer {
     return lit
   }
 
+  /** 供几何参数化热更新 / 诊断：四杆 GLB 当前生效杆长（mm）。 */
+  fourBarAppliedValues(): Record<string, number> {
+    const spec = this.manifest?.geometry
+    if (!spec || spec.adapter !== 'four_bar') return {}
+    const out: Record<string, number> = {}
+    for (const link of spec.links ?? []) {
+      if (link.parameter) out[link.parameter] = link.length
+    }
+    return out
+  }
+
   /** 当前被高亮（含教学多节点）的全部节点名。 */
   highlightedNodes(): string[] {
     return [...this.sceneHighlightedNodes]
+  }
+
+  /** 诊断：四杆 GLB 当前各杆件 mesh 根坐标系包围盒（mm）与目标铰点（mm）。 */
+  fourBarGeometryProbe(scale: number): Record<string, {
+    pivot: [number, number]
+    tip: [number, number]
+    bbox: { x: [number, number]; y: [number, number] } | null
+    sourceLength: number
+    length: number
+  }> {
+    const out: Record<string, {
+      pivot: [number, number]
+      tip: [number, number]
+      bbox: { x: [number, number]; y: [number, number] } | null
+      sourceLength: number
+      length: number
+    }> = {}
+    if (!this.root || !scale) return out
+    this.root.updateMatrixWorld(true)
+    const rootInverse = this.root.matrixWorld.clone().invert()
+    for (const [name, link] of this.fourBarLinks) {
+      const box = new THREE.Box3()
+      const localToRoot = rootInverse.clone().multiply(link.node.matrixWorld)
+      link.node.traverse((child) => {
+        const mesh = child as THREE.Mesh
+        if (!mesh.isMesh) return
+        const pos = mesh.geometry.getAttribute('position')
+        if (!pos) return
+        const toRoot = rootInverse.clone().multiply(mesh.matrixWorld)
+        const v = new THREE.Vector3()
+        for (let i = 0; i < pos.count; i += 1) {
+          v.set(pos.getX(i), pos.getY(i), pos.getZ(i)).applyMatrix4(toRoot)
+          box.expandByPoint(v)
+        }
+      })
+      void localToRoot
+      out[name] = {
+        pivot: link.pivot,
+        tip: link.tip,
+        bbox: box.isEmpty()
+          ? null
+          : {
+              x: [box.min.x / scale, box.max.x / scale],
+              y: [box.min.y / scale, box.max.y / scale],
+            },
+        sourceLength: Math.hypot(
+          link.sourceTip[0] - link.sourcePivot[0],
+          link.sourceTip[1] - link.sourcePivot[1],
+        ),
+        length: Math.hypot(link.tip[0] - link.pivot[0], link.tip[1] - link.pivot[1]),
+      }
+    }
+    return out
   }
 
   /** 统一高亮实现：多节点共享同一材质时只记一次原始 emissive。 */

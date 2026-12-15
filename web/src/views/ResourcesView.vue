@@ -5,8 +5,8 @@
  * 产品化呈现：
  * 1. 五类资源全部按 `resource_type` 渲染成结构化卡片（讲义分节 / 导图 / 答题卡 /
  *    阅读清单 / 分镜时间轴），不再输出 JSON；
- * 2. 降级资源必须显著提示「无 LLM 降级模式，内容为知识库原文汇编」；
- * 3. 生成失败被拒答时明确展示原因（而不是给一个空资源）；
+ * 2. 资源生成不再有原文汇编降级模板；失败时显示明确错误，不落库；
+ * 3. 无依据返回 refused 时明确展示原因（而不是给一个空资源）；
  * 4. 每个资源都展示完整 citations 与 license。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
@@ -152,11 +152,11 @@ async function generate(): Promise<void> {
         },
         (event) => {
           if (event.event === 'trace') {
-            const payload = event.data as { event: TraceEvent }
-            trace.value.push(payload.event)
-          } else if (event.event === 'result') {
-            const payload = event.data as { resource: Resource }
-            pending = payload.resource
+            const payload = event.data as (TraceEvent & { event?: TraceEvent })
+            trace.value.push(payload.event ?? payload)
+          } else if (event.event === 'result' || event.event === 'done') {
+            const payload = event.data as { resource?: Resource }
+            if (payload.resource) pending = payload.resource
           } else if (event.event === 'refused') {
             const payload = event.data as { reason: string }
             refusedReason.value = readableReason(payload.reason)

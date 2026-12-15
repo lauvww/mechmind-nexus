@@ -23,11 +23,10 @@ const testing = ref<number | null>(null)
 const form = reactive({
   name: '',
   base_url: '',
-  api_key: '',
-  model_fast: '',
+  key_env: '',
   model_standard: '',
   model_pro: '',
-  embedding_model: '',
+  priority: 0,
   input_price_per_mtok: 0,
   output_price_per_mtok: 0,
   is_enabled: true,
@@ -68,11 +67,10 @@ function openCreate(): void {
   Object.assign(form, {
     name: '',
     base_url: '',
-    api_key: '',
-    model_fast: '',
+    key_env: '',
     model_standard: '',
     model_pro: '',
-    embedding_model: '',
+    priority: 0,
     input_price_per_mtok: 0,
     output_price_per_mtok: 0,
     is_enabled: true,
@@ -86,11 +84,10 @@ function openEdit(provider: LLMProvider): void {
   Object.assign(form, {
     name: provider.name,
     base_url: provider.base_url,
-    api_key: '',
-    model_fast: provider.model_fast,
+    key_env: provider.key_env,
     model_standard: provider.model_standard,
     model_pro: provider.model_pro,
-    embedding_model: provider.embedding_model,
+    priority: provider.priority,
     input_price_per_mtok: provider.input_price_per_mtok,
     output_price_per_mtok: provider.output_price_per_mtok,
     is_enabled: provider.is_enabled,
@@ -110,8 +107,8 @@ async function save(): Promise<void> {
     if (editingId.value) {
       await admin.updateProvider(editingId.value, payload)
     } else {
-      if (!payload.api_key.trim()) {
-        ElMessage.warning('新建供应商必须填写 API Key')
+      if (!payload.key_env.trim()) {
+        ElMessage.warning('新建供应商必须填写 Key 环境变量名')
         return
       }
       await admin.createProvider(payload)
@@ -207,14 +204,7 @@ function cost(value: number): string {
           <template #default="{ row }">
             <el-tag v-if="row.is_default" size="small" type="success" effect="plain">默认</el-tag>
             <el-tag v-if="!row.is_enabled" size="small" type="info" effect="plain">停用</el-tag>
-            <el-tag
-              v-if="row.last_check_ok !== null"
-              size="small"
-              :type="row.last_check_ok ? 'success' : 'danger'"
-              effect="plain"
-            >
-              {{ row.last_check_ok ? '连通' : '失败' }}
-            </el-tag>
+
           </template>
         </el-table-column>
         <el-table-column label="操作" width="200">
@@ -315,25 +305,22 @@ function cost(value: number): string {
             <el-input v-model="form.base_url" placeholder="https://api.deepseek.com/v1" />
           </el-form-item>
         </div>
-        <el-form-item :label="editingId ? 'API Key（留空表示不修改）' : 'API Key'" :required="!editingId">
-          <el-input v-model="form.api_key" type="password" show-password placeholder="sk-..." />
-          <div class="mm-muted tip">密钥加密存储，接口只返回掩码，不会回显明文</div>
+        <el-form-item label="API Key 环境变量名" required>
+          <el-input v-model="form.key_env" placeholder="MECHMIND_LLM_KEY_DEEPSEEK" />
+          <div class="mm-muted tip">仅允许 MECHMIND_LLM_KEY_ 前缀；密钥只从服务端环境变量读取，不写入数据库、不回传明文</div>
         </el-form-item>
         <div class="row3">
-          <el-form-item label="快速模型">
-            <el-input v-model="form.model_fast" />
-          </el-form-item>
-          <el-form-item label="标准模型">
+          <el-form-item label="标准模型" required>
             <el-input v-model="form.model_standard" />
           </el-form-item>
-          <el-form-item label="高精度模型">
+          <el-form-item label="高精度模型（可选）">
             <el-input v-model="form.model_pro" />
           </el-form-item>
-        </div>
-        <div class="row3">
-          <el-form-item label="语义向量模型（可选）">
-            <el-input v-model="form.embedding_model" />
+          <el-form-item label="优先级">
+            <el-input-number v-model="form.priority" :step="1" style="width: 100%" />
           </el-form-item>
+        </div>
+        <div class="row2">
           <el-form-item label="输入价格 / 百万用量">
             <el-input-number v-model="form.input_price_per_mtok" :min="0" :step="0.1" style="width: 100%" />
           </el-form-item>

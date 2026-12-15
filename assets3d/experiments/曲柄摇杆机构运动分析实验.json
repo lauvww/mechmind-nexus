@@ -1,0 +1,197 @@
+{
+  "asset_name": "曲柄摇杆机构",
+  "title": "曲柄摇杆机构运动分析实验",
+  "description": "曲柄摇杆机构中曲柄能整周转动、摇杆往复摆动。 通过调节输入转速与转角，观察各构件运动，采集输出角位移与连杆点轨迹数据。",
+  "experiment_type": "kinematics",
+  "difficulty": "intermediate",
+  "config": {
+    "version": 1,
+    "model_binding": {
+      "motion_system": "kinematics",
+      "geometry_adapter": "four_bar"
+    },
+    "parameters": [
+      {
+        "key": "input_rpm",
+        "label": "输入转速",
+        "unit": "r/min",
+        "type": "number",
+        "min": 5,
+        "max": 80,
+        "step": 5,
+        "default": 25,
+        "binding": "driver.rpm"
+      },
+      {
+        "key": "playback_speed",
+        "label": "播放速度",
+        "unit": "倍",
+        "type": "number",
+        "min": 0.25,
+        "max": 4,
+        "step": 0.25,
+        "default": 1,
+        "binding": "playback.speed"
+      },
+      {
+        "key": "playback_direction",
+        "label": "播放方向",
+        "unit": "",
+        "type": "number",
+        "min": -1,
+        "max": 1,
+        "step": 2,
+        "default": 1,
+        "binding": "driver.direction"
+      },
+      {
+        "key": "crank_length",
+        "label": "曲柄长",
+        "unit": "mm",
+        "type": "number",
+        "min": 70,
+        "max": 130,
+        "step": 5,
+        "default": 100,
+        "binding": "geometry.crank_length"
+      },
+      {
+        "key": "coupler_length",
+        "label": "连杆长",
+        "unit": "mm",
+        "type": "number",
+        "min": 380,
+        "max": 520,
+        "step": 10,
+        "default": 450,
+        "binding": "geometry.coupler_length"
+      },
+      {
+        "key": "rocker_length",
+        "label": "摇杆长",
+        "unit": "mm",
+        "type": "number",
+        "min": 200,
+        "max": 310,
+        "step": 10,
+        "default": 250,
+        "binding": "geometry.rocker_length"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "driver_angle",
+        "label": "输入曲柄转角",
+        "unit": "deg",
+        "source": "driver_angle"
+      },
+      {
+        "key": "rocker_angle",
+        "label": "摇杆角位移",
+        "unit": "deg",
+        "source": "body_rotation",
+        "body": "rocker"
+      },
+      {
+        "key": "coupler_b_x",
+        "label": "连杆点 B 的 x",
+        "unit": "mm",
+        "source": "point_x",
+        "body": "coupler",
+        "point": "B"
+      },
+      {
+        "key": "coupler_b_y",
+        "label": "连杆点 B 的 y",
+        "unit": "mm",
+        "source": "point_y",
+        "body": "coupler",
+        "point": "B"
+      }
+    ],
+    "sampling": {
+      "angle_step": 2,
+      "full_cycle": true
+    },
+    "questions": {
+      "prediction": [
+        {
+          "key": "which_rocker",
+          "prompt": "在曲柄摇杆机构中，做整周回转的构件是？",
+          "type": "choice",
+          "options": [
+            "曲柄",
+            "摇杆",
+            "连杆",
+            "机架"
+          ],
+          "expected": "曲柄",
+          "points": 15
+        },
+        {
+          "key": "period_25rpm",
+          "prompt": "默认输入转速 25 r/min 时，曲柄转一周的周期是多少秒？",
+          "type": "number",
+          "expected": 2.4,
+          "tolerance": 0.03,
+          "unit": "s",
+          "points": 20
+        }
+      ],
+      "analysis": [
+        {
+          "key": "period_50rpm",
+          "prompt": "输入转速改为 50 r/min 时，运动周期是多少秒？",
+          "type": "number",
+          "expected": 1.2,
+          "tolerance": 0.02,
+          "unit": "s",
+          "points": 20
+        },
+        {
+          "key": "rocker_feature",
+          "prompt": "根据输入转角—摇杆角位移曲线，描述摇杆摆动的范围与极值位置。",
+          "type": "text",
+          "points": 25
+        },
+        {
+          "key": "compare_crank",
+          "prompt": "曲柄与摇杆的运动形式有什么本质区别？",
+          "type": "text",
+          "points": 20
+        }
+      ]
+    },
+    "evaluation": {
+      "criteria": [
+        {
+          "key": "prediction",
+          "label": "实验预测",
+          "weight": 0.2,
+          "description": "先根据原理预测再动手，预测答案正确。"
+        },
+        {
+          "key": "operation",
+          "label": "参数操作与记录",
+          "weight": 0.3,
+          "description": "按要求调节参数、完整运行并保存观察记录。"
+        },
+        {
+          "key": "analysis",
+          "label": "数据分析",
+          "weight": 0.3,
+          "description": "读取真实数据、结合曲线回答问题。"
+        },
+        {
+          "key": "conclusion",
+          "label": "结论与报告",
+          "weight": 0.2,
+          "description": "结论完整、表达清晰，能联系机械原理知识。"
+        }
+      ]
+    },
+    "guide": {
+      "goal": "曲柄摇杆机构中曲柄能整周转动、摇杆往复摆动。"
+    }
+  }
+}

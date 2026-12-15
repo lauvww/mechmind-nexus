@@ -395,19 +395,16 @@ export interface LLMProvider {
   id: number
   name: string
   base_url: string
+  key_env: string
   api_key_set: boolean
   api_key_masked: string
-  model_fast: string
   model_standard: string
   model_pro: string
-  embedding_model: string
+  priority: number
   input_price_per_mtok: number
   output_price_per_mtok: number
   is_enabled: boolean
   is_default: boolean
-  last_check_at: string | null
-  last_check_ok: boolean | null
-  last_check_error: string | null
   created_at: string | null
 }
 

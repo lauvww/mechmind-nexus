@@ -1,0 +1,180 @@
+{
+  "asset_name": "平行四边形机构",
+  "title": "平行四边形机构运动分析实验",
+  "description": "平行四边形机构中两曲柄等长且同向等速转动。 通过调节输入转速与转角，观察各构件运动，采集输出角位移与连杆点轨迹数据。",
+  "experiment_type": "kinematics",
+  "difficulty": "intermediate",
+  "config": {
+    "version": 1,
+    "model_binding": {
+      "motion_system": "kinematics",
+      "geometry_adapter": "parallelogram"
+    },
+    "parameters": [
+      {
+        "key": "input_rpm",
+        "label": "输入转速",
+        "unit": "r/min",
+        "type": "number",
+        "min": 5,
+        "max": 80,
+        "step": 5,
+        "default": 30,
+        "binding": "driver.rpm"
+      },
+      {
+        "key": "playback_speed",
+        "label": "播放速度",
+        "unit": "倍",
+        "type": "number",
+        "min": 0.25,
+        "max": 4,
+        "step": 0.25,
+        "default": 1,
+        "binding": "playback.speed"
+      },
+      {
+        "key": "playback_direction",
+        "label": "播放方向",
+        "unit": "",
+        "type": "number",
+        "min": -1,
+        "max": 1,
+        "step": 2,
+        "default": 1,
+        "binding": "driver.direction"
+      },
+      {
+        "key": "crank_length",
+        "label": "曲柄长（两连架杆）",
+        "unit": "mm",
+        "type": "number",
+        "min": 110,
+        "max": 230,
+        "step": 5,
+        "default": 170,
+        "binding": "geometry.crank_length"
+      },
+      {
+        "key": "coupler_length",
+        "label": "连杆长",
+        "unit": "mm",
+        "type": "number",
+        "min": 220,
+        "max": 420,
+        "step": 10,
+        "default": 300,
+        "binding": "geometry.coupler_length"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "driver_angle",
+        "label": "输入曲柄转角",
+        "unit": "deg",
+        "source": "driver_angle"
+      },
+      {
+        "key": "follower_rotation",
+        "label": "从动曲柄转角",
+        "unit": "deg",
+        "source": "body_rotation",
+        "body": "link3"
+      },
+      {
+        "key": "coupler_b_x",
+        "label": "连杆点 B 的 x",
+        "unit": "mm",
+        "source": "point_x",
+        "body": "link2",
+        "point": "B"
+      },
+      {
+        "key": "coupler_b_y",
+        "label": "连杆点 B 的 y",
+        "unit": "mm",
+        "source": "point_y",
+        "body": "link2",
+        "point": "B"
+      }
+    ],
+    "sampling": {
+      "angle_step": 2,
+      "full_cycle": true
+    },
+    "questions": {
+      "prediction": [
+        {
+          "key": "same_speed",
+          "prompt": "平行四边形机构中从动曲柄与主动曲柄的角速度关系是？",
+          "type": "choice",
+          "options": [
+            "始终相等且同向",
+            "始终相等且反向",
+            "从动曲柄是主动曲柄的一半",
+            "无规律"
+          ],
+          "expected": "始终相等且同向",
+          "points": 15
+        },
+        {
+          "key": "period_30rpm",
+          "prompt": "默认输入转速 30 r/min 时，周期是多少秒？",
+          "type": "number",
+          "expected": 2.0,
+          "tolerance": 0.02,
+          "unit": "s",
+          "points": 20
+        }
+      ],
+      "analysis": [
+        {
+          "key": "period_90rpm",
+          "prompt": "输入转速改为 90 r/min 时，周期是多少秒？",
+          "type": "number",
+          "expected": 0.6666666666666666,
+          "tolerance": 0.02,
+          "unit": "s",
+          "points": 20
+        },
+        {
+          "key": "parallel_feature",
+          "prompt": "结合曲线说明平行四边形机构中连杆上点 B 的运动轨迹有什么特点。",
+          "type": "text",
+          "points": 25
+        }
+      ]
+    },
+    "evaluation": {
+      "criteria": [
+        {
+          "key": "prediction",
+          "label": "实验预测",
+          "weight": 0.2,
+          "description": "先根据原理预测再动手，预测答案正确。"
+        },
+        {
+          "key": "operation",
+          "label": "参数操作与记录",
+          "weight": 0.3,
+          "description": "按要求调节参数、完整运行并保存观察记录。"
+        },
+        {
+          "key": "analysis",
+          "label": "数据分析",
+          "weight": 0.3,
+          "description": "读取真实数据、结合曲线回答问题。"
+        },
+        {
+          "key": "conclusion",
+          "label": "结论与报告",
+          "weight": 0.2,
+          "description": "结论完整、表达清晰，能联系机械原理知识。"
+        }
+      ]
+    },
+    "guide": {
+      "goal": "平行四边形机构中两曲柄等长且同向等速转动。"
+    }
+  }
+}

@@ -1,0 +1,152 @@
+{
+  "asset_name": "圆柱齿轮与锥齿轮传动",
+  "title": "圆柱齿轮与锥齿轮传动关系实验",
+  "description": "调节输入转速，读取直齿圆柱齿轮与直齿锥齿轮的转速与转向，分析传动比。",
+  "experiment_type": "transmission",
+  "difficulty": "intermediate",
+  "config": {
+    "version": 1,
+    "model_binding": {
+      "motion_system": "motions",
+      "driver_node": "spur_gear_20t",
+      "output_nodes": [
+        "spur_gear_20t",
+        "spur_gear_40t",
+        "straight_bevel_pinion_48t",
+        "straight_bevel_gear_48t"
+      ]
+    },
+    "parameters": [
+      {
+        "key": "input_rpm",
+        "label": "输入转速",
+        "unit": "r/min",
+        "type": "number",
+        "min": 10,
+        "max": 120,
+        "step": 5,
+        "default": 60,
+        "binding": "driver.rpm"
+      },
+      {
+        "key": "playback_speed",
+        "label": "播放速度",
+        "unit": "倍",
+        "type": "number",
+        "min": 0.25,
+        "max": 4,
+        "step": 0.25,
+        "default": 1,
+        "binding": "playback.speed"
+      },
+      {
+        "key": "playback_direction",
+        "label": "播放方向",
+        "unit": "",
+        "type": "number",
+        "min": -1,
+        "max": 1,
+        "step": 2,
+        "default": 1,
+        "binding": "driver.direction"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "spur20_rpm",
+        "label": "20 齿圆柱齿轮转速",
+        "unit": "r/min",
+        "source": "motion_rpm",
+        "node": "spur_gear_20t"
+      },
+      {
+        "key": "spur40_rpm",
+        "label": "40 齿圆柱齿轮转速",
+        "unit": "r/min",
+        "source": "motion_rpm",
+        "node": "spur_gear_40t"
+      },
+      {
+        "key": "bevel48_rpm",
+        "label": "锥齿轮（从动）转速",
+        "unit": "r/min",
+        "source": "motion_rpm",
+        "node": "straight_bevel_gear_48t"
+      }
+    ],
+    "sampling": {
+      "angle_step": 5,
+      "full_cycle": true
+    },
+    "questions": {
+      "prediction": [
+        {
+          "key": "spur_ratio",
+          "prompt": "圆柱齿轮副的传动比 i12 = n1/n2 为多少（注意转向符号）？",
+          "type": "number",
+          "expected": -2,
+          "tolerance": 0.05,
+          "unit": "",
+          "points": 20
+        }
+      ],
+      "analysis": [
+        {
+          "key": "spur40_at_120",
+          "prompt": "20 齿圆柱齿轮输入改为 120 r/min 时，40 齿齿轮转速为多少 r/min？",
+          "type": "number",
+          "expected": -60,
+          "tolerance": 0.5,
+          "unit": "r/min",
+          "points": 25
+        },
+        {
+          "key": "bevel_at_120",
+          "prompt": "输入改为 120 r/min 时，48 齿从动锥齿轮转速为多少 r/min？",
+          "type": "number",
+          "expected": 120,
+          "tolerance": 0.5,
+          "unit": "r/min",
+          "points": 20
+        },
+        {
+          "key": "direction_compare",
+          "prompt": "比较圆柱齿轮副与锥齿轮副的转向关系，并说明理由。",
+          "type": "text",
+          "points": 25
+        }
+      ]
+    },
+    "evaluation": {
+      "criteria": [
+        {
+          "key": "prediction",
+          "label": "实验预测",
+          "weight": 0.2,
+          "description": "先根据原理预测再动手，预测答案正确。"
+        },
+        {
+          "key": "operation",
+          "label": "参数操作与记录",
+          "weight": 0.3,
+          "description": "按要求调节参数、完整运行并保存观察记录。"
+        },
+        {
+          "key": "analysis",
+          "label": "数据分析",
+          "weight": 0.3,
+          "description": "读取真实数据、结合曲线回答问题。"
+        },
+        {
+          "key": "conclusion",
+          "label": "结论与报告",
+          "weight": 0.2,
+          "description": "结论完整、表达清晰，能联系机械原理知识。"
+        }
+      ]
+    },
+    "guide": {
+      "goal": "掌握外啮合圆柱齿轮与锥齿轮传动的转向判断和传动比计算方法。"
+    }
+  }
+}

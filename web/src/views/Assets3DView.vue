@@ -152,10 +152,10 @@ const glbNodeNames = ref<string[]>([])
 
 const dialog = ref(false)
 const editingId = ref<number | null>(null)
-/** 本次弹窗里新上传、尚未保存的媒体；取消/关闭时清理 */
-const pendingMedia = ref<string[]>([])
-/** 编辑前资产原来的 GLB，保存成功且换了文件时清理旧媒体 */
+/** 编辑前资产原来的 GLB 路径（仅用于提示，不删除 assets3d/models 文件） */
 const editingOriginalGlb = ref('')
+/** assets3d/models 下已有 GLB 列表（教师新建/编辑时可选择，而不是先上传） */
+const modelFiles = ref<string[]>([])
 /** hotspots 的编辑草稿：输入过程中不解析，保存时校验；非法 JSON 直接拦下 */
 const hotspotsText = ref('[]')
 const form = reactive({
@@ -242,17 +242,26 @@ async function readGlbNodeNames(file: File): Promise<string[]> {
   }
 }
 
+async function refreshModelFiles(): Promise<void> {
+  try {
+    modelFiles.value = await mech.listAssetModels()
+  } catch {
+    modelFiles.value = []
+  }
+}
+
 async function uploadGlb(uploadFile: { raw?: File }): Promise<void> {
   const file = uploadFile.raw
   if (!file) return
   uploadingGlb.value = true
   try {
-    const media = await mech.uploadMedia(file)
-    form.glb_path = media.media_uuid
-    pendingMedia.value.push(media.media_uuid)
+    // GLB 只写入 assets3d/models，返回相对路径（中文/空格原样保存），不走 /media
+    const uploaded = await mech.uploadAssetModel(file)
+    form.glb_path = uploaded.glb_path
     const names = await readGlbNodeNames(file)
     if (names.length) glbNodeNames.value = names
-    ElMessage.success('模型已上传')
+    await refreshModelFiles()
+    ElMessage.success(`模型已保存到 assets3d/models/${uploaded.glb_path}`)
   } catch (error) {
     ElMessage.error(`上传失败：${(error as Error).message}`)
   } finally {
@@ -271,7 +280,7 @@ async function refresh(): Promise<void> {
   if (auth.isTeacher && !store.courses.length) await store.loadCourses()
   assets.value = assetRows
   categories.value = categoryRows
-  // 保存后要用新对象替换 active：否则页面还渲染旧 manifest，看不到刚改的 label
+  // 保存后要用新对象替换 active：否则页面还渲染上一版 manifest，看不到刚改的 label
   if (currentId != null) {
     active.value = assets.value.find((item) => item.id === currentId) ?? assets.value[0] ?? null
   } else if (assets.value.length) {
@@ -295,7 +304,7 @@ async function openCreate(): Promise<void> {
   }
   editingId.value = null
   editingOriginalGlb.value = ''
-  pendingMedia.value = []
+  void refreshModelFiles()
   form.name = ''
   form.category_id = selectedCategoryId.value
   form.course_uuid = auth.canEditCourse(store.current?.course ?? null)
@@ -319,7 +328,7 @@ async function openCreate(): Promise<void> {
 function openEdit(asset: Asset3D): void {
   editingId.value = asset.id
   editingOriginalGlb.value = asset.glb_path
-  pendingMedia.value = []
+  void refreshModelFiles()
   form.name = asset.name
   form.category_id = asset.category_id
   form.course_uuid = asset.course_uuid ?? ''
@@ -342,16 +351,8 @@ function startEditActive(): void {
   openEdit(active.value)
 }
 
-async function cleanupPendingMedia(): Promise<void> {
-  const pending = pendingMedia.value
-  pendingMedia.value = []
-  for (const media of pending) {
-    try {
-      await mech.deleteMedia(media)
-    } catch {
-      // 已被资产引用或已删除：忽略，不让关闭弹窗失败
-    }
-  }
+function cleanupPendingMedia(): void {
+  // 上传的 GLB 已直接写入 assets3d/models，不再有临时 media 需要清理。
 }
 
 async function save(): Promise<void> {
@@ -406,13 +407,8 @@ async function save(): Promise<void> {
         hotspots: form.hotspots,
       })
     }
-    const oldGlb = editingOriginalGlb.value
-    pendingMedia.value = []
     ElMessage.success('已保存')
     dialog.value = false
-    if (oldGlb && oldGlb !== form.glb_path) {
-      mech.deleteMedia(oldGlb).catch(() => undefined)
-    }
     await refresh()
   } catch {
     // 失败原因由 http 拦截器统一提示；这里只结束按钮 loading。
@@ -609,12 +605,18 @@ watch(
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="模型文件">
+        <el-form-item label="模型文件（assets3d/models 下的相对路径）">
           <div class="glb-row">
-            <el-input
+            <el-select
               v-model="form.glb_path"
-              placeholder="上传 GLB 后自动填入，也可粘贴已上传媒体的 uuid"
-            />
+              filterable
+              allow-create
+              clearable
+              placeholder="选择已有 GLB，或上传新的 GLB"
+              style="flex: 1"
+            >
+              <el-option v-for="item in modelFiles" :key="item" :label="item" :value="item" />
+            </el-select>
             <el-upload
               :auto-upload="false"
               :limit="1"
@@ -627,7 +629,7 @@ watch(
             </el-upload>
           </div>
           <div class="mm-muted tip">
-            上传 glTF 二进制（.glb）。STEP/IGES 等 CAD 源文件请先在三维建模软件里导出为 GLB。
+            三维资产 GLB 只存放在 assets3d/models（上传会写入该目录并自动填充相对路径，不进入 media_files / data/uploads）。
           </div>
         </el-form-item>
         <el-form-item label="显示配置">

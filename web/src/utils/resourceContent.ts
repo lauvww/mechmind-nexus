@@ -1,8 +1,8 @@
 /**
  * 五类资源 content 的类型与归一化。
  *
- * 后端结构由 `server/app/services/validators.py` 定义；前端解析时一律做缺省补全，
- * 避免降级模板 / 历史数据少一个字段就整张卡片白屏。
+ * 后端结构由 Rust `src/resources/content.rs` 定义；前端解析时一律做缺省补全，
+ * 避免内容少一个字段就整张卡片白屏。
  */
 
 export type MindmapNodeData = {
@@ -181,7 +181,7 @@ export function safeExternalUrl(value: string): string {
   return /^https?:\/\//i.test(url) ? url : ''
 }
 
-/** content.notice 是降级模板附加的说明，可安全展示。 */
+/** content.notice 是服务端附加的说明，可安全展示。 */
 export function contentNotice(raw: unknown): string {
   return asString(asRecord(raw).notice)
 }

@@ -127,7 +127,7 @@ async function onExperimentChange(id: number | null): Promise<void> {
   if (!id) return
   try {
     const detail = await experimentApi.getExperiment(id)
-    const criteria = detail.config_json?.evaluation?.criteria ?? []
+    const criteria = detail.config?.evaluation?.criteria ?? []
     if (!rubric.value.length && criteria.length) {
       const total = criteria.reduce((sum, item) => sum + Number(item.weight || 0), 0) || 1
       rubric.value = criteria.map((item) => ({

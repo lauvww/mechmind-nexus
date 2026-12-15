@@ -129,5 +129,135 @@
         "rpm": 25
       }
     ]
+  },
+  "geometry": {
+    "adapter": "four_bar",
+    "mode": "crank_rocker",
+    "branch": 1,
+    "input_angle_deg": 0,
+    "links": [
+      {
+        "id": "crank",
+        "body": "crank",
+        "node": "crank",
+        "point_a": "D",
+        "point_b": "C",
+        "source_pivot": [
+          -125.0,
+          44.9,
+          0.0
+        ],
+        "source_tip": [
+          -163.7,
+          137.1,
+          0.0
+        ],
+        "target_pivot": [
+          -125.0,
+          44.9,
+          0.0
+        ],
+        "target_tip": [
+          -163.7,
+          137.1,
+          0.0
+        ],
+        "source_length": 99.99,
+        "length": 100,
+        "parameter": "crank_length"
+      },
+      {
+        "id": "coupler",
+        "body": "coupler",
+        "node": "coupler",
+        "point_a": "C",
+        "point_b": "B",
+        "source_pivot": [
+          -163.7,
+          137.1,
+          0.0
+        ],
+        "source_tip": [
+          258.5,
+          292.6,
+          0.0
+        ],
+        "target_pivot": [
+          -163.7,
+          137.1,
+          0.0
+        ],
+        "target_tip": [
+          258.5,
+          292.6,
+          0.0
+        ],
+        "source_length": 449.93,
+        "length": 450,
+        "parameter": "coupler_length"
+      },
+      {
+        "id": "rocker",
+        "body": "rocker",
+        "node": "rocker",
+        "point_a": "B",
+        "point_b": "A",
+        "source_pivot": [
+          225.0,
+          44.9,
+          0.0
+        ],
+        "source_tip": [
+          258.5,
+          292.6,
+          0.0
+        ],
+        "target_pivot": [
+          225.0,
+          44.9,
+          0.0
+        ],
+        "target_tip": [
+          258.5,
+          292.6,
+          0.0
+        ],
+        "source_length": 249.96,
+        "length": 250,
+        "parameter": "rocker_length"
+      }
+    ],
+    "parameters": [
+      {
+        "key": "crank_length",
+        "label": "曲柄长",
+        "unit": "mm",
+        "default": 100,
+        "min": 70,
+        "max": 130,
+        "step": 5,
+        "link": "crank"
+      },
+      {
+        "key": "coupler_length",
+        "label": "连杆长",
+        "unit": "mm",
+        "default": 450,
+        "min": 380,
+        "max": 520,
+        "step": 10,
+        "link": "coupler"
+      },
+      {
+        "key": "rocker_length",
+        "label": "摇杆长",
+        "unit": "mm",
+        "default": 250,
+        "min": 200,
+        "max": 310,
+        "step": 10,
+        "link": "rocker"
+      }
+    ]
   }
 }

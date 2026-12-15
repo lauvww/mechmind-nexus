@@ -1,0 +1,170 @@
+{
+  "asset_name": "行星齿轮机构",
+  "title": "行星齿轮传动比分析实验",
+  "description": "调节太阳轮输入转速，读取太阳轮、行星架与行星轮相对转速，验证行星齿轮系的传动比与转向关系。",
+  "experiment_type": "transmission",
+  "difficulty": "advanced",
+  "config": {
+    "version": 1,
+    "model_binding": {
+      "motion_system": "motions",
+      "driver_node": "gear2",
+      "output_nodes": [
+        "gear2",
+        "holder",
+        "gear1"
+      ]
+    },
+    "parameters": [
+      {
+        "key": "input_rpm",
+        "label": "输入转速",
+        "unit": "r/min",
+        "type": "number",
+        "min": 10,
+        "max": 120,
+        "step": 5,
+        "default": 60,
+        "binding": "driver.rpm"
+      },
+      {
+        "key": "playback_speed",
+        "label": "播放速度",
+        "unit": "倍",
+        "type": "number",
+        "min": 0.25,
+        "max": 4,
+        "step": 0.25,
+        "default": 1,
+        "binding": "playback.speed"
+      },
+      {
+        "key": "playback_direction",
+        "label": "播放方向",
+        "unit": "",
+        "type": "number",
+        "min": -1,
+        "max": 1,
+        "step": 2,
+        "default": 1,
+        "binding": "driver.direction"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sun_rpm",
+        "label": "太阳轮转速",
+        "unit": "r/min",
+        "source": "motion_rpm",
+        "node": "gear2"
+      },
+      {
+        "key": "carrier_rpm",
+        "label": "行星架转速",
+        "unit": "r/min",
+        "source": "motion_rpm",
+        "node": "holder"
+      },
+      {
+        "key": "planet_rel_rpm",
+        "label": "行星轮相对行星架自转转速",
+        "unit": "r/min",
+        "source": "motion_rpm",
+        "node": "gear1"
+      },
+      {
+        "key": "driver_angle",
+        "label": "太阳轮转角",
+        "unit": "deg",
+        "source": "driver_angle"
+      }
+    ],
+    "sampling": {
+      "angle_step": 5,
+      "full_cycle": true
+    },
+    "questions": {
+      "prediction": [
+        {
+          "key": "fixed_member",
+          "prompt": "本行星齿轮机构中固定不动的构件是？",
+          "type": "choice",
+          "options": [
+            "太阳轮",
+            "行星架",
+            "内齿圈",
+            "行星轮"
+          ],
+          "expected": "内齿圈",
+          "points": 20
+        },
+        {
+          "key": "ratio_pred",
+          "prompt": "若太阳轮输入 60 r/min，行星架输出约为多少 r/min？",
+          "type": "number",
+          "expected": 20,
+          "tolerance": 0.5,
+          "unit": "r/min",
+          "points": 20
+        }
+      ],
+      "analysis": [
+        {
+          "key": "carrier_120",
+          "prompt": "太阳轮输入改为 120 r/min 时，行星架转速约为多少 r/min？",
+          "type": "number",
+          "expected": 40,
+          "tolerance": 0.5,
+          "unit": "r/min",
+          "points": 25
+        },
+        {
+          "key": "planet_rel_120",
+          "prompt": "太阳轮输入 120 r/min 时，行星轮相对行星架自转转速为多少 r/min？",
+          "type": "number",
+          "expected": -120,
+          "tolerance": 1,
+          "unit": "r/min",
+          "points": 20
+        },
+        {
+          "key": "direction",
+          "prompt": "说明太阳轮与行星架转向是否相同，并写出传动比计算过程。",
+          "type": "text",
+          "points": 20
+        }
+      ]
+    },
+    "evaluation": {
+      "criteria": [
+        {
+          "key": "prediction",
+          "label": "实验预测",
+          "weight": 0.2,
+          "description": "先根据原理预测再动手，预测答案正确。"
+        },
+        {
+          "key": "operation",
+          "label": "参数操作与记录",
+          "weight": 0.3,
+          "description": "按要求调节参数、完整运行并保存观察记录。"
+        },
+        {
+          "key": "analysis",
+          "label": "数据分析",
+          "weight": 0.3,
+          "description": "读取真实数据、结合曲线回答问题。"
+        },
+        {
+          "key": "conclusion",
+          "label": "结论与报告",
+          "weight": 0.2,
+          "description": "结论完整、表达清晰，能联系机械原理知识。"
+        }
+      ]
+    },
+    "guide": {
+      "goal": "明确太阳轮、行星轮、内齿圈、行星架、固定构件、输入与输出；掌握行星齿轮系传动比与转向的判断方法。"
+    }
+  }
+}

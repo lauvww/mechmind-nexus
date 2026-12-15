@@ -1,17 +1,12 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-
 # 本机配置与数据（绝不要提交）
 .env
-# 目录本身要进仓库：全新克隆时 Docker 才能把 bind mount 建在正确属主下
-server/data/*
-!server/data/.gitkeep
+# 新 Rust 后端的运行数据（数据库、上传目录）
+data/*
+!data/.gitkeep
+!data/schema.sql
+/target/
+# 发布包构建产物
+dist/
 .run/
 *.db
 *.db-wal
@@ -23,8 +18,7 @@ node_modules/
 dist/
 .vite/
 
-# 本地向量模型（约 118MB，用 scripts/fetch_embedding_model.py 获取）
-# models/README.md 保留在版本库里，说明模型来源、许可证与下载方式
+# 本地向量模型（不随仓库发布）
 models/granite-embedding-97m-multilingual-r2/
 models/reranker-mmarco-mMiniLMv2-L12-H384/
 models/**/*.onnx
@@ -38,9 +32,3 @@ models/**/*.bin
 .DS_Store
 .idea/
 .vscode/
-
-# 开发期一次性脚本不入库；运维 CLI 与版本化迁移必须入库
-scripts/dev/
-
-# 本地技术文档不随仓库发布（文件保留在本地）
-docx/

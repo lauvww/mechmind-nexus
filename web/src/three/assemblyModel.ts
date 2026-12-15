@@ -1,8 +1,8 @@
 /**
  * 装配 manifest 解析（与 Three.js 解耦，便于单测与复用）。
  *
- * 兼容 manifest v1（assets3d/README.md）与本项目为通用查看器新增的可选字段；
- * 所有新增字段都是可选的，旧 manifest 原样可用。
+ * 兼容 manifest v1 与本项目为通用查看器新增的可选字段；
+ * 所有字段均为可选，缺省时按默认行为解析。
  */
 
 export type Vec3 = [number, number, number]
@@ -68,6 +68,41 @@ export interface ExplodeSpec {
 import type { PrimitiveModel } from './primitiveModel'
 import type { MechanismSpec } from './kinematics'
 
+export interface GeometryLink {
+  id: string
+  body: string
+  node: string
+  point_a: string
+  point_b: string
+  source_pivot: Vec3
+  source_tip: Vec3
+  target_pivot: Vec3
+  target_tip: Vec3
+  source_length: number
+  length: number
+  parameter?: string
+}
+
+export interface GeometryParameter {
+  key: string
+  label: string
+  unit?: string
+  default: number
+  min: number
+  max: number
+  step: number
+  link?: string
+}
+
+export interface GeometrySpec {
+  adapter: 'four_bar' | 'crank_slider' | 'parallelogram'
+  mode?: 'crank_rocker' | 'double_crank'
+  branch?: 1 | -1
+  input_angle_deg?: number
+  links?: GeometryLink[]
+  parameters: GeometryParameter[]
+}
+
 export interface ManifestNode {
   label?: string
 }
@@ -85,6 +120,8 @@ export interface AssemblyManifest {
   primitive?: PrimitiveModel
   /** 机构运动学声明（约束图，与 primitive 或 GLB 节点配套） */
   kinematics?: MechanismSpec
+  /** 可调几何声明（四杆 GLB 轴向缩放、曲柄滑块/平行四边形 primitive 重建共用） */
+  geometry?: GeometrySpec
 }
 
 export class ManifestError extends Error {}
@@ -105,7 +142,8 @@ export function axisVector(axis: AxisSpec | undefined, fallback: Vec3 = [0, 1, 0
   return AXES[axis ?? ''] ?? fallback
 }
 
-function isVec3(value: unknown): value is Vec3 {
+/// 只允许 `[x, y, z]` 有限数字。
+export function isVec3(value: unknown): value is Vec3 {
   return (
     Array.isArray(value) &&
     value.length === 3 &&
@@ -292,6 +330,9 @@ export function parseManifest(raw: unknown): AssemblyManifest {
   const kinematics = isPlainObject(record.kinematics)
     ? (JSON.parse(JSON.stringify(record.kinematics)) as MechanismSpec)
     : undefined
+  const geometry = isPlainObject(record.geometry)
+    ? (JSON.parse(JSON.stringify(record.geometry)) as GeometrySpec)
+    : undefined
 
   return {
     dimensions_mm: isVec3(record.dimensions_mm) ? (record.dimensions_mm as Vec3) : undefined,
@@ -306,6 +347,7 @@ export function parseManifest(raw: unknown): AssemblyManifest {
     assembly_steps: assemblySteps,
     primitive,
     kinematics,
+    geometry,
   }
 }
 

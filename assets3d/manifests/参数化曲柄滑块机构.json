@@ -1,0 +1,390 @@
+{
+  "nodes": {
+    "曲柄": {
+      "label": "曲柄"
+    },
+    "连杆": {
+      "label": "连杆"
+    },
+    "滑块": {
+      "label": "滑块"
+    },
+    "机架与导轨": {
+      "label": "机架与导轨"
+    }
+  },
+  "motions": [],
+  "explode": {
+    "mode": "radial",
+    "distance": 0.55
+  },
+  "assembly_steps": [
+    "机架与导轨",
+    "曲柄",
+    "滑块",
+    "连杆"
+  ],
+  "primitive": {
+    "unit": "mm",
+    "root": {
+      "id": "crank_slider",
+      "geometry": {
+        "type": "assembly",
+        "children": [
+          {
+            "id": "机架与导轨",
+            "name": "机架与导轨",
+            "material": "ht250",
+            "position": [
+              0,
+              0,
+              0
+            ],
+            "geometry": {
+              "type": "assembly",
+              "children": [
+                {
+                  "id": "frame_base",
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      800.0,
+                      22,
+                      18
+                    ],
+                    "center": [
+                      240.0,
+                      -26,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "frame_pivot_boss",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 34,
+                    "height": 26,
+                    "axis": "z",
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "曲柄",
+            "name": "曲柄",
+            "material": "steel45",
+            "position": [
+              0,
+              0,
+              2
+            ],
+            "geometry": {
+              "type": "assembly",
+              "children": [
+                {
+                  "id": "crank_hub",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 30,
+                    "height": 26,
+                    "axis": "z",
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "crank_arm",
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      176.0,
+                      20,
+                      14
+                    ],
+                    "center": [
+                      70.0,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "crank_pin",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 11,
+                    "height": 28,
+                    "axis": "z",
+                    "center": [
+                      140.0,
+                      0,
+                      0
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "连杆",
+            "name": "连杆",
+            "material": "castAl",
+            "position": [
+              140.0,
+              0,
+              10
+            ],
+            "geometry": {
+              "type": "assembly",
+              "children": [
+                {
+                  "id": "rod_body",
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      360.0,
+                      18,
+                      12
+                    ],
+                    "center": [
+                      180.0,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "rod_pin_b",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 12,
+                    "height": 26,
+                    "axis": "z",
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "rod_pin_c",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 12,
+                    "height": 26,
+                    "axis": "z",
+                    "center": [
+                      360.0,
+                      0,
+                      0
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "滑块",
+            "name": "滑块",
+            "material": "bronze",
+            "position": [
+              500.0,
+              0,
+              18
+            ],
+            "geometry": {
+              "type": "assembly",
+              "children": [
+                {
+                  "id": "slider_block",
+                  "geometry": {
+                    "type": "box",
+                    "size": [
+                      80.0,
+                      50.0,
+                      24
+                    ],
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                },
+                {
+                  "id": "slider_pin",
+                  "geometry": {
+                    "type": "cylinder",
+                    "radius": 10,
+                    "height": 30,
+                    "axis": "z",
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "kinematics": {
+    "kind": "constraint_graph",
+    "bodies": [
+      {
+        "id": "crank",
+        "node": "曲柄"
+      },
+      {
+        "id": "rod",
+        "node": "连杆"
+      },
+      {
+        "id": "slider",
+        "node": "滑块"
+      },
+      {
+        "id": "frame",
+        "node": "机架与导轨",
+        "ground": true
+      }
+    ],
+    "points": {
+      "crank": {
+        "A": [
+          0,
+          0,
+          0
+        ],
+        "B": [
+          140.0,
+          0,
+          0
+        ]
+      },
+      "rod": {
+        "B": [
+          140.0,
+          0,
+          0
+        ],
+        "C": [
+          500.0,
+          0,
+          0
+        ]
+      },
+      "slider": {
+        "C": [
+          500.0,
+          0,
+          0
+        ]
+      },
+      "frame": {
+        "A": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "constraints": [
+      {
+        "type": "revolute",
+        "a": "frame.A",
+        "b": "crank.A"
+      },
+      {
+        "type": "revolute",
+        "a": "crank.B",
+        "b": "rod.B"
+      },
+      {
+        "type": "revolute",
+        "a": "rod.C",
+        "b": "slider.C"
+      },
+      {
+        "type": "prismatic",
+        "body": "slider",
+        "point": "C",
+        "line": {
+          "through": [
+            500.0,
+            0,
+            0
+          ],
+          "axis": [
+            1,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "drivers": [
+      {
+        "type": "angle",
+        "body": "crank",
+        "rpm": 40
+      }
+    ]
+  },
+  "geometry": {
+    "adapter": "crank_slider",
+    "parameters": [
+      {
+        "key": "crank_length",
+        "label": "曲柄长度 r",
+        "unit": "mm",
+        "default": 140,
+        "min": 60,
+        "max": 200,
+        "step": 5
+      },
+      {
+        "key": "rod_length",
+        "label": "连杆长度 l",
+        "unit": "mm",
+        "default": 360,
+        "min": 180,
+        "max": 600,
+        "step": 10
+      },
+      {
+        "key": "slider_length",
+        "label": "滑块长度",
+        "unit": "mm",
+        "default": 80,
+        "min": 40,
+        "max": 120,
+        "step": 5
+      },
+      {
+        "key": "slider_height",
+        "label": "滑块高度",
+        "unit": "mm",
+        "default": 50,
+        "min": 30,
+        "max": 100,
+        "step": 5
+      }
+    ]
+  }
+}

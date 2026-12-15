@@ -8,7 +8,7 @@
  *
  * 目录卡片刻意不显示知识点编码、知识内容条数、数据库 id 与编辑删除按钮——
  * 那些是维护视图的信息，不是学习信息。进度与掌握度分开统计：进度来自
- * `mm_knowledge_point_progress` 的真实章节记录，掌握度来自测评 EMA，
+ * `chapter_progress` 的真实章节记录，掌握度来自 `mastery_records` 的测评 EMA，
  * 没有记录时显示空态而不是 0%。
  */
 import { computed, onMounted, ref } from 'vue'
