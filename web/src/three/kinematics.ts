@@ -622,6 +622,14 @@ export class MechanismSolver {
     return wrapped >= 360 - 1e-9 ? 0 : wrapped
   }
 
+  /** 构件相对建模位姿的转角（度）；ground/fixed 为 0，未知构件返回 null。 */
+  bodyRotationDeg(bodyId: string): number | null {
+    const body = this.bodyById.get(bodyId)
+    if (!body) return null
+    if (body.index < 0 || !this.pose) return 0
+    return (deg(this.pose.rotation.get(bodyId) ?? 0))
+  }
+
   /** 构件的点在世界里的当前位置（场景单位，根坐标系）。 */
   pointWorld(bodyId: string, pointName: string): THREE.Vector3 {
     const ref = this.points.get(`${bodyId}.${pointName}`)

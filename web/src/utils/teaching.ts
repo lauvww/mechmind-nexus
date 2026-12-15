@@ -4,6 +4,7 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
   chapter: '章节学习',
   quiz: '练习测评',
   assignment: '工程作业',
+  experiment: '虚拟实验',
 }
 
 export const TASK_STATUS_LABELS: Record<string, string> = {

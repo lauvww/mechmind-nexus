@@ -33,7 +33,7 @@ from sqlmodel import Field, SQLModel
 
 from app.models.user import utcnow
 
-TASK_TYPES: tuple[str, ...] = ("chapter", "quiz", "assignment")
+TASK_TYPES: tuple[str, ...] = ("chapter", "quiz", "assignment", "experiment")
 TASK_STATUSES: tuple[str, ...] = ("draft", "published", "closed", "archived")
 PARTICIPATION_STATUSES: tuple[str, ...] = ("not_started", "in_progress", "submitted", "completed")
 GRADING_STATUSES: tuple[str, ...] = ("pending", "ai_suggested", "graded")
@@ -66,6 +66,15 @@ class TeachingTask(SQLModel, table=True):
         sa_column=Column(
             Integer,
             ForeignKey("mm_knowledge_point.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
+    )
+    # 实验任务关联的虚拟实验（task_type == "experiment" 时必填）
+    experiment_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("mm_3d_experiment.id", ondelete="SET NULL"),
             nullable=True,
         ),
     )

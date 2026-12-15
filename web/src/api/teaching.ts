@@ -181,10 +181,13 @@ export interface TeachingTask {
   offering_name?: string
   course_uuid?: string
   course_name?: string
-  task_type: 'chapter' | 'quiz' | 'assignment'
+  task_type: 'chapter' | 'quiz' | 'assignment' | 'experiment'
   title: string
   description: string
   knowledge_point_id: number | null
+  experiment_id?: number | null
+  experiment_title?: string
+  experiment_type?: string
   knowledge_point_title?: string
   knowledge_point_code?: string
   chapter_no?: number | null
@@ -211,9 +214,14 @@ export interface StudentTask {
   course_name: string
   offering_name: string
   teacher_names: string[]
-  task_type: 'chapter' | 'quiz' | 'assignment'
+  task_type: 'chapter' | 'quiz' | 'assignment' | 'experiment'
   title: string
   description: string
+  experiment_id?: number | null
+  experiment_title?: string
+  experiment_type?: string
+  experiment_attempts?: Array<Record<string, any>>
+  experiment?: Record<string, any> | null
   knowledge_point_id: number | null
   knowledge_point_title: string
   chapter_no: number | null
@@ -635,10 +643,11 @@ export async function joinOffering(enrollmentCode: string): Promise<Offering> {
 // ---------------------------------------------------------------------------
 
 export interface TaskCreatePayload {
-  task_type: 'chapter' | 'quiz' | 'assignment'
+  task_type: 'chapter' | 'quiz' | 'assignment' | 'experiment'
   title: string
   description?: string
   knowledge_point_id?: number | null
+  experiment_id?: number | null
   start_at?: string | null
   due_at?: string | null
   max_attempts?: number

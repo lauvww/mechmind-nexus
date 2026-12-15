@@ -148,6 +148,18 @@ async function refreshDetail(taskId: number): Promise<void> {
   }
 }
 
+function enterExperiment(): void {
+  const task = detailTask.value
+  if (!task || task.task_type !== 'experiment' || !task.experiment_id) return
+  const id = task.experiment_id
+  detailVisible.value = false
+  router.push({
+    name: 'experiment-run',
+    params: { id },
+    query: { taskId: String(task.id) },
+  })
+}
+
 function goChapter(): void {
   if (!detailTask.value?.knowledge_point_id || !detailTask.value.course_uuid) return
   detailVisible.value = false
@@ -504,6 +516,53 @@ const assignmentUnavailableReason = computed(() => {
                 查看错题本 →
               </el-button>
             </template>
+          </template>
+
+          <!-- 虚拟实验 -->
+          <template v-else-if="detailTask.task_type === 'experiment'">
+            <div class="chapter-box">
+              <div class="mm-muted small">关联虚拟实验</div>
+              <b>{{ detailTask.experiment?.title || detailTask.experiment_title || '未关联' }}</b>
+              <div class="mm-muted small" style="margin-top: 4px">
+                {{ detailTask.experiment?.goal || '在实验工作区中调节参数、运行机构、采集真实曲线并提交实验报告。' }}
+              </div>
+              <div v-if="detailTask.experiment" class="mm-muted small" style="margin-top: 4px">
+                实验类型：{{ detailTask.experiment.experiment_type }} · 配置版本 v{{ detailTask.experiment.config_version }}
+              </div>
+            </div>
+            <template v-if="detailTask.rubric_json?.length">
+              <div class="sub-title">评分标准（满分 {{ detailTask.total_points }}）</div>
+              <el-table :data="detailTask.rubric_json" size="small">
+                <el-table-column prop="name" label="评分要点" min-width="140" />
+                <el-table-column prop="points" label="分值" width="80" />
+                <el-table-column prop="description" label="评价说明" min-width="220" />
+              </el-table>
+            </template>
+            <div class="sub-title">我的实验记录（{{ detailTask.experiment_attempts?.length ?? 0 }}）</div>
+            <el-empty v-if="!detailTask.experiment_attempts?.length" description="还没有实验记录" :image-size="50" />
+            <div v-for="item in detailTask.experiment_attempts ?? []" :key="item.id" class="submission-card">
+              <div class="submission-head">
+                <b>记录 #{{ item.id }} · {{ item.status === 'submitted' ? '已提交' : '进行中' }}</b>
+                <span class="mm-muted small">
+                  配置 v{{ item.experiment_version }} · 开始 {{ formatDateTime(item.started_at) }}
+                  <template v-if="item.submitted_at"> · 提交 {{ formatDateTime(item.submitted_at) }}</template>
+                  <template v-if="item.score !== null && item.score !== undefined"> · 自动评分 {{ item.score }}</template>
+                  <template v-if="item.teacher_score !== null && item.teacher_score !== undefined"> · 教师成绩 {{ item.teacher_score }}</template>
+                </span>
+              </div>
+            </div>
+            <div class="action-row">
+              <el-button
+                type="primary"
+                :disabled="detailTask.status !== 'published' || detailTask.overdue"
+                @click="enterExperiment"
+              >
+                {{ detailTask.experiment_attempts?.some((a) => a.status === 'in_progress') ? '继续虚拟实验' : '进入虚拟实验室' }}
+              </el-button>
+              <span class="mm-muted small">
+                每次提交生成独立实验记录并自动关联本教学任务；允许提交 {{ detailTask.max_attempts || '不限' }} 次
+              </span>
+            </div>
           </template>
 
           <!-- 工程作业 -->

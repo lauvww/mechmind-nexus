@@ -10,6 +10,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/teaching'
 import * as coursesApi from '@/api/courses'
+import * as experimentApi from '@/api/experiments'
 import * as mech from '@/api/mechmind'
 import { formatDateTime } from '@/utils/format'
 import {
@@ -38,10 +39,11 @@ const saving = ref(false)
 const publishing = ref(false)
 
 const form = reactive({
-  task_type: 'chapter' as 'chapter' | 'quiz' | 'assignment',
+  task_type: 'chapter' as 'chapter' | 'quiz' | 'assignment' | 'experiment',
   title: '',
   description: '',
   knowledge_point_id: null as number | null,
+  experiment_id: null as number | null,
   start_at: '',
   due_at: '',
   max_attempts: 1,
@@ -49,6 +51,7 @@ const form = reactive({
   allow_resubmission: false,
 })
 const rubric = ref<RubricItem[]>([])
+const experiments = ref<experimentApi.ExperimentPayload[]>([])
 const selectedQuestions = ref<TaskQuestion[]>([])
 
 // 题库选择（测验任务）
@@ -75,6 +78,7 @@ onMounted(async () => {
       form.title = loaded.title
       form.description = loaded.description ?? ''
       form.knowledge_point_id = loaded.knowledge_point_id
+      form.experiment_id = loaded.experiment_id ?? null
       form.start_at = toLocalInput(loaded.start_at)
       form.due_at = toLocalInput(loaded.due_at)
       form.max_attempts = loaded.max_attempts ?? 1
@@ -87,6 +91,8 @@ onMounted(async () => {
       form.knowledge_point_id = knowledgePoints.value[0]?.id ?? null
     }
     if (form.task_type === 'quiz') await loadQuizResources()
+    await loadExperiments(offering.value?.course_uuid)
+    if (taskId.value) form.experiment_id = task.value?.experiment_id ?? null
   } finally {
     loading.value = false
   }
@@ -101,6 +107,42 @@ async function loadQuizResources(): Promise<void> {
     })
   } catch {
     quizResources.value = []
+  }
+}
+
+async function loadExperiments(courseUuid?: string): Promise<void> {
+  if (!courseUuid) {
+    experiments.value = []
+    return
+  }
+  try {
+    const result = await experimentApi.listCatalog({ course_uuid: courseUuid })
+    experiments.value = result.experiments
+  } catch {
+    experiments.value = []
+  }
+}
+
+async function onExperimentChange(id: number | null): Promise<void> {
+  if (!id) return
+  try {
+    const detail = await experimentApi.getExperiment(id)
+    const criteria = detail.config_json?.evaluation?.criteria ?? []
+    if (!rubric.value.length && criteria.length) {
+      const total = criteria.reduce((sum, item) => sum + Number(item.weight || 0), 0) || 1
+      rubric.value = criteria.map((item) => ({
+        name: item.label,
+        points: Math.round((100 * Number(item.weight || 0)) / total * 100) / 100,
+        description: item.description ?? '',
+        key_condition: '',
+      }))
+    }
+    if (!form.knowledge_point_id && detail.knowledge_points.length) {
+      const local = detail.knowledge_points.find((kp) => knowledgePoints.value.some((p) => p.id === kp.id))
+      if (local) form.knowledge_point_id = local.id
+    }
+  } catch {
+    // 忽略
   }
 }
 
@@ -179,8 +221,12 @@ function buildPayload(): api.TaskCreatePayload | null {
     ElMessage.warning('请至少选择一道题目')
     return null
   }
-  if (form.task_type === 'assignment') {
-    if (!rubric.value.length) {
+  if (form.task_type === 'experiment' && !form.experiment_id) {
+    ElMessage.warning('请选择已发布的虚拟实验')
+    return null
+  }
+  if (form.task_type === 'assignment' || (form.task_type === 'experiment' && rubric.value.length)) {
+    if (form.task_type === 'assignment' && !rubric.value.length) {
       ElMessage.warning('请至少添加一个评分要点')
       return null
     }
@@ -204,15 +250,18 @@ function buildPayload(): api.TaskCreatePayload | null {
   }
   if (form.task_type === 'chapter') {
     payload.knowledge_point_id = form.knowledge_point_id
-  } else if (form.task_type === 'assignment') {
+  } else if (form.task_type === 'assignment' || form.task_type === 'experiment') {
     payload.knowledge_point_id = form.knowledge_point_id
-    payload.rubric_json = rubric.value.map((item, index) => ({
-      name: item.name.trim(),
-      points: Number(item.points),
-      description: item.description ?? '',
-      key_condition: item.key_condition ?? '',
-      order_index: index + 1,
-    }))
+    if (form.task_type === 'experiment') payload.experiment_id = form.experiment_id
+    if (form.task_type === 'assignment' || rubric.value.length) {
+      payload.rubric_json = rubric.value.map((item, index) => ({
+        name: item.name.trim(),
+        points: Number(item.points),
+        description: item.description ?? '',
+        key_condition: item.key_condition ?? '',
+        order_index: index + 1,
+      }))
+    }
   } else {
     payload.questions = [...selectedQuestions.value]
       .sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0))
@@ -263,6 +312,7 @@ async function reloadTask(): Promise<void> {
   form.title = loaded.title
   form.description = loaded.description ?? ''
   form.knowledge_point_id = loaded.knowledge_point_id
+  form.experiment_id = loaded.experiment_id ?? null
   form.start_at = toLocalInput(loaded.start_at)
   form.due_at = toLocalInput(loaded.due_at)
   form.max_attempts = loaded.max_attempts
@@ -363,6 +413,7 @@ function back(): void {
               <el-radio-button value="chapter">章节学习</el-radio-button>
               <el-radio-button value="quiz">练习测评</el-radio-button>
               <el-radio-button value="assignment">工程作业</el-radio-button>
+              <el-radio-button value="experiment">虚拟实验</el-radio-button>
             </el-radio-group>
             <span class="mm-muted form-hint">归属当前学期教学班，不直接归课程或行政班</span>
           </el-form-item>
@@ -388,7 +439,26 @@ function back(): void {
               />
             </el-select>
           </el-form-item>
-          <el-form-item v-if="form.task_type === 'assignment'" label="关联知识点">
+          <el-form-item v-if="form.task_type === 'experiment'" label="关联虚拟实验" required>
+            <el-select
+              v-model="form.experiment_id"
+              filterable
+              placeholder="选择已发布且属于本课程的虚拟实验"
+              style="width: 100%"
+              @change="onExperimentChange"
+            >
+              <el-option
+                v-for="item in experiments"
+                :key="item.id"
+                :label="`${item.title}（配置 v${item.config_version} · ${item.parameter_count} 个可调参数）`"
+                :value="item.id"
+              />
+            </el-select>
+            <div v-if="!experiments.length" class="mm-muted" style="font-size: 12px; margin-top: 4px">
+              当前课程暂无已发布虚拟实验，请先到「虚拟实验中心 → 教师实验管理」创建并发布实验。
+            </div>
+          </el-form-item>
+          <el-form-item v-if="form.task_type === 'assignment' || form.task_type === 'experiment'" label="关联知识点">
             <el-select v-model="form.knowledge_point_id" clearable filterable placeholder="可选：关联一个课程知识点" style="width: 100%">
               <el-option
                 v-for="point in knowledgePoints"
@@ -500,10 +570,10 @@ function back(): void {
       </el-card>
 
       <!-- 工程作业评分标准 -->
-      <el-card v-if="form.task_type === 'assignment'" shadow="never" class="block">
+      <el-card v-if="form.task_type === 'assignment' || form.task_type === 'experiment'" shadow="never" class="block">
         <template #header>
           <div class="card-head">
-            <span>评分标准（逐评分要点批改，AI 建议与教师最终成绩分开保存）</span>
+            <span>{{ form.task_type === 'experiment' ? '评分标准（默认取实验评价标准，可调整；提交后逐项批改）' : '评分标准（逐评分要点批改，AI 建议与教师最终成绩分开保存）' }}</span>
             <el-button size="small" type="primary" plain :disabled="isLocked" @click="addRubricItem">
               添加评分要点
             </el-button>

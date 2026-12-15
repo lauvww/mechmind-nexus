@@ -16,6 +16,7 @@ from app.api import (
     auth,
     cohorts,
     courses,
+    experiments,
     knowledge,
     learning,
     media,
@@ -36,6 +37,7 @@ base_router.include_router(media.router, tags=["media"])
 mechmind_router = APIRouter(dependencies=[Depends(get_current_user)])
 for module in (
     courses,
+    experiments,
     knowledge,
     learning,
     assistant,

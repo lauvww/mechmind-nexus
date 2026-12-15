@@ -18,7 +18,7 @@ https://102269.xyz
 
 ## 简介
 
-机理智枢把机械类专业教材整理成可检索的规范知识内容，再围绕课程提供学习首页、章节学习、学习路径、练习测评、学习资源和三维模型演示。
+机理智枢把机械类专业教材整理成可检索的规范知识内容，再围绕课程提供学习首页、章节学习、学习路径、练习测评、学习资源、三维模型演示与机械工程虚拟实验。
 
 平台的核心约束是 **AI 不负责检索、不负责结构**：
 
@@ -37,7 +37,8 @@ https://102269.xyz
 | 资源生成 | 讲义、思维导图、测验、拓展阅读、动画脚本，全部带引用 |
 | 学习路径 | 按画像与掌握度排序，生成可执行的章节学习路径 |
 | 练习测评 | 客观题判定、主观题评分、掌握度 EMA 更新 |
-| 三维模型 | 27 个机械教学资产：装配、爆炸、运动、剖切、基准面、零件树 |
+| 三维模型 | 28 个机械教学资产（含参数化曲柄滑块 primitive）：装配、爆炸、运动、剖切、基准面、零件树 |
+| 虚拟实验中心 | 7 个内置实验（曲柄滑块、曲柄摇杆、双曲柄、平行四边形、行星齿轮、圆柱/锥齿轮、蜗轮蜗杆）：参数实时调节、浏览器端真实求解、完整周期曲线、预测→操作→观察→分析→提交、实验记录与自动评分、教师实验管理与教学任务 |
 | 课程资料 | 课程内检索，命中片段直接渲染 Markdown 与公式 |
 
 ## 架构
@@ -168,8 +169,11 @@ docker compose run --rm api python scripts/ops/cli.py index-status
 # 后端
 docker compose run --rm --no-deps api python -m pytest -q
 
-# 前端类型检查与构建
+# 前端类型检查与构建（含 vue-tsc）
 docker compose build
+
+# 前端单元测试（Vitest，含曲柄滑块几何/解析解一致性）
+cd web && npm test
 ```
 
 前端没有入库的 E2E 测试；浏览器验收使用真实 Chromium 手工脚本完成。
@@ -182,11 +186,11 @@ mechmind-nexus/
 │   ├── app/
 │   │   ├── api/            # 路由：auth / courses / knowledge / learning / assistant / ...
 │   │   ├── models/         # SQLModel 表模型
-│   │   ├── services/       # 检索、LLM、Agent、知识库、三维资产
+│   │   ├── services/       # 检索、LLM、Agent、知识库、三维资产、教学、虚拟实验
 │   │   └── core/           # 配置、权限、SSE、时间
 │   ├── tests/              # pytest
 │   └── requirements.txt
-├── web/                    # Vue 3 + TypeScript + Element Plus
+├── web/                    # Vue 3 + TypeScript + Element Plus（experiments/ 为浏览器实验运行时）
 ├── assets3d/               # GLB 模型与 manifest
 ├── models/                 # 本地向量模型（挂卷，不进 Git）
 ├── scripts/
@@ -200,7 +204,9 @@ mechmind-nexus/
 
 - 数据库与向量模型不在镜像里，Release 镜像需要配合数据卷使用。
 - 教材入库只接受 Markdown / 纯文本；PDF 必须离线转 Markdown 并清理噪声。
-- 三维资产只接受 GLB；STEP/IGES 请先在专业三维软件中导出 GLB，并保证一个刚体一个节点。
+- 三维资产只接受 GLB；STEP/IGES 请先在专业三维软件中导出 GLB，并保证一个刚体一个节点。参数化曲柄滑块由 `primitiveModel.ts` 按几何参数生成，不使用 GLB。
+- 虚拟实验的 `motions` 传动实验是按声明转速缩放的运动关系演示，不做逐齿接触、摩擦、自锁或动力学仿真；几何参数化目前只对参数化曲柄滑块开放，GLB 四杆机构固定尺寸。
+- 虚拟实验不执行教师填写的脚本：实验配置是严格白名单 JSON，仅允许数字参数、求解器绑定与输出源；`assembly` / `engineering_parameter` 类型接口已预留，内置实验以 `kinematics` / `transmission` 为主。
 - 单进程部署；多 worker 会让 ONNX 模型与向量矩阵成倍占用内存，当前不启用。
 - 资源生成依赖真实 LLM 配置；未配置时走原文模板降级，不会空白。
 

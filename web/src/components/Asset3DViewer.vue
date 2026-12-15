@@ -32,6 +32,8 @@ const props = defineProps<{
   /** 标题（资产名）。留空则不渲染标题栏——标题栏与工具区共用一个卡片，
    *  避免"查看器 + 下面一条名称栏"两个块叠在一起。 */
   title?: string
+  /** 实验工作区：由外部实验运行时控制运动，隐藏内置的播放/装配运动条 */
+  externalMotion?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -415,11 +417,60 @@ function joints() {
   return viewer.value?.jointWorldPositions() ?? {}
 }
 
+/** 实验运行时：用新 manifest 重建参数化图元几何（同一 Viewer/canvas，不重载 GLB）。 */
+function rebuildPrimitiveManifest(nextManifest: Record<string, unknown>): boolean {
+  const instance = viewer.value
+  if (!instance) return false
+  try {
+    const parsed = parseManifest(nextManifest)
+    if (!parsed.primitive) throw new Error('manifest 缺少 primitive 定义')
+    manifestError.value = ''
+    parsedManifest.value = parsed
+    instance.loadPrimitive(parsed)
+    loadedGlbPath = ''
+    parts.value = instance.partList()
+    assemblyTotal.value = instance.assemblyProgress().total
+    assemblyDone.value = 0
+    explode.value = 0
+    playing.value = false
+    activeNode.value = ''
+    pickBubble.value = null
+    status.value = 'ready'
+    message.value = ''
+    syncSection()
+    emit('loaded', instance.allNodeNames())
+    return true
+  } catch (error) {
+    console.error('参数化模型重建失败', error)
+    status.value = 'error'
+    message.value = `参数化模型重建失败：${(error as Error).message}`
+    messageKind.value = 'error'
+    return false
+  }
+}
+
+function getViewer() {
+  return viewer.value
+}
+
+function getParsedManifest() {
+  return parsedManifest.value
+}
+
 // 零件面板收起后不再保留高亮：面板都关了还亮着一个零件，看不出是"选中"还是"残留"
 watch(partsOpen, (open) => {
   if (open) return
   viewer.value?.highlight(null)
   activeNode.value = ''
+})
+
+defineExpose({
+  getViewer,
+  getParsedManifest,
+  rebuildPrimitiveManifest,
+  snapshot,
+  joints,
+  memoryInfo,
 })
 
 onMounted(() => {
@@ -578,7 +629,7 @@ onBeforeUnmount(() => {
         </el-popover>
       </section>
 
-      <section class="ctl">
+      <section v-if="!props.externalMotion" class="ctl">
         <span class="ctl-label">运动</span>
         <el-button size="small" :type="playing ? 'danger' : 'primary'" @click="togglePlay">
           {{ playing ? '暂停' : '播放' }}

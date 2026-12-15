@@ -14,6 +14,14 @@ from app.models.cohort import (
 )
 from app.models.content import MediaFile
 from app.models.course import Course, CourseStatus, KnowledgePoint, PointStatus, new_uuid
+from app.models.experiment import (
+    ATTEMPT_STATUSES,
+    EXPERIMENT_STATUSES,
+    EXPERIMENT_TYPES,
+    Experiment,
+    ExperimentAttempt,
+    ExperimentKnowledgePoint,
+)
 from app.models.course_offering import (
     ENROLLMENT_SOURCES,
     OFFERING_MEMBER_STATUSES,
@@ -131,6 +139,13 @@ __all__ = [
     "TEACHING_ROLES",
     "ENROLLMENT_SOURCES",
     "OFFERING_MEMBER_STATUSES",
+    # 虚拟实验中心
+    "Experiment",
+    "ExperimentKnowledgePoint",
+    "ExperimentAttempt",
+    "EXPERIMENT_TYPES",
+    "EXPERIMENT_STATUSES",
+    "ATTEMPT_STATUSES",
     # 教学任务
     "TeachingTask",
     "TeachingTaskQuestion",

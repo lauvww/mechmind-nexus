@@ -101,6 +101,7 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     23: ("删除知识点简介列 description", []),
     24: ("FTS5 检索索引（mm_chunk_search / mm_chunk_fts）", []),
     25: ("班级教学工作台、教学任务与错题本表", []),
+    26: ("虚拟实验中心：实验定义、知识点关联、学生实验记录与教学任务关联", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -783,6 +784,200 @@ def _apply_teaching_tables_migration(conn, version: int, name: str) -> list[str]
     return changed
 
 
+
+def _apply_experiment_tables_migration(conn, version: int, name: str) -> list[str]:
+    """建虚拟实验中心表并给教学任务补 experiment_id（v26）。幂等。
+
+    同时为已有完整资产的库幂等写入内置实验（曲柄滑块/四杆/齿轮传动）；
+    空库（自动化测试夹具）不写入，避免测试数据依赖。
+    """
+    import json as _json
+    from datetime import datetime as _dt, timezone as _tz
+
+    changed: list[str] = []
+    table_statements = {
+        "mm_3d_experiment": """
+            CREATE TABLE IF NOT EXISTS mm_3d_experiment (
+                id INTEGER NOT NULL PRIMARY KEY,
+                asset_id INTEGER NOT NULL REFERENCES mm_asset3d (id) ON DELETE CASCADE,
+                title VARCHAR(300) NOT NULL,
+                description TEXT NOT NULL,
+                experiment_type VARCHAR(32) NOT NULL,
+                config_json JSON NOT NULL,
+                config_version INTEGER NOT NULL,
+                status VARCHAR(16) NOT NULL,
+                created_by INTEGER REFERENCES mm_user (id) ON DELETE SET NULL,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL,
+                published_at DATETIME
+            )
+        """,
+        "mm_3d_experiment_knowledge_point": """
+            CREATE TABLE IF NOT EXISTS mm_3d_experiment_knowledge_point (
+                id INTEGER NOT NULL PRIMARY KEY,
+                experiment_id INTEGER NOT NULL REFERENCES mm_3d_experiment (id) ON DELETE CASCADE,
+                knowledge_point_id INTEGER NOT NULL REFERENCES mm_knowledge_point (id) ON DELETE CASCADE,
+                is_primary BOOLEAN NOT NULL DEFAULT 0,
+                CONSTRAINT ux_mm_experiment_kp UNIQUE (experiment_id, knowledge_point_id)
+            )
+        """,
+        "mm_3d_experiment_attempt": """
+            CREATE TABLE IF NOT EXISTS mm_3d_experiment_attempt (
+                id INTEGER NOT NULL PRIMARY KEY,
+                experiment_id INTEGER NOT NULL REFERENCES mm_3d_experiment (id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES mm_user (id) ON DELETE CASCADE,
+                teaching_task_id INTEGER REFERENCES mm_teaching_task (id) ON DELETE SET NULL,
+                experiment_version INTEGER NOT NULL,
+                parameter_values JSON NOT NULL,
+                prediction_answers JSON NOT NULL,
+                observation_data JSON NOT NULL,
+                analysis_answers JSON NOT NULL,
+                result_json JSON NOT NULL,
+                config_snapshot JSON NOT NULL,
+                score FLOAT,
+                teacher_score FLOAT,
+                teacher_feedback TEXT NOT NULL DEFAULT '',
+                status VARCHAR(16) NOT NULL,
+                started_at DATETIME NOT NULL,
+                submitted_at DATETIME,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+        """,
+    }
+    for table, ddl in table_statements.items():
+        exists = conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        if exists is None:
+            conn.exec_driver_sql(ddl)
+            changed.append(f"create {table}")
+
+    task_cols = _table_columns(conn, "mm_teaching_task")
+    if task_cols is None:
+        raise RuntimeError("表 mm_teaching_task 不存在，请先启动应用完成建表")
+    if "experiment_id" not in task_cols:
+        conn.exec_driver_sql(
+            "ALTER TABLE mm_teaching_task ADD COLUMN experiment_id INTEGER REFERENCES mm_3d_experiment (id) ON DELETE SET NULL"
+        )
+        changed.append("mm_teaching_task.experiment_id")
+
+    index_statements = [
+        "CREATE INDEX IF NOT EXISTS ix_mm_experiment_status ON mm_3d_experiment(status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_experiment_type ON mm_3d_experiment(experiment_type)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_experiment_asset ON mm_3d_experiment(asset_id)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_experiment_creator ON mm_3d_experiment(created_by)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_experiment_kp_kp ON mm_3d_experiment_knowledge_point(knowledge_point_id)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_experiment_attempt_exp_user ON mm_3d_experiment_attempt(experiment_id, user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_experiment_attempt_user_status ON mm_3d_experiment_attempt(user_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_experiment_attempt_task ON mm_3d_experiment_attempt(teaching_task_id)",
+    ]
+    for statement in index_statements:
+        conn.exec_driver_sql(statement)
+
+    # ---- 幂等写入内置实验（仅已有资产与管理员时） ----
+    has_assets = conn.exec_driver_sql("SELECT COUNT(*) FROM mm_asset3d").fetchone()[0]
+    admin = conn.exec_driver_sql(
+        "SELECT id FROM mm_user WHERE role='admin' ORDER BY id LIMIT 1"
+    ).fetchone()
+    if has_assets and admin is not None:
+        from app.services.experiments.builtin import (
+            CRANK_SLIDER_NAME,
+            build_builtin_experiments,
+            build_crank_slider_manifest,
+        )
+
+        now = _dt.now(_tz.utc).strftime("%Y-%m-%d %H:%M:%S")
+        admin_id = int(admin[0])
+        course = conn.exec_driver_sql(
+            "SELECT id, course_uuid FROM mm_course WHERE name LIKE '%机械原理%' ORDER BY id LIMIT 1"
+        ).fetchone()
+        course_id = int(course[0]) if course else None
+        course_uuid = str(course[1]) if course else None
+        category = conn.exec_driver_sql(
+            "SELECT id FROM mm_asset_category WHERE name='平面四杆机构' AND parent_id IS NOT NULL LIMIT 1"
+        ).fetchone()
+        category_id = int(category[0]) if category else None
+        cs_kp = None
+        if course_id is not None:
+            row = conn.exec_driver_sql(
+                "SELECT id FROM mm_knowledge_point WHERE course_id=? AND title LIKE '%平面机构的运动分析%' LIMIT 1",
+                (course_id,),
+            ).fetchone()
+            cs_kp = int(row[0]) if row else None
+        existing_cs = conn.exec_driver_sql(
+            "SELECT id FROM mm_asset3d WHERE name=? LIMIT 1", (CRANK_SLIDER_NAME,)
+        ).fetchone()
+        if existing_cs is None:
+            manifest_json = _json.dumps(build_crank_slider_manifest(), ensure_ascii=False)
+            conn.exec_driver_sql(
+                "INSERT INTO mm_asset3d (course_uuid, kp_id, name, glb_path, manifest, hotspots, status, created_at, updated_at, category_id, owner_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    course_uuid, cs_kp, CRANK_SLIDER_NAME, "", manifest_json, "[]",
+                    "published", now, now, category_id, admin_id,
+                ),
+            )
+            changed.append("seed asset 参数化曲柄滑块机构")
+
+        asset_rows = conn.exec_driver_sql("SELECT id, name, course_uuid, kp_id FROM mm_asset3d").fetchall()
+        asset_ids = {str(row[1]): int(row[0]) for row in asset_rows}
+        asset_meta = {str(row[1]): (str(row[2] or ""), row[3]) for row in asset_rows}
+        for item in build_builtin_experiments(asset_ids):
+            asset_id = int(item["asset_id"])
+            exists = conn.exec_driver_sql(
+                "SELECT id FROM mm_3d_experiment WHERE asset_id=? AND title=? LIMIT 1",
+                (asset_id, item["title"]),
+            ).fetchone()
+            if exists is not None:
+                continue
+            cfg_json = _json.dumps(item["config"], ensure_ascii=False)
+            cursor = conn.exec_driver_sql(
+                "INSERT INTO mm_3d_experiment (asset_id, title, description, experiment_type, config_json, config_version, status, created_by, created_at, updated_at, published_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    asset_id, item["title"], item["description"], item["experiment_type"],
+                    cfg_json, 1, "published", admin_id, now, now, now,
+                ),
+            )
+            exp_id = int(cursor.lastrowid)
+            changed.append(f"seed experiment {item['title']}")
+            # 关联知识点：优先实验资产自身 kp，其次课程内按类型匹配章节
+            kp_id = asset_meta.get(item["asset_name"], ("", None))[1]
+            if kp_id is None:
+                a_course_uuid = asset_meta.get(item["asset_name"], ("", None))[0]
+                a_course = conn.exec_driver_sql(
+                    "SELECT id FROM mm_course WHERE course_uuid=? LIMIT 1", (a_course_uuid,)
+                ).fetchone()
+                if a_course is not None:
+                    pattern = (
+                        "%齿轮%或%轮系%" if item["experiment_type"] == "transmission"
+                        else "%连杆机构%"
+                    )
+                    if "或" in pattern:
+                        cond = "(title LIKE '%齿轮%' OR title LIKE '%轮系%')"
+                    else:
+                        cond = "title LIKE ?"
+                    params: tuple = (int(a_course[0]),) if "或" in pattern else (int(a_course[0]), pattern)
+                    row = conn.exec_driver_sql(
+                        f"SELECT id FROM mm_knowledge_point WHERE course_id=? AND {cond} ORDER BY id LIMIT 1",
+                        params,
+                    ).fetchone()
+                    kp_id = int(row[0]) if row else None
+            if kp_id is not None:
+                conn.exec_driver_sql(
+                    "INSERT OR IGNORE INTO mm_3d_experiment_knowledge_point (experiment_id, knowledge_point_id, is_primary) VALUES (?,?,?)",
+                    (exp_id, int(kp_id), 1),
+                )
+
+    already = conn.exec_driver_sql(
+        "SELECT version FROM mm_schema_migration WHERE version = ?", (version,)
+    ).fetchone()
+    if already is None:
+        _record(conn, version, name)
+    return changed
+
+
 def apply_migrations() -> int:
     from app.db import engine
 
@@ -818,6 +1013,8 @@ def apply_migrations() -> int:
                     changed = _apply_fts5_migration(conn, version, name)
                 elif version == 25:
                     changed = _apply_teaching_tables_migration(conn, version, name)
+                elif version == 26:
+                    changed = _apply_experiment_tables_migration(conn, version, name)
                 elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:

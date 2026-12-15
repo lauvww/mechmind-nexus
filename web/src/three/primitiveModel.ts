@@ -18,6 +18,7 @@
 
 import * as THREE from 'three'
 import type { Vec3 } from './assemblyModel'
+import type { MechanismSpec } from './kinematics'
 
 // ---------------------------------------------------------------------------
 // 类型
@@ -439,4 +440,188 @@ export function buildPrimitiveModel(model: PrimitiveModel): PrimitiveBuildResult
   root.position.set(0, 0, 0)
   root.updateMatrixWorld(true)
   return { root, scale }
+}
+
+// ---------------------------------------------------------------------------
+// 参数化曲柄滑块机构（虚拟实验几何参数化）
+// ---------------------------------------------------------------------------
+
+export interface CrankSliderGeometry {
+  crankLength: number
+  rodLength: number
+  sliderLength: number
+  sliderHeight: number
+}
+
+export const DEFAULT_CRANK_SLIDER_GEOMETRY: CrankSliderGeometry = {
+  crankLength: 140,
+  rodLength: 360,
+  sliderLength: 80,
+  sliderHeight: 50,
+}
+
+/** 对心曲柄滑块可整周转动条件：连杆长于曲柄。返回可读错误或 null。 */
+export function crankSliderGeometryError(geometry: CrankSliderGeometry): string | null {
+  const values = [
+    geometry.crankLength,
+    geometry.rodLength,
+    geometry.sliderLength,
+    geometry.sliderHeight,
+  ]
+  if (values.some((v) => !Number.isFinite(v) || v <= 0)) {
+    return '几何参数必须为正数'
+  }
+  if (geometry.rodLength <= geometry.crankLength + 1e-6) {
+    return '当前连杆长度和曲柄长度组合无法形成有效的完整运动周期（需连杆长度 > 曲柄长度）'
+  }
+  return null
+}
+
+/**
+ * 由几何参数生成曲柄滑块 primitive（毫米）。
+ * 节点位置与销孔坐标和 ``buildCrankSliderKinematics`` 使用同一组公式，
+ * 保证重建的几何与约束图一致。
+ */
+export function buildCrankSliderPrimitive(geometry: CrankSliderGeometry): PrimitiveModel {
+  const { crankLength: r, rodLength: l, sliderLength: sw, sliderHeight: sh } = geometry
+  const xMin = -160
+  const xMax = r + l + sw / 2 + 100
+  const total = xMax - xMin
+  const cx = (xMin + xMax) / 2
+  const root: PrimitivePart = {
+    id: 'crank_slider',
+    geometry: {
+      type: 'assembly',
+      children: [
+        {
+          id: '机架与导轨',
+          name: '机架与导轨',
+          material: 'ht250',
+          position: [0, 0, 0],
+          geometry: {
+            type: 'assembly',
+            children: [
+              {
+                id: 'frame_base',
+                geometry: { type: 'box', size: [total, 22, 18], center: [cx, -26, 0] },
+              },
+              {
+                id: 'frame_pivot_boss',
+                geometry: { type: 'cylinder', radius: 34, height: 26, axis: 'z', center: [0, 0, 0] },
+              },
+            ],
+          },
+        },
+        {
+          id: '曲柄',
+          name: '曲柄',
+          material: 'steel45',
+          position: [0, 0, 2],
+          geometry: {
+            type: 'assembly',
+            children: [
+              {
+                id: 'crank_hub',
+                geometry: { type: 'cylinder', radius: 30, height: 26, axis: 'z', center: [0, 0, 0] },
+              },
+              {
+                id: 'crank_arm',
+                geometry: { type: 'box', size: [r + 36, 20, 14], center: [r / 2, 0, 0] },
+              },
+              {
+                id: 'crank_pin',
+                geometry: { type: 'cylinder', radius: 11, height: 28, axis: 'z', center: [r, 0, 0] },
+              },
+            ],
+          },
+        },
+        {
+          id: '连杆',
+          name: '连杆',
+          material: 'castAl',
+          position: [r, 0, 10],
+          geometry: {
+            type: 'assembly',
+            children: [
+              {
+                id: 'rod_body',
+                geometry: { type: 'box', size: [l, 18, 12], center: [l / 2, 0, 0] },
+              },
+              {
+                id: 'rod_pin_b',
+                geometry: { type: 'cylinder', radius: 12, height: 26, axis: 'z', center: [0, 0, 0] },
+              },
+              {
+                id: 'rod_pin_c',
+                geometry: { type: 'cylinder', radius: 12, height: 26, axis: 'z', center: [l, 0, 0] },
+              },
+            ],
+          },
+        },
+        {
+          id: '滑块',
+          name: '滑块',
+          material: 'bronze',
+          position: [r + l, 0, 18],
+          geometry: {
+            type: 'assembly',
+            children: [
+              {
+                id: 'slider_block',
+                geometry: { type: 'box', size: [sw, sh, 24], center: [0, 0, 0] },
+              },
+              {
+                id: 'slider_pin',
+                geometry: { type: 'cylinder', radius: 10, height: 30, axis: 'z', center: [0, 0, 0] },
+              },
+            ],
+          },
+        },
+      ],
+    },
+  }
+  return { unit: 'mm', root }
+}
+
+/** 与几何同源的曲柄滑块约束图（points 毫米，绕 Z 平面求解）。 */
+export function buildCrankSliderKinematics(geometry: CrankSliderGeometry): MechanismSpec {
+  const { crankLength: r, rodLength: l } = geometry
+  return {
+    bodies: [
+      { id: 'crank', node: '曲柄' },
+      { id: 'rod', node: '连杆' },
+      { id: 'slider', node: '滑块' },
+      { id: 'frame', node: '机架与导轨', ground: true },
+    ],
+    points: {
+      crank: { A: [0, 0, 0], B: [r, 0, 0] },
+      rod: { B: [r, 0, 0], C: [r + l, 0, 0] },
+      slider: { C: [r + l, 0, 0] },
+      frame: { A: [0, 0, 0] },
+    },
+    constraints: [
+      { type: 'revolute', a: 'frame.A', b: 'crank.A' },
+      { type: 'revolute', a: 'crank.B', b: 'rod.B' },
+      { type: 'revolute', a: 'rod.C', b: 'slider.C' },
+      {
+        type: 'prismatic',
+        body: 'slider',
+        point: 'C',
+        line: { through: [r + l, 0, 0], axis: [1, 0, 0] },
+      },
+    ],
+    drivers: [{ type: 'angle', body: 'crank', rpm: 40 }],
+  }
+}
+
+/** 生成完整 manifest（保留原 manifest 的节点/爆炸/装配声明，仅替换几何与约束图）。 */
+export function rebuildCrankSliderManifest(
+  base: Record<string, unknown>,
+  geometry: CrankSliderGeometry,
+): Record<string, unknown> {
+  return {
+    ...base,
+    primitive: buildCrankSliderPrimitive(geometry),
+    kinematics: buildCrankSliderKinematics(geometry),
+  }
 }

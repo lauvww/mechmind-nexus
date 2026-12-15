@@ -67,6 +67,31 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '练习测评' },
       },
       {
+        // 虚拟实验中心：实验大厅、我的实验、实验工作区与教师实验管理。
+        path: 'experiments',
+        name: 'experiments',
+        component: () => import('@/views/ExperimentCenterView.vue'),
+        meta: { title: '虚拟实验中心' },
+      },
+      {
+        path: 'experiments/history',
+        name: 'experiment-history',
+        component: () => import('@/views/ExperimentHistoryView.vue'),
+        meta: { title: '我的实验' },
+      },
+      {
+        path: 'experiments/manage',
+        name: 'experiment-manage',
+        component: () => import('@/views/ExperimentManageView.vue'),
+        meta: { title: '实验管理', teacher: true },
+      },
+      {
+        path: 'experiments/:id(\\d+)/run',
+        name: 'experiment-run',
+        component: () => import('@/views/ExperimentWorkspaceView.vue'),
+        meta: { title: '虚拟实验工作区' },
+      },
+      {
         // 教师教学工作台：默认当前学期教学班，管理教学任务、批改与学习分析。
         path: 'teaching',
         name: 'teaching',

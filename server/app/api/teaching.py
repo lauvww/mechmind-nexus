@@ -52,10 +52,11 @@ class TaskQuestionInput(BaseModel):
 
 
 class TaskCreate(BaseModel):
-    task_type: str = Field(pattern="^(chapter|quiz|assignment)$")
+    task_type: str = Field(pattern="^(chapter|quiz|assignment|experiment)$")
     title: str = Field(min_length=1, max_length=300)
     description: str = Field(default="", max_length=20000)
     knowledge_point_id: Optional[int] = Field(default=None, ge=1)
+    experiment_id: Optional[int] = Field(default=None, ge=1)
     start_at: Optional[datetime] = None
     due_at: Optional[datetime] = None
     max_attempts: int = Field(default=1, ge=0, le=1000)
@@ -69,6 +70,7 @@ class TaskUpdate(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
     knowledge_point_id: Optional[int] = None
+    experiment_id: Optional[int] = None
     start_at: Optional[datetime] = None
     due_at: Optional[datetime] = None
     max_attempts: Optional[int] = Field(default=None, ge=0, le=1000)
@@ -116,6 +118,7 @@ def create_task_api(
         title=payload.title,
         description=payload.description,
         knowledge_point_id=payload.knowledge_point_id,
+        experiment_id=payload.experiment_id,
         start_at=payload.start_at,
         due_at=payload.due_at,
         max_attempts=payload.max_attempts,
@@ -132,7 +135,7 @@ def create_task_api(
 @router.get("/offerings/{offering_id}/tasks", summary="教学班任务列表（教师）")
 def list_offering_tasks_api(
     offering_id: int,
-    task_type: Optional[str] = Query(default=None, pattern="^(chapter|quiz|assignment)$"),
+    task_type: Optional[str] = Query(default=None, pattern="^(chapter|quiz|assignment|experiment)$"),
     status: Optional[str] = Query(default=None, pattern="^(draft|published|closed|archived)$"),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
@@ -260,7 +263,7 @@ def offering_submissions_api(
     task_id: Optional[int] = Query(default=None),
     student_id: Optional[int] = Query(default=None),
     grading_status: Optional[str] = Query(default=None, pattern="^(pending|graded|ai_suggested)$"),
-    task_type: Optional[str] = Query(default=None, pattern="^(chapter|quiz|assignment)$"),
+    task_type: Optional[str] = Query(default=None, pattern="^(chapter|quiz|assignment|experiment)$"),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
@@ -331,7 +334,7 @@ def my_tasks_api(
     status: Optional[str] = Query(
         default=None, pattern="^(all|pending|in_progress|submitted|completed)$"
     ),
-    task_type: Optional[str] = Query(default=None, pattern="^(chapter|quiz|assignment)$"),
+    task_type: Optional[str] = Query(default=None, pattern="^(chapter|quiz|assignment|experiment)$"),
     offering_id: Optional[int] = Query(default=None),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),

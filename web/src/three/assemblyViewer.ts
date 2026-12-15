@@ -740,6 +740,149 @@ export class AssemblyViewer {
     return this.kinematicsSolver?.driverAngleDeg() ?? null
   }
 
+  // ------------------------------------------------------------------
+  // 虚拟实验运行时接口（不重建场景 / 不重新加载 GLB）
+  // ------------------------------------------------------------------
+
+  /** 当前运动学系统是否就绪，以及毫米→场景单位换算系数。 */
+  experimentKinematicsInfo(): { ready: boolean; scale: number | null; error: string | null } {
+    return {
+      ready: Boolean(this.kinematicsSolver && this.kinematicsBuild),
+      scale: this.kinematicsBuild?.scale ?? null,
+      error: this.kinematicsError,
+    }
+  }
+
+  /** 将求解器复位到建模位姿（驱动角 0）。 */
+  resetExperimentKinematics(): boolean {
+    const solver = this.kinematicsSolver
+    if (!solver) return false
+    try {
+      solver.reset()
+      this.applyPose(solver.restPose())
+      this.kinematicsError = null
+      return true
+    } catch (error) {
+      this.kinematicsError = (error as Error).message
+      this.emit(`机构复位失败：${this.kinematicsError}`, 'error')
+      return false
+    }
+  }
+
+  /** 直接求解指定驱动角（度）并写回节点位姿，保持热启动分支连续。 */
+  solveExperimentAngle(angleDeg: number): boolean {
+    const solver = this.kinematicsSolver
+    if (!solver) return false
+    if (!Number.isFinite(angleDeg)) return false
+    try {
+      const pose = solver.solveAt((angleDeg * Math.PI) / 180)
+      this.applyPose(pose)
+      this.kinematicsError = null
+      return true
+    } catch (error) {
+      this.kinematicsError = (error as Error).message
+      this.emit(`机构求解失败：${this.kinematicsError}`, 'error')
+      return false
+    }
+  }
+
+  /**
+   * 一次性完整周期采样：用**独立的求解器实例**逐点求解，不干扰实时播放的
+   * 热启动状态；每一点都来自约束图真实求解，失败立即停止并返回失败角度，
+   * 不插值、不虚构。
+   */
+  sampleExperimentKinematics(anglesDeg: number[]): {
+    ok: boolean
+    error?: string
+    failedIndex?: number
+    failedAngleDeg?: number
+    samples: Array<{
+      angleDeg: number
+      points: Record<string, [number, number, number]>
+      rotations: Record<string, number>
+    }>
+  } {
+    const spec = this.kinematics
+    const build = this.kinematicsBuild
+    const samples: Array<{
+      angleDeg: number
+      points: Record<string, [number, number, number]>
+      rotations: Record<string, number>
+    }> = []
+    if (!spec || !build) {
+      return { ok: false, error: '机构运动学求解器未就绪', samples }
+    }
+    let solver: MechanismSolver
+    try {
+      solver = new MechanismSolver(spec, build)
+      solver.reset()
+    } catch (error) {
+      return { ok: false, error: (error as Error).message, samples }
+    }
+    const scale = build.scale
+    const pointMap = spec.points ?? {}
+    for (let index = 0; index < anglesDeg.length; index += 1) {
+      const angleDeg = anglesDeg[index]
+      try {
+        solver.solveAt((angleDeg * Math.PI) / 180)
+      } catch (error) {
+        return {
+          ok: false,
+          error: (error as Error).message,
+          failedIndex: index,
+          failedAngleDeg: angleDeg,
+          samples,
+        }
+      }
+      const points: Record<string, [number, number, number]> = {}
+      for (const [bodyId, named] of Object.entries(pointMap)) {
+        if (!named || typeof named !== 'object') continue
+        for (const name of Object.keys(named)) {
+          const world = solver.pointWorld(bodyId, name)
+          points[`${bodyId}.${name}`] = [world.x / scale, world.y / scale, world.z / scale]
+        }
+      }
+      const rotations: Record<string, number> = {}
+      for (const body of spec.bodies) rotations[body.id] = solver.bodyRotationDeg(body.id) ?? 0
+      samples.push({ angleDeg, points, rotations })
+    }
+    return { ok: true, samples }
+  }
+
+  /** 实时读取当前求解位姿（各运动学点 mm 与构件转角 deg），供数据面板读取。 */
+  liveExperimentKinematics():
+    | {
+        ok: boolean
+        points: Record<string, [number, number, number]>
+        rotations: Record<string, number>
+        error: string | null
+      }
+    | null {
+    const spec = this.kinematics
+    const build = this.kinematicsBuild
+    const solver = this.kinematicsSolver
+    if (!spec || !build || !solver) return null
+    const scale = build.scale
+    const points: Record<string, [number, number, number]> = {}
+    for (const [bodyId, named] of Object.entries(spec.points ?? {})) {
+      if (!named || typeof named !== 'object') continue
+      for (const name of Object.keys(named)) {
+        const world = solver.pointWorld(bodyId, name)
+        points[`${bodyId}.${name}`] = [world.x / scale, world.y / scale, world.z / scale]
+      }
+    }
+    const rotations: Record<string, number> = {}
+    for (const body of spec.bodies) rotations[body.id] = solver.bodyRotationDeg(body.id) ?? 0
+    return { ok: !this.kinematicsError, points, rotations, error: this.kinematicsError }
+  }
+
+  /** 按仿真时间更新声明式 motions 节点（实验运行时按真实 deltaTime 推进后调用）。 */
+  setExperimentMotionTime(seconds: number): void {
+    if (!Number.isFinite(seconds)) return
+    this.motionTime = seconds
+    if (!this.kinematicsSolver) this.applyMotions()
+  }
+
   /**
    * 当前驱动角（弧度，不取模）。
    *

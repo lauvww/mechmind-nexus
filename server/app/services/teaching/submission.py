@@ -609,8 +609,8 @@ def grade_submission(
     task = session.get(TeachingTask, submission.task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="教学任务不存在")
-    if task.task_type != "assignment":
-        raise HTTPException(status_code=422, detail="测验任务由系统自动批改，无需教师确认")
+    if task.task_type not in ("assignment", "experiment"):
+        raise HTTPException(status_code=422, detail="该任务由系统自动批改，无需教师确认")
     try:
         ratio = float(teacher_score_ratio)
     except (TypeError, ValueError):
@@ -685,6 +685,18 @@ def grade_submission(
         part.completed_at = now
         part.updated_at = now
         session.add(part)
+    # 实验任务：把教师最终确认成绩同步回实验记录（auto score 保留在 attempt.score）
+    if task.task_type == "experiment":
+        attempt_id = (submission.rubric_result_json or {}).get("experiment_attempt_id")
+        if attempt_id:
+            from app.services.experiments import attempts as experiment_attempts
+
+            experiment_attempts.update_attempt_teacher_grade(
+                session,
+                int(attempt_id),
+                teacher_score=float(submission.final_score or 0.0),
+                feedback=teacher_feedback or "",
+            )
     session.commit()
     session.refresh(submission)
     return submission_payload(session, submission)

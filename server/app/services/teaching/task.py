@@ -21,10 +21,14 @@ from sqlmodel import Session, select
 from app.core.time import iso_utc
 from app.models import (
     GRADING_STATUSES,
+    Asset3D,
     PARTICIPATION_STATUSES,
     TASK_STATUSES,
     TASK_TYPES,
     Course,
+    Experiment,
+    ExperimentAttempt,
+    ExperimentKnowledgePoint,
     CourseOffering,
     CourseOfferingMember,
     CourseOfferingTeacher,
@@ -120,6 +124,7 @@ def task_payload(
     offering = session.get(CourseOffering, task.offering_id)
     course = session.get(Course, offering.course_id) if offering else None
     kp = session.get(KnowledgePoint, task.knowledge_point_id) if task.knowledge_point_id else None
+    exp = session.get(Experiment, task.experiment_id) if task.experiment_id else None
     payload = {
         "id": task.id,
         "offering_id": task.offering_id,
@@ -127,6 +132,9 @@ def task_payload(
         "course_uuid": course.course_uuid if course else "",
         "course_name": course.name if course else "",
         "task_type": task.task_type,
+        "experiment_id": task.experiment_id,
+        "experiment_title": exp.title if exp else "",
+        "experiment_type": exp.experiment_type if exp else "",
         "title": task.title,
         "description": task.description,
         "knowledge_point_id": task.knowledge_point_id,
@@ -281,6 +289,7 @@ def create_task(
     title: str,
     description: str = "",
     knowledge_point_id: Optional[int] = None,
+    experiment_id: Optional[int] = None,
     start_at=None,
     due_at=None,
     max_attempts: int = 1,
@@ -312,6 +321,54 @@ def create_task(
     kp_id = knowledge_point_id
     cleaned_questions: list[dict] = []
     cleaned_rubric = normalize_rubric(rubric_json) if rubric_json is not None else []
+    exp_id: Optional[int] = None
+    if task_type == "experiment":
+        if experiment_id is None:
+            raise HTTPException(status_code=422, detail="实验任务必须选择已发布的虚拟实验")
+        exp = session.get(Experiment, int(experiment_id))
+        if exp is None or exp.status != "published":
+            raise HTTPException(status_code=422, detail="虚拟实验不存在或未发布，不能布置为教学任务")
+        asset = session.get(Asset3D, exp.asset_id)
+        if asset is not None and asset.course_uuid and asset.course_uuid != course.course_uuid:
+            raise HTTPException(status_code=422, detail="虚拟实验不属于当前教学班课程")
+        if kp_id is None:
+            primary_kp = session.exec(
+                select(ExperimentKnowledgePoint)
+                .where(ExperimentKnowledgePoint.experiment_id == exp.id)
+                .order_by(ExperimentKnowledgePoint.is_primary.desc(), ExperimentKnowledgePoint.id.asc())  # type: ignore[attr-defined]
+                .limit(1)
+            ).first()
+            if primary_kp is not None:
+                point = session.get(KnowledgePoint, primary_kp.knowledge_point_id)
+                if point is not None and int(point.course_id) == int(course.id or 0):
+                    kp_id = point.id
+        if kp_id is not None:
+            point = session.get(KnowledgePoint, kp_id)
+            if point is None or int(point.course_id) != int(course.id or 0):
+                raise HTTPException(status_code=422, detail="知识点不属于当前课程")
+        cleaned_questions = []
+        if not cleaned_rubric:
+            criteria = (exp.config_json or {}).get("evaluation", {}).get("criteria") or []
+            weight_total = sum(float(c.get("weight", 0) or 0) for c in criteria if isinstance(c, dict))
+            if weight_total > 0:
+                cleaned_rubric = normalize_rubric([
+                    {
+                        "name": str(c.get("label") or c.get("key") or "评价项"),
+                        "points": round(100.0 * float(c.get("weight", 0) or 0) / weight_total, 2),
+                        "description": str(c.get("description") or ""),
+                    }
+                    for c in criteria
+                    if isinstance(c, dict) and float(c.get("weight", 0) or 0) > 0
+                ])
+        if not cleaned_rubric:
+            cleaned_rubric = normalize_rubric([
+                {"name": "实验过程与参数操作", "points": 30, "description": "按步骤完成参数调节与机构观察"},
+                {"name": "实验预测与数据分析", "points": 40, "description": "预测、数据读取与曲线分析正确"},
+                {"name": "实验结论与报告", "points": 30, "description": "结论完整、表达清晰"},
+            ])
+        exp_id = int(exp.id or 0)
+    elif experiment_id is not None:
+        raise HTTPException(status_code=422, detail="只有实验任务可以关联 virtual experiment")
     if task_type == "chapter":
         if kp_id is None:
             raise HTTPException(status_code=422, detail="章节学习任务必须选择知识点")
@@ -338,7 +395,7 @@ def create_task(
     if total_points is None:
         if task_type == "quiz" and cleaned_questions:
             computed_total = sum(row["points"] for row in cleaned_questions)
-        elif task_type == "assignment" and cleaned_rubric:
+        elif task_type in ("assignment", "experiment") and cleaned_rubric:
             computed_total = sum(row["points"] for row in cleaned_rubric)
         else:
             computed_total = 100.0
@@ -353,6 +410,7 @@ def create_task(
         title=title,
         description=description or "",
         knowledge_point_id=kp_id,
+        experiment_id=exp_id,
         start_at=start,
         due_at=due,
         status="draft",
@@ -403,7 +461,7 @@ def update_task(session: Session, task: TeachingTask, data: dict) -> TeachingTas
         task.max_attempts = int(data["max_attempts"])
     if "allow_resubmission" in data and data["allow_resubmission"] is not None:
         task.allow_resubmission = bool(data["allow_resubmission"])
-    if "knowledge_point_id" in data and task.task_type in ("chapter", "assignment"):
+    if "knowledge_point_id" in data and task.task_type in ("chapter", "assignment", "experiment"):
         kp_id = data["knowledge_point_id"]
         if kp_id is not None:
             point = session.get(KnowledgePoint, int(kp_id))
@@ -413,7 +471,7 @@ def update_task(session: Session, task: TeachingTask, data: dict) -> TeachingTas
             raise HTTPException(status_code=422, detail="章节学习任务必须选择知识点")
         task.knowledge_point_id = int(kp_id) if kp_id is not None else None
     if "rubric_json" in data and data["rubric_json"] is not None:
-        if task.task_type == "assignment":
+        if task.task_type in ("assignment", "experiment"):
             task.rubric_json = normalize_rubric(data["rubric_json"])
             if not task.rubric_json:
                 raise HTTPException(status_code=422, detail="评分标准至少包含一个评分项")
@@ -441,6 +499,13 @@ def update_task(session: Session, task: TeachingTask, data: dict) -> TeachingTas
         _replace_questions(session, task, cleaned)
         if not data.get("total_points") and cleaned:
             task.total_points = round(sum(row["points"] for row in cleaned), 2)
+    if "experiment_id" in data and data["experiment_id"] is not None:
+        if task.task_type != "experiment":
+            raise HTTPException(status_code=422, detail="只有实验任务可以关联虚拟实验")
+        exp = session.get(Experiment, int(data["experiment_id"]))
+        if exp is None or exp.status != "published":
+            raise HTTPException(status_code=422, detail="虚拟实验不存在或未发布")
+        task.experiment_id = int(exp.id or 0)
     task.updated_at = utcnow()
     session.add(task)
     try:
@@ -476,6 +541,19 @@ def publish_task(session: Session, task: TeachingTask) -> TeachingTask:
             if item is None:
                 raise HTTPException(status_code=422, detail="任务包含不存在的题目")
             _assert_item_in_course(session, item, course)
+    elif task.task_type == "experiment":
+        if task.experiment_id is None:
+            raise HTTPException(status_code=422, detail="实验任务必须关联已发布的虚拟实验")
+        exp = session.get(Experiment, task.experiment_id)
+        if exp is None or exp.status != "published":
+            raise HTTPException(status_code=422, detail="关联的虚拟实验不存在或已下架")
+        from app.services.experiments.catalog import validate_for_asset
+
+        report = validate_for_asset(session, exp.asset_id, exp.config_json or {}, require_ready=True)
+        if not report["valid"]:
+            raise HTTPException(status_code=422, detail="关联实验配置未通过校验：" + "；".join(report["errors"]))
+        if task.total_points <= 0:
+            raise HTTPException(status_code=422, detail="任务满分必须大于 0")
     else:
         if task.total_points <= 0:
             raise HTTPException(status_code=422, detail="任务满分必须大于 0")
@@ -619,6 +697,7 @@ def _student_task_payload(
         .order_by(TeachingTaskSubmission.submission_no.desc())  # type: ignore[attr-defined]
         .limit(1)
     ).first()
+    exp = session.get(Experiment, task.experiment_id) if task.experiment_id else None
     return {
         "id": task.id,
         "offering_id": task.offering_id,
@@ -627,6 +706,8 @@ def _student_task_payload(
         "offering_name": offering.name if offering else "",
         "teacher_names": _teacher_names(session, task.offering_id),
         "task_type": task.task_type,
+        "experiment_id": task.experiment_id,
+        "experiment_title": exp.title if exp else "",
         "title": task.title,
         "description": task.description,
         "knowledge_point_id": task.knowledge_point_id,
@@ -750,6 +831,39 @@ def student_task_detail(session: Session, student: User, task: TeachingTask) -> 
             .order_by(TeachingTaskSubmission.submission_no.desc())  # type: ignore[attr-defined]
         ).all()
     )
+    if task.task_type == "experiment":
+        exp = session.get(Experiment, task.experiment_id) if task.experiment_id else None
+        payload["experiment"] = {
+            "id": exp.id if exp else None,
+            "title": exp.title if exp else "",
+            "experiment_type": exp.experiment_type if exp else "",
+            "config_version": exp.config_version if exp else None,
+            "status": exp.status if exp else "",
+            "asset_id": exp.asset_id if exp else None,
+            "goal": ((exp.config_json or {}).get("guide") or {}).get("goal", "") if exp else "",
+        }
+        attempts = list(
+            session.exec(
+                select(ExperimentAttempt)
+                .where(
+                    ExperimentAttempt.user_id == student.id,
+                    ExperimentAttempt.teaching_task_id == task.id,
+                )
+                .order_by(ExperimentAttempt.id.desc())  # type: ignore[attr-defined]
+            ).all()
+        )
+        payload["experiment_attempts"] = [
+            {
+                "id": row.id,
+                "status": row.status,
+                "score": row.score,
+                "teacher_score": row.teacher_score,
+                "experiment_version": row.experiment_version,
+                "started_at": iso_utc(row.started_at),
+                "submitted_at": iso_utc(row.submitted_at),
+            }
+            for row in attempts
+        ]
     payload["submissions"] = [
         {
             "id": row.id,
@@ -1064,7 +1178,7 @@ def task_stats(session: Session, task: TeachingTask) -> dict:
         )
         # 已提交待批改（assignment 且最新提交未批改）
         submission_grading = sub.grading_status if sub else None
-        if task.task_type == "assignment" and sub is not None and sub.grading_status != "graded":
+        if task.task_type in ("assignment", "experiment") and sub is not None and sub.grading_status != "graded":
             pending_grading += 1
         if is_completed:
             completed += 1
@@ -1076,9 +1190,9 @@ def task_stats(session: Session, task: TeachingTask) -> dict:
             in_progress += 1
         if is_overdue:
             overdue += 1
-        if task.task_type == "assignment" and is_completed:
+        if task.task_type in ("assignment", "experiment") and is_completed:
             graded += 1
-        elif task.task_type != "assignment" and sub is not None and sub.grading_status == "graded":
+        elif task.task_type not in ("assignment", "experiment") and sub is not None and sub.grading_status == "graded":
             graded += 1
         if sub is not None and sub.final_score is not None and sub.grading_status == "graded":
             if task.total_points:
