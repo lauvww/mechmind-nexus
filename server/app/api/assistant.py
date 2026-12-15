@@ -133,12 +133,17 @@ async def _events(
     try:
         timer = StepTimer()
         prepared = tutor_agent.prepare_context(
-            session, question=question, scope=GLOBAL_VISIBLE, focus_kp_ids=focus_kp_ids
+            session,
+            question=question,
+            scope=GLOBAL_VISIBLE,
+            focus_kp_ids=focus_kp_ids,
+            user_id=user_id,
         )
         ctx.trace.emit_sync(
             "retrieval",
             f"检索到 {len(prepared['candidates'])} 条候选，"
-            f"符合依据 {len(prepared['citations'])} 条",
+            f"可引用 {len(prepared['citations'])} 条，"
+            f"证据状态 {prepared.get('evidence_status', 'UNCERTAIN')}",
             step_ms=timer.ms(),
         )
         for event in drain():
@@ -174,6 +179,7 @@ async def _events(
             session=session,
             user_id=user_id,
             agent_run=ctx.run,
+            evidence_status=str(prepared.get("evidence_status") or ""),
         ):
             if chunk["type"] == "reasoning":
                 reasoning_parts.append(chunk["text"])
@@ -186,7 +192,9 @@ async def _events(
                 ctx.trace.emit_sync("degraded", f"流式失败：{chunk['result'].reason}")
                 for event in drain():
                     yield {"type": "trace", "event": event}
-                fallback = tutor_agent.degraded_answer(prepared["candidates"])
+                fallback = tutor_agent.degraded_answer(
+                    prepared["candidates"] if prepared["grounded"] else []
+                )
                 answer_parts = [fallback]
                 yield {"type": "replace", "text": fallback}
 
@@ -243,6 +251,7 @@ async def _events(
             "run_id": ctx.run_id,
             "degraded": degraded,
             "profile_pending": pending,
+            "evidence_status": prepared.get("evidence_status", "UNCERTAIN"),
         }
     except GeneratorExit:
         # 回答已经成功落库后，浏览器可能在等画像抽取时断开；此时不能再把
@@ -312,11 +321,13 @@ def ask(
             question=body.question,
             scope=GLOBAL_VISIBLE,
             focus_kp_ids=_focus_kp_ids(session, user, body.course_uuid, body.kp_id),
+            user_id=int(user.id),
         )
         ctx.trace.emit_sync(
             "retrieval",
             f"检索到 {len(prepared['candidates'])} 条候选，"
-            f"符合依据 {len(prepared['citations'])} 条",
+            f"可引用 {len(prepared['citations'])} 条，"
+            f"证据状态 {prepared.get('evidence_status', 'UNCERTAIN')}",
             step_ms=timer.ms(),
         )
         citations = prepared["citations"]
@@ -339,11 +350,14 @@ def ask(
                 session=session,
                 user_id=int(user.id),
                 agent_run=ctx.run,
+                evidence_status=str(prepared.get("evidence_status") or ""),
             )
         )
         degraded = bool(result.degraded)
         answer = (
-            tutor_agent.degraded_answer(prepared["candidates"])
+            tutor_agent.degraded_answer(
+                prepared["candidates"] if prepared["grounded"] else []
+            )
             if degraded
             else result.text
         )
@@ -363,6 +377,8 @@ def ask(
             "answer": answer,
             "degraded": degraded,
             "citations": citations,
+            "evidence_status": prepared.get("evidence_status", "UNCERTAIN"),
+            "evidence_report": prepared.get("evidence_report"),
             "run_id": ctx.run_id,
             "trace": ctx.trace.events,
             "profile": None,

@@ -59,12 +59,15 @@ def verify_password(plain: str, hashed: str) -> bool:
 def create_access_token(user: User) -> str:
     """签发访问令牌（默认 12 小时）。"""
     now = datetime.now(timezone.utc)
+    # iat 回拨 5 秒：WSL/容器时钟偶发向后跳 1 秒时，PyJWT 会把刚签发的 iat
+    # 判为“尚未生效”而返回 401（已实测导致登录后随机 401）。仅影响 iat，
+    # exp 仍从当前时间起算，不延长令牌有效期。
     payload = {
         "sub": str(user.id),
         "role": user.role,
         # 令牌版本：用户改密后自增，旧令牌随之失效（见 get_current_user）
         "ver": getattr(user, "token_version", 0) or 0,
-        "iat": int(now.timestamp()),
+        "iat": int((now - timedelta(seconds=5)).timestamp()),
         "exp": int((now + timedelta(minutes=settings.access_token_minutes)).timestamp()),
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=ALGORITHM)

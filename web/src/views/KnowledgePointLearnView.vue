@@ -467,7 +467,6 @@ const RESOURCE_TONE: Record<string, string> = {
       <KnowledgeAssetSection
         :resources="teachingResources"
         :experiments="teachingExperiments"
-        :kp-id="knowledgePointId"
         @open="openTeachingResource"
       />
 

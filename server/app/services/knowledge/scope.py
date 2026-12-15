@@ -22,13 +22,14 @@
 ``mm_chunk_knowledge_point`` → ``mm_knowledge_point``（→ ``mm_course``）。
 知识内容本身没有课程字段，所有课程过滤都经由关联表完成。
 
-本模块只做范围描述与"可见 chunk id 集合"的查询，不导入检索服务，
-避免循环引用。
+本模块只做范围描述与"可见 id 集合"的查询（知识点/知识单元/语义片段三路
+召回共用同一口径），不导入检索服务，避免循环引用。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 from typing import Iterable, Optional
 
 from sqlmodel import Session, select
@@ -165,7 +166,7 @@ def scope_point_ids(session: Session, scope: RetrievalScope) -> Optional[set[int
 
 
 def _visibility_conditions(session: Session, scope: RetrievalScope) -> list:
-    """范围可见性的 SQL 条件（``scope_links`` 与 FTS5 EXISTS 共用一套语义）。
+    """范围可见性的 SQL 条件（范围可见集合的唯一口径）。
 
     可见性判定只有一个入口：内容必须已发布且质量已通过；知识点必须已发布；
     关联行的 review_status 是审核流程的记录，不参与检索过滤。
@@ -198,8 +199,8 @@ def _visibility_conditions(session: Session, scope: RetrievalScope) -> list:
 def scope_links(session: Session, scope: RetrievalScope) -> list[tuple[int, int, str, int, str, str]]:
     """范围内可见的关联行：``(chunk_id, kp_id, relation_type, course_id, course_uuid, course_name)``。
 
-    这是"范围 → 内容"的唯一过滤入口：FTS5 候选与向量矩阵都拿它算可见集合，
-    两条召回路径的边界因此完全一致。
+    这是"范围 → 内容"的唯一过滤入口：三路向量召回都拿它算可见集合，
+    各通道边界因此完全一致。
 
     知识点范围（``for_points``）按"种子知识点 + 关联知识点"过滤，**不限制课程**，
     这样跨课程的辅助资料才能真正被召回；课程范围只保留该课程下的关联。
@@ -254,50 +255,45 @@ def chunk_links(
     return rows
 
 
-def scope_exists_sql(
-    session: Session,
-    scope: RetrievalScope,
-    chunk_id_expr: str,
-) -> tuple[str, list]:
-    """返回 ``EXISTS(...)`` SQL 片段与参数，供 FTS5 原始 SQL 做 scope 过滤。
+_visible_cache: dict[str, tuple[frozenset[int], frozenset[int]]] = {}
+_visible_cache_lock = threading.Lock()
+_VISIBLE_CACHE_MAX = 64
 
-    ``chunk_id_expr`` 是内部可信的列表达式（如 ``mm_chunk_fts.rowid``），
-    不接受用户输入。条件与 :func:`scope_links` 完全同源，避免两条路径边界漂移。
-    """
-    base = (
-        "ch.status='published' AND ch.quality_status='approved' "
-        "AND kp.status='published'"
+
+def clear_scope_cache() -> None:
+    """清空范围可见集合缓存（内容/关联/课程状态变化后调用）。"""
+    with _visible_cache_lock:
+        _visible_cache.clear()
+
+
+def _visible_sets(session: Session, scope: RetrievalScope) -> tuple[frozenset[int], frozenset[int]]:
+    """范围内可见的 ``(chunk_ids, point_ids)``；结果按 scope 缓存。"""
+    key = scope.cache_key
+    with _visible_cache_lock:
+        cached = _visible_cache.get(key)
+    if cached is not None:
+        return cached
+    rows = scope_links(session, scope)
+    value = (
+        frozenset(int(row[0]) for row in rows),
+        frozenset(int(row[1]) for row in rows),
     )
-    params: list = []
-    if scope.kind == SCOPE_GLOBAL:
-        base += " AND co.status='published'"
-    elif scope.kind == SCOPE_COURSE:
-        base += " AND kp.course_id=?"
-        params.append(_course_id(session, scope))
-        allowed_points = scope_point_ids(session, scope)
-        if allowed_points is not None:
-            values = sorted(int(point) for point in allowed_points)
-            base += f" AND kp.id IN ({','.join('?' * len(values))})"
-            params.extend(values)
-    else:  # SCOPE_POINT
-        values = sorted(int(point) for point in scope_point_ids(session, scope))
-        base += f" AND kp.id IN ({','.join('?' * len(values))})"
-        params.extend(values)
-        base += " AND (co.status='published' OR co.course_uuid=?)"
-        params.append(scope.course_uuid)
-    sql = (
-        "EXISTS (SELECT 1 FROM mm_chunk_knowledge_point l "
-        "JOIN mm_knowledge_point kp ON kp.id=l.kp_id "
-        "JOIN mm_course co ON co.id=kp.course_id "
-        "JOIN mm_knowledge_chunk ch ON ch.id=l.chunk_id "
-        f"WHERE l.chunk_id={chunk_id_expr} AND {base})"
-    )
-    return sql, params
+    with _visible_cache_lock:
+        if len(_visible_cache) >= _VISIBLE_CACHE_MAX:
+            # 简单逐出最早条目；单进程内 scope 数量有限
+            _visible_cache.pop(next(iter(_visible_cache)), None)
+        _visible_cache[key] = value
+    return value
 
 
 def visible_chunk_ids(session: Session, scope: RetrievalScope) -> Optional[set[int]]:
-    """范围内可见的 chunk id 集合；``None`` 表示全库（已发布课程）。"""
-    return {int(row[0]) for row in scope_links(session, scope)}
+    """范围内可见的 chunk id 集合（已发布内容、已发布知识点、课程边界）。"""
+    return set(_visible_sets(session, scope)[0])
+
+
+def visible_point_ids(session: Session, scope: RetrievalScope) -> set[int]:
+    """范围内可见的知识点 id 集合（与可见 chunk 共用同一份可见性口径）。"""
+    return set(_visible_sets(session, scope)[1])
 
 
 def course_uuids_of_points(
@@ -345,8 +341,9 @@ __all__ = [
     "for_course",
     "for_points",
     "related_point_ids",
-    "scope_exists_sql",
+    "clear_scope_cache",
     "scope_links",
     "scope_point_ids",
     "visible_chunk_ids",
+    "visible_point_ids",
 ]

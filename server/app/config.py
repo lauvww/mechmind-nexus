@@ -127,7 +127,6 @@ class Settings(BaseSettings):
     llm_model_fast: str = ""
     llm_model_standard: str = ""
     llm_model_pro: str = ""
-    llm_embedding_model: str = ""
     # 推理模型的思考强度（如 deepseek-v4.1-flash 的 reasoning_effort）。
     # 留空表示不发送该参数；只有上游模型明确支持时才设置，否则可能 400。
     llm_reasoning_effort: str = ""
@@ -135,23 +134,55 @@ class Settings(BaseSettings):
     # 默认 False：出站 LLM 请求直连；企业代理环境可设为 True 并安装 httpx[socks]。
     llm_trust_env_proxy: bool = False
 
-    # ---------- 本地向量检索 ----------
+    # ---------- 本地 Granite 向量编码 ----------
     # 模型目录（相对 server/ 解析；默认指向项目根 models/ 下的 granite 模型）。
     embedding_model_dir: str = "../models/granite-embedding-97m-multilingual-r2"
-    # 关掉后检索完全退回 BM25（模型缺失时也会自动降级，这里用于运维显式禁用）。
-    embedding_enabled: bool = True
-    # ONNX 推理线程数。**服务进程默认 1**：实测（quint8 97M、batch=1）8 线程时
-    # 单条查询 93 ms 且空闲时 8 个线程自旋，白烧 0.24 核；1 线程 57 ms、空闲 CPU≈0。
-    # 服务进程一次只编码一条查询，多线程没有并行收益。
-    # 批量建索引是另一个进程（scripts/ops/cli.py index-build），那边用 --threads
-    # 单独给到 8（实测 200 条约 8.2 条/秒 vs 1 线程 4.4 条/秒），互不影响。
+    # ONNX 推理线程数。服务进程默认 1（单条查询编码约 20ms，多线程无收益且自旋烧 CPU）；
+    # 批量建索引是独立进程（scripts/ops/cli.py index-build），用 --threads 单独调高。
     embedding_threads: int = 1
-    # 编码批大小。**必须是 1**：这份 quint8 ONNX 用的是逐张量动态量化，
-    # 同一文本只要和别的文本同处一个批（哪怕都是等长、无 padding），
-    # CLS 向量就会变——实测同一块向量余弦 0.94~0.99，30 条查询的 top-10
-    # 重合率最低 50%、均值 84%，等于查询向量和库内向量不在同一空间。
-    # batch=1 反而更快（30 块/秒 vs 补齐 batch=16 的 5 块/秒），全库约 16 分钟。
+    # 编码批大小。**保持 1**：这份 quint8 ONNX 是逐张量动态量化，同批文本会互相影响
+    # CLS 向量（详见 services/knowledge/embedding.py）。三粒度索引与查询共用同一配置。
     embedding_batch_size: int = 1
+
+    # ---------- 多粒度语义检索 ----------
+    retrieval_kp_top_k: int = 5
+    retrieval_unit_top_k: int = 20
+    retrieval_segment_top_k: int = 30
+    retrieval_fused_pool: int = 30
+    retrieval_final_top_k: int = 5
+    # 加权 RRF（按通道排名融合，不直接相加不同分布的原始余弦）
+    retrieval_rrf_k: int = 60
+    retrieval_kp_weight: float = 0.25
+    retrieval_unit_weight: float = 0.60
+    retrieval_segment_weight: float = 1.00
+    # 同一父内容多个片段：最佳片段计主分，额外片段只给极小的封顶加分，避免重复片段刷排名
+    retrieval_multi_segment_bonus: float = 0.03
+    retrieval_multi_segment_cap: float = 0.09
+    retrieval_max_segments_per_parent: int = 3
+
+    # ---------- 本地 Cross-Encoder 精排 ----------
+    reranker_enabled: bool = True
+    reranker_model_dir: str = "../models/reranker-mmarco-mMiniLMv2-L12-H384"
+    reranker_model_file: str = "model_quint8_avx2.onnx"
+    reranker_tokenizer_file: str = "tokenizer.json"
+    reranker_max_length: int = 512
+    reranker_batch_size: int = 4
+    reranker_top_n: int = 20
+    reranker_threads: int = 1
+    # 模型推理并发上限（内存有限：同一时刻只做一批）
+    reranker_concurrency: int = 1
+    reranker_timeout_seconds: float = 30.0
+
+    # ---------- Evidence Engine（语义证据评估可按需调用 LLM） ----------
+    evidence_llm_enabled: bool = True
+    evidence_llm_timeout_seconds: float = 12.0
+    # 资源生成默认走确定性证据整理（不额外调用 LLM 判证据），仍标记 UNCERTAIN/不声称 SUFFICIENT
+    resource_evidence_llm_enabled: bool = False
+    # 无 LLM 审核时，学习助手/资源生成是否把检索结果作为有限资料使用的语义相关地板。
+    # 只控制"是否注入资料"，不把 Evidence 状态改成 SUFFICIENT。
+    # 精排可用时用 rerank logit 门槛；精排关闭时退回最佳通道余弦门槛。
+    evidence_usable_min_score: float = 0.55
+    evidence_usable_min_rerank_logit: float = 0.0
 
     @model_validator(mode="after")
     def _resolve_secrets(self) -> "Settings":

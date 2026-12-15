@@ -40,7 +40,6 @@ def _make_asset(client: TestClient, headers: dict, course, point) -> dict:
         f"{API}/assets3d",
         json={
             "course_uuid": course.course_uuid,
-            "kp_id": point.id,
             "name": CRANK_SLIDER_NAME,
             "glb_path": "",
             "manifest": build_crank_slider_manifest(),
@@ -232,7 +231,6 @@ def test_experiment_config_rejects_unsupported_constraints_and_bad_geometry(
     bad_manifest["kinematics"]["constraints"].append({"type": "magic_link", "body": "slider"})
     row = Asset3D(
         course_uuid=course.course_uuid,
-        kp_id=point.id,
         owner_id=teacher.id,
         name="坏约束模型",
         glb_path="",
@@ -563,7 +561,6 @@ def test_unsupported_motion_binding_on_motion_asset_rejected(
     }
     asset_row = Asset3D(
         course_uuid=course.course_uuid,
-        kp_id=point.id,
         owner_id=teacher.id,
         name="测试齿轮",
         glb_path="media_fake",

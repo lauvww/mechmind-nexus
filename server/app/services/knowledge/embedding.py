@@ -1,25 +1,13 @@
-"""机理智枢：本地向量编码器（granite-embedding-97m-multilingual-r2）。
+"""机理智枢：本地 Granite 向量编码器（Knowledge Engine 2.0 唯一编码入口）。
 
-为什么是本地 ONNX 而不是远程 API：
-- 远程 embedding 需要一个可用的 LLM 供应商（``mm_llm_provider`` 现在为空，
-  等于从未真正启用），而检索的每条查询都要编码，不能用"配了才有"的路径；
-- 本地模型可离线、零边际成本、不把学生的提问发到第三方。
+模型固定为 ``ibm-granite/granite-embedding-97m-multilingual-r2``（Apache-2.0）：
+- ModernBERT 12 层，隐藏维 384，CLS pooling（``out[:, 0, :]``），L2 归一化；
+- 512 token 截断；同一 token 长度分桶、批内不 padding；生产批大小保持 1
+  （quint8 逐张量动态量化对批内其它激活敏感，详见 :meth:`LocalEmbedder.encode`）。
 
-模型事实（来自模型仓库，已在本机核对）：
-- ModernBERT 12 层，隐藏维 384，1_Pooling 明确 ``pooling_mode_cls_token: true``
-  → **必须取 ``out[:, 0, :]`` 做 CLS pooling**，不是 mean pooling；
-- 1,536 B/块的 float32 向量，L2 归一化后余弦相似度等价于点积。
-
-本机实测的性能与内存（容器 1.5GB 上限）：
-- 单条查询编码约 19 ms（p50）；模型载入后 RSS 约 420 MB，峰值 496 MB；
-- 全库 21,523 块建索引由独立进程执行；
-- 线程数与批大小都从配置读，服务进程默认 1 / 1（批大小为什么必须是 1，
-  见 :meth:`LocalEmbedder.encode` 的说明）；提高线程数或批大小会显著抬高
-  峰值，容器内有 OOM 风险。
-
-线程安全：ONNX Runtime 的 InferenceSession 本身允许并发 Run，但本项目
-容器内存有限，并发会让峰值翻倍，因此编码调用用一把锁串行化；uvicorn 单进程，
-检索是请求-响应式，串行化的代价（每查询约 19 ms）远小于 OOM 的代价。
+知识点级、知识单元级、语义片段级三套索引以及查询编码都调用同一个
+:class:`LocalEmbedder` 与同一份编码配置（:data:`ENCODING_CONFIG_VERSION`），
+不引入第二套 Embedding 模型，不更换权重/Tokenizer/Pooling/维度/归一化策略。
 """
 
 from __future__ import annotations
@@ -36,9 +24,13 @@ logger = logging.getLogger(__name__)
 
 # 模型标识：换模型后旧向量必须重建，写入 mm_chunk_vector.model 供校验
 MODEL_NAME = "ibm-granite/granite-embedding-97m-multilingual-r2"
+# 模型版本（权重/导出批次标识）；与 MODEL_NAME 一起写入每条向量行
+MODEL_VERSION = "r2"
 EMBEDDING_DIM = 384
-# 常规分块控制在 ~1,800 字符；超长表格已按行拆分，少数单行大表仍可能
-# 超过 512 token，超出部分不参与向量（FTS5 仍覆盖全文）。查询同样截断到 512。
+# 编码配置版本：文本整形 + tokenizer 截断 + no_padding + 长度分桶 + CLS + L2。
+# 任何会改变编码文本或前向配置的修改都必须同时提升这个版本并重建全部索引。
+ENCODING_CONFIG_VERSION = "granite-r2-cls384-l2-v1"
+# 模型最大输入 512 token：超长文本在分词阶段截断，查询同样截断到 512。
 MAX_TOKENS = 512
 # 模型自带的特殊 token（tokenizer.json 的 post_processor 自动加 BOS/EOS）
 # 注意：**不要**用这个 pad_id 手工补齐 batch——这份 quint8 导出的 attention_mask
@@ -48,8 +40,8 @@ MAX_TOKENS = 512
 class EmbeddingUnavailable(RuntimeError):
     """本地模型不可用（文件缺失、依赖缺失、加载失败）。
 
-    调用方（检索）捕获后必须**明确降级到 BM25** 并打日志，
-    不能悄悄返回空向量让语义检索形同虚设。
+    语义检索是唯一召回通道，没有关键词降级路径：调用方捕获后记录明确原因，
+    返回空候选项，由 Evidence Engine 返回 UNCERTAIN（不得默认充分）。
     """
 
 
@@ -113,7 +105,7 @@ class LocalEmbedder:
             except Exception as exc:  # noqa: BLE001 - 任何加载失败都要变成可判定的降级
                 # 缓存错误信息：避免每个请求都重试一次 93MB 的模型加载
                 self._load_error = f"本地向量模型加载失败：{exc}"
-                logger.warning("%s（检索将退回 BM25）", self._load_error)
+                logger.warning("%s（语义检索不可用，返回空结果）", self._load_error)
                 raise EmbeddingUnavailable(self._load_error) from exc
 
     def _load(self) -> None:
@@ -287,6 +279,8 @@ def text_signature(text: str) -> str:
 
 __all__ = [
     "EMBEDDING_DIM",
+    "ENCODING_CONFIG_VERSION",
+    "MODEL_VERSION",
     "LocalEmbedder",
     "MAX_TOKENS",
     "MODEL_NAME",

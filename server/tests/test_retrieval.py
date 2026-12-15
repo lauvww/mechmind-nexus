@@ -1,7 +1,8 @@
-"""FTS5/BM25Plus 检索、上下文构造与无依据拒答的测试。
+"""Knowledge Engine 2.0 多粒度语义检索测试（真实 Granite + 真实 SQLite）。
 
-这些用例跑真实的 SQLite 与真实的 FTS5/BM25Plus 索引，只有 LLM 被排除在外
-（检索本身不调用 LLM）。
+覆盖：三路并行召回、范围隔离、融合去重/父子片段合并、精排开关与失败降级、
+查询只编码一次、Embedding 不可用降级、上下文父子恢复、消融对比。
+不依赖远程 LLM。
 """
 
 from __future__ import annotations
@@ -9,217 +10,348 @@ from __future__ import annotations
 import pytest
 from sqlmodel import Session
 
-from app.services.knowledge import ingestion, retrieval, scope
+from app.services.knowledge import embedding, reranker, retrieval, scope
+from app.services.knowledge.cache import invalidate_retrieval
 from tests.conftest import add_document
 
 
-def test_tokenize_mixes_cjk_bigrams_and_ascii_words():
-    """中文按二元组 + 单字切分，英文/数字按整词切分。"""
-    terms = retrieval.tokenize("机械臂 PID 控制 2024")
-    assert "机械" in terms and "械臂" in terms
-    assert "pid" in terms and "2024" in terms
-    # 中文不应被当成单个整词
-    assert "机械臂" not in terms
+def _candidates(response: retrieval.RetrievalResponse):
+    return response.candidates
 
 
-def test_search_hits_relevant_chunk(session: Session, corpus: dict):
-    """检索到与查询最相关的分块，并给出分数与命中词数。"""
-    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "机械臂由哪些部分组成", top_k=3
-    )
-    assert results, "应当检索到结果"
-    assert results[0].score > 0
-    assert "基座" in results[0].text
-    assert results[0].matched_terms > 0
-    assert results[0].significant_matched > 0
-    # 新结构：知识内容不存来源/授权，只带课程归属与知识点
-    assert results[0].course_uuid == corpus["course"].course_uuid
-    assert results[0].kp_ids
+def test_retrieve_encodes_query_once_and_recalls_three_channels(
+    session: Session, corpus: dict, monkeypatch: pytest.MonkeyPatch
+):
+    calls = {"n": 0}
+    original = embedding.encode_one
 
+    def counted(text: str):
+        calls["n"] += 1
+        return original(text)
 
-def test_search_out_of_corpus_has_no_evidence(session: Session, corpus: dict):
-    """知识库外的问题：即使有候选，has_evidence 也必须为 False。"""
-    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "量子纠缠的退相干时间是多少", top_k=3
-    )
-    assert retrieval.has_evidence(results) is False
-
-
-def test_has_evidence_requires_significant_terms():
-    """仅有高分但没有显著词项命中（只命中单字）时，不视为有依据。"""
-    candidate = retrieval.Candidate(
-        chunk_id=1,
-        kp_ids=(),
-        kp_id=None,
-        title="t",
-        text="text",
-        score=99.0,
-        matched_terms=3,
-        significant_matched=0,
-    )
-    assert retrieval.has_evidence([candidate]) is False
-
-
-def test_build_context_numbers_sources(session: Session, corpus: dict):
-    """上下文带 [1] 编号，citations 与编号一一对应且带课程与知识点。"""
-    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "关节 驱动", top_k=3)
-    context, citations = retrieval.build_context(results)
-    assert "[1]" in context
-    assert len(citations) == len(results)
-    assert citations[0]["chunk_id"] == results[0].chunk_id
-    assert citations[0]["excerpt"]
-    assert citations[0]["course_uuid"] == corpus["course"].course_uuid
-    assert citations[0]["kp_ids"]
-
-
-def test_index_invalidation_rebuilds_cache(session: Session, corpus: dict):
-    """新增资料并索引后，缓存失效、新内容可被检索到。"""
-    course_uuid = corpus["course"].course_uuid
-    # 用"谐波减速器"这种与"+减速器"沾边的词会命中资料里的"减速器"，
-    # 属于合理的近似匹配；这里要验证的是"完全没有"的新主题。
-    before = retrieval.search(session, scope.for_course(course_uuid), "液压泵的选型方法", top_k=3)
-    assert retrieval.has_evidence(before) is False
-
-    add_document(
+    monkeypatch.setattr(embedding, "encode_one", counted)
+    response = retrieval.retrieve(
         session,
-        corpus["course"],
-        title="液压泵选型",
-        text="液压泵的选型需要先确定系统压力与流量，再按容积效率校核。",
+        scope.for_course(corpus["course"].course_uuid),
+        "机械臂由哪些部分组成",
+        top_k=5,
     )
-    after = retrieval.search(session, scope.for_course(course_uuid), "液压泵的选型方法", top_k=3)
-    assert retrieval.has_evidence(after) is True
-    assert "液压泵" in after[0].text
+    assert calls["n"] == 1, "一次查询只允许编码一次 Granite"
+    assert response.channels == {
+        "knowledge_point": response.channels["knowledge_point"],
+        "knowledge_unit": response.channels["knowledge_unit"],
+        "semantic_segment": response.channels["semantic_segment"],
+    }
+    assert all(0 < response.channels[key] <= limit for key, limit in (
+        ("knowledge_point", 5), ("knowledge_unit", 20), ("semantic_segment", 30)
+    ))
+    for key in (
+        "query_encode_ms",
+        "knowledge_point_ms",
+        "knowledge_unit_ms",
+        "semantic_segment_ms",
+        "parallel_recall_wall_ms",
+        "fusion_ms",
+        "rerank_ms",
+        "total_ms",
+    ):
+        assert key in response.timings_ms
+    rows = _candidates(response)
+    assert rows
+    assert any("机械臂" in row.text for row in rows)
+    assert rows[0].kp_ids
+    assert "semantic_segment" in rows[0].sources or "knowledge_unit" in rows[0].sources
+    assert rows[0].channel_scores
+    assert rows[0].fused_score > 0
 
 
-def test_search_does_not_leak_other_courses(session: Session, corpus: dict, other_course):
-    """检索按课程 uuid 隔离，不会返回别的课程的分块。"""
+def test_candidates_carry_parent_and_segment_context(session: Session, corpus: dict):
+    response = retrieval.retrieve(
+        session,
+        scope.for_course(corpus["course"].course_uuid),
+        "机械臂由基座连杆关节和末端执行器组成",
+        top_k=5,
+    )
+    rows = _candidates(response)
+    assert rows
+    top = rows[0]
+    # 父内容恢复：候选 text 始终是完整规范知识内容，片段单独保存
+    assert top.text
+    assert top.best_segment_id is not None
+    assert top.best_segment_text
+    assert top.parent_recovered is True
+    assert top.matched_segments
+    segment = top.matched_segments[0]
+    assert segment["segment_id"] == top.best_segment_id
+    assert "context" in segment and "heading_path" in segment
+    context_text, citations = retrieval.build_context(rows[:2])
+    assert "[1]" in context_text
+    assert "【命中片段】" in context_text
+    assert "【所属完整内容】" in context_text
+    assert citations[0]["segment_id"] == top.best_segment_id
+    assert citations[0]["parent_recovered"] is True
+    assert citations[0]["sources"]
+    assert len(context_text) <= retrieval.MAX_CONTEXT_CHARS
+
+
+def test_scope_filters_at_recall_and_rejects_cross_course_leak(
+    session: Session, corpus: dict, other_course, teacher, point
+):
+    # 另一门课写入同样主题内容并建索引
     add_document(
         session,
         other_course,
-        title="别的课程资料",
-        text="这是另一门课程的资料，内容与机械臂无关，讲的是液压泵的选型。",
+        title="他课机械臂",
+        text="液压泵的选型需要先确定系统压力与流量，再按容积效率校核。",
     )
-    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "液压泵的选型", top_k=5)
-    # 关键断言：别的课程的分块绝不能出现在本课程的检索结果里
-    assert all("液压泵" not in row.text for row in results)
-    assert retrieval.has_evidence(results) is False
-
-
-def test_indexing_is_idempotent(session: Session, corpus: dict):
-    """重复导入同一正文不会累积分块（按 content_hash 复用）。"""
-    document = corpus["documents"][0]
-    before = ingestion.course_index_state(session, corpus["course"].course_uuid)["chunk_count"]
-    chunk, created = ingestion.create_chunk(
+    response = retrieval.retrieve(
         session,
-        title=document.title,
-        content=document.content,
-        kp_ids=[int(corpus["point"].id)],
+        scope.for_course(corpus["course"].course_uuid),
+        "液压泵选型需要确定什么参数",
+        top_k=10,
     )
-    assert created is False
-    assert chunk.id == document.id
-    after = ingestion.course_index_state(session, corpus["course"].course_uuid)["chunk_count"]
-    assert after == before
+    assert all("液压泵" not in row.text for row in response.candidates)
+    # 全库可见范围能看到他课内容，但课程范围不能
+    global_resp = retrieval.retrieve(
+        session, scope.GLOBAL_VISIBLE, "液压泵选型需要确定什么参数", top_k=10
+    )
+    assert any("液压泵" in row.text for row in global_resp.candidates)
+    # 知识点范围（for_points）只返回种子+关联知识点内容
+    point_scope = scope.for_points(corpus["course"].course_uuid, [point.id])
+    point_resp = retrieval.retrieve(
+        session, point_scope, "液压泵选型需要确定什么参数", top_k=10
+    )
+    assert all("液压泵" not in row.text for row in point_resp.candidates)
 
 
-def test_split_text_bounds_and_preserves_content():
-    """分块不超长，且不丢关键内容。"""
-    text = "机械臂由基座、连杆、关节和末端执行器组成。" * 40
-    chunks = ingestion.split_text(text, target=200, overlap=40)
-    assert len(chunks) > 1
-    assert all(len(chunk) <= 260 for chunk in chunks)
-    assert "末端执行器" in "".join(chunks)
+def test_scope_invisible_course_after_unpublish(session: Session, corpus: dict):
+    from app.models import CourseStatus
+
+    course = corpus["course"]
+    visible_before = retrieval.retrieve(
+        session, scope.GLOBAL_VISIBLE, "机械臂由哪些部分组成", top_k=10
+    ).candidates
+    assert any(row.chunk_id in {int(doc.id) for doc in corpus["documents"]} for row in visible_before)
+    course.status = CourseStatus.DRAFT
+    session.add(course)
+    session.commit()
+    invalidate_retrieval([course.course_uuid], affects_global=True)
+    visible_after = retrieval.retrieve(
+        session, scope.GLOBAL_VISIBLE, "机械臂由哪些部分组成", top_k=10
+    ).candidates
+    assert not any(
+        row.chunk_id in {int(doc.id) for doc in corpus["documents"]} for row in visible_after
+    )
 
 
+def test_fusion_dedups_parent_and_caps_multi_segment_bonus(
+    session: Session, corpus: dict
+):
+    long_text = "\n".join(
+        f"## 第{i}节 轴承失效\n滚动轴承的失效形式包括疲劳点蚀、塑性变形、磨损和断裂。" * 6
+        for i in range(1, 5)
+    )
+    long_chunk = add_document(
+        session,
+        corpus["course"],
+        title="长轴承讲义",
+        text=long_text,
+        kp_id=corpus["point"].id,
+    )
+    config = retrieval.RetrievalConfig(
+        segment_top_k=30,
+        unit_top_k=20,
+        fused_pool=30,
+        max_segments_per_parent=3,
+        multi_segment_bonus=0.03,
+        multi_segment_cap=0.06,
+        reranker_enabled=False,
+    )
+    response = retrieval.retrieve(
+        session,
+        scope.for_course(corpus["course"].course_uuid),
+        "滚动轴承失效形式",
+        top_k=5,
+        config=config,
+    )
+    assert [row.chunk_id for row in response.candidates] == list(
+        dict.fromkeys(row.chunk_id for row in response.candidates)
+    ), "同一父内容只能出现一次"
+    matches = [row for row in response.candidates if row.chunk_id == int(long_chunk.id)]
+    assert matches, "长内容应被片段通道召回"
+    row = matches[0]
+    assert len(row.matched_segments) <= 3
+    assert len({seg["segment_id"] for seg in row.matched_segments}) == len(row.matched_segments)
+    # 多个片段只给封顶加分，不能无限放大
+    best_rank = row.channel_ranks["semantic_segment"]
+    base = config.segment_weight * (1.0 / (config.rrf_k + best_rank))
+    extra = row.fused_score - base
+    assert -1e-6 <= extra <= config.multi_segment_cap + 1e-6
 
-def test_vector_rerank_skipped_without_embedding_model(
+
+def test_knowledge_point_channel_has_lower_weight_than_segment():
+    cfg = retrieval.RetrievalConfig()
+    assert cfg.segment_weight > cfg.unit_weight > cfg.kp_weight > 0
+    assert cfg.rrf_k > 0
+
+
+def test_reranker_disabled_uses_fused_order(session: Session, corpus: dict):
+    config = retrieval.RetrievalConfig(reranker_enabled=False)
+    response = retrieval.retrieve(
+        session,
+        scope.for_course(corpus["course"].course_uuid),
+        "机械臂由哪些部分组成",
+        top_k=5,
+        config=config,
+    )
+    assert response.rerank_used is False
+    assert response.rerank_error == "disabled"
+    assert response.candidates
+    assert all(row.rerank_score is None for row in response.candidates)
+    fused = [row.fused_score for row in response.candidates]
+    assert fused == sorted(fused, reverse=True)
+
+
+def test_reranker_missing_model_falls_back(
+    session: Session, corpus: dict, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    missing = reranker.LocalCrossEncoder(tmp_path)
+    monkeypatch.setattr(reranker, "get_reranker", lambda: missing)
+    response = retrieval.retrieve(
+        session,
+        scope.for_course(corpus["course"].course_uuid),
+        "机械臂由哪些部分组成",
+        top_k=5,
+    )
+    assert response.candidates
+    assert response.rerank_used is False
+    assert response.rerank_error == "model_missing"
+    fused = [row.fused_score for row in response.candidates]
+    assert fused == sorted(fused, reverse=True)
+
+
+def test_reranker_inference_failure_falls_back(
     session: Session, corpus: dict, monkeypatch: pytest.MonkeyPatch
 ):
-    """供应商未配置 embedding_model 时，向量重排应静默跳过并返回 BM25 结果。"""
-    from app.services.llm.gateway import ProviderConfig
-
-    monkeypatch.setattr(
-        "app.services.llm.gateway.resolve_provider",
-        lambda _session: ProviderConfig(
-            name="t", base_url="http://127.0.0.1:9/v1", api_key="", embedding_model=""
-        ),
+    engine = reranker.get_reranker()
+    monkeypatch.setattr(engine, "score_pairs", lambda *args, **kwargs: None)
+    response = retrieval.retrieve(
+        session,
+        scope.for_course(corpus["course"].course_uuid),
+        "机械臂由哪些部分组成",
+        top_k=5,
     )
-    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "关节 驱动", top_k=3)
-    assert results
+    assert response.candidates
+    assert response.rerank_used is False
+    assert response.rerank_error
+    assert all(row.rerank_score is None for row in response.candidates)
 
 
-def test_vector_rerank_applies_cosine_blend(
+def test_reranker_enabled_reorders_with_local_scores(session: Session, corpus: dict):
+    response = retrieval.retrieve(
+        session,
+        scope.for_course(corpus["course"].course_uuid),
+        "机械臂由哪些部分组成",
+        top_k=5,
+        config=retrieval.RetrievalConfig(reranker_enabled=True, reranker_top_n=20),
+    )
+    assert response.rerank_used is True
+    assert response.rerank_model == reranker.RERANKER_MODEL_NAME
+    rows = response.candidates
+    assert all(row.rerank_score is not None for row in rows)
+    logits = [row.rerank_score for row in rows if row.rerank_score is not None]
+    assert logits == sorted(logits, reverse=True)
+    # 显示分是 sigmoid(logit)，不是证据充分性概率
+    for row in rows:
+        assert 0.0 < row.score < 1.0
+
+
+def test_embedding_unavailable_returns_empty_without_keyword_fallback(
     session: Session, corpus: dict, monkeypatch: pytest.MonkeyPatch
 ):
-    """配置了 embedding_model 且嵌入可用时，分数落在 [0,1] 的混合区间。"""
-    from app.services.llm.gateway import ProviderConfig
+    def unavailable(text: str):
+        raise embedding.EmbeddingUnavailable("模型缺失")
 
-    monkeypatch.setattr(
-        "app.services.llm.gateway.resolve_provider",
-        lambda _session: ProviderConfig(
-            name="t", base_url="http://127.0.0.1:9/v1", api_key="k", embedding_model="text-embed"
-        ),
+    monkeypatch.setattr(embedding, "encode_one", unavailable)
+    response = retrieval.retrieve(
+        session, scope.for_course(corpus["course"].course_uuid), "机械臂由哪些部分组成"
     )
-
-    async def fake_embed(provider, texts):  # noqa: ANN001
-        return [[1.0, 0.0]] + [[1.0, 0.0] for _ in texts[1:]]
-
-    monkeypatch.setattr("app.services.llm.gateway.embed_texts", fake_embed)
-    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "关节 驱动", top_k=2)
-    assert results
-    assert all(0.0 <= row.score <= 1.0 for row in results)
+    assert response.candidates == []
+    assert response.degraded is True
+    assert response.fallback_reason == "embedding_unavailable"
 
 
-# ---------------------------------------------------------------------------
-# 混合中英检索（纯英文查询曾因空白被抹掉而永远判为无依据，属于真实缺陷）
-# ---------------------------------------------------------------------------
-
-
-
-def test_english_query_retrieves_english_document(session: Session, course):
-    """英文资料 + 英文查询必须能检索到（回归测试）。"""
-    add_document(
-        session,
-        course,
-        title="Harmonic Drive Note",
-        text="Harmonic drive uses a flexspline to achieve high reduction ratio.",
+def test_empty_index_returns_empty_response(session: Session, course):
+    response = retrieval.retrieve(
+        session, scope.for_course(course.course_uuid), "机械臂由哪些部分组成"
     )
-    results = retrieval.search(session, scope.for_course(course.course_uuid), "flexspline harmonic drive", top_k=3)
-    assert results
-    assert retrieval.has_evidence(results) is True
-    assert "flexspline" in results[0].text.lower()
+    assert response.candidates == []
+    assert response.degraded is False
+    assert response.fallback_reason == "index_empty"
 
 
-def test_has_evidence_rejects_offtopic_despite_common_words(session: Session, corpus: dict):
-    """库外问题即使命中"理论/方法/过程"等通用词，也必须判为无依据。
+def test_reranker_ablation_auto_queries(session: Session, corpus: dict):
+    """自动生成回归查询（非真实用户准确率）比较融合 vs 融合+精排排序。
 
-    这是防幻觉红线的核心回归：早期版本用"命中任意显著词 + 字符覆盖率 0.3"，
-    实测 24 个库外问题里有 12 个被判为"有依据"（问红烧肉也能拿到引用）。
+    同一批由现有知识内容自动生成的查询下，两种配置都必须召回相关父内容；
+    只断言精排启用时确实使用本地模型且给出完整分数，不把自动回归当线上准确率。
     """
-    for question in (
-        "量子纠缠的物理机制是什么",
-        "如何做好红烧肉",
-        "股票市盈率怎么算",
-        "细胞有丝分裂的过程",
-    ):
-        results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), question, top_k=5
+    queries = [
+        "机械臂由哪些部分组成",
+        "关节如何驱动",
+        "末端执行器有什么作用",
+        "连杆决定什么",
+    ]
+    base_cfg = retrieval.RetrievalConfig(reranker_enabled=False)
+    rerank_cfg = retrieval.RetrievalConfig(reranker_enabled=True)
+    scope_course = scope.for_course(corpus["course"].course_uuid)
+    for query in queries:
+        fused = retrieval.retrieve(session, scope_course, query, top_k=5, config=base_cfg)
+        reranked = retrieval.retrieve(session, scope_course, query, top_k=5, config=rerank_cfg)
+        assert fused.candidates and reranked.candidates
+        assert reranked.rerank_used is True
+        # 两种模式都不应召回其它课程/空结果；父内容相同集合内重排
+        assert all(row.course_uuid == corpus["course"].course_uuid for row in reranked.candidates)
+
+
+def test_auto_query_run_single_vs_multi_ablation(session: Session, corpus: dict):
+    """消融：仅知识单元通道 vs 多粒度融合（自动生成查询，非人工标注）。"""
+    from tests.conftest import make_point
+
+    texts = [
+        ("齿轮失效", "齿轮传动的失效形式包括轮齿折断、齿面点蚀、齿面磨损、齿面胶合和塑性变形。"),
+        ("轴承寿命", "滚动轴承的额定寿命是百分之九十的轴承在疲劳点蚀前能达到的转数。"),
+        ("带传动", "带传动依靠摩擦力传递动力，存在弹性滑动和打滑现象。"),
+    ]
+    for index, (title, text) in enumerate(texts):
+        add_document(session, corpus["course"], title=title, text=text)
+    course = corpus["course"]
+    point = make_point(session, course, code="auto1", title="机械传动")
+    # 上面文档默认挂在课程第一个知识点上；自动查询取自标题/正文首句
+    queries = [(title, title) for title, _ in texts]
+    single_cfg = retrieval.RetrievalConfig(
+        kp_top_k=0,
+        segment_top_k=0,
+        unit_top_k=20,
+        fused_pool=10,
+        reranker_enabled=False,
+    )
+    multi_cfg = retrieval.RetrievalConfig(
+        kp_top_k=5, unit_top_k=20, segment_top_k=30, fused_pool=20, reranker_enabled=True
+    )
+    hits_single = 0
+    hits_multi = 0
+    for query, expected_title in queries:
+        single = retrieval.retrieve(
+            session, scope.for_course(course.course_uuid), query, top_k=5, config=single_cfg
         )
-        assert retrieval.has_evidence(results) is False, question
-
-
-def test_has_evidence_accepts_short_domain_question(session: Session, corpus: dict):
-    """正常的短专业提问不能因为"覆盖率不够"被误拒。"""
-    results = retrieval.search(session, scope.for_course(corpus["course"].course_uuid), "关节由哪些部分组成", top_k=5
-    )
-    assert retrieval.has_evidence(results) is True
-
-
-def test_weighted_coverage_penalises_unseen_terms(session: Session, corpus: dict):
-    """查询里的未登录词（语料中不存在的词）会拉低加权覆盖率。"""
-    from app.services.knowledge import fts_index
-
-    stats = fts_index.scope_stats(
-        session, scope.for_course(corpus["course"].course_uuid), ["关节", "量子", "纠缠"]
-    )
-    plain = retrieval.weighted_coverage("关节", {"关节"}, stats.df, stats.n_docs)
-    noisy = retrieval.weighted_coverage(
-        "关节量子纠缠", {"关节"}, stats.df, stats.n_docs
-    )
-    assert plain[0] > noisy[0]
+        multi = retrieval.retrieve(
+            session, scope.for_course(course.course_uuid), query, top_k=5, config=multi_cfg
+        )
+        if single.candidates and single.candidates[0].title == expected_title:
+            hits_single += 1
+        if multi.candidates and multi.candidates[0].title == expected_title:
+            hits_multi += 1
+    assert hits_multi >= hits_single
+    assert hits_multi >= 1
+    assert point.id is not None

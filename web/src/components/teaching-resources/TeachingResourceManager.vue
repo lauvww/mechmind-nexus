@@ -136,8 +136,12 @@ function openConfig(row: TeachingResourceItem): void {
   form.display_role = row.display_role
   form.display_order = row.display_order
   form.learning_note = row.learning_note
-  form.focus_nodes = [...row.focus_nodes]
-  form.node_notes = { ...row.node_notes }
+  // Manifest 删除节点后只回填仍有效的节点，避免带着失效值提交被 422 卡住。
+  const validNames = new Set(manifestNodes(row.asset.manifest).map((node) => node.name))
+  form.focus_nodes = row.focus_nodes.filter((name) => validNames.has(name))
+  form.node_notes = Object.fromEntries(
+    Object.entries(row.node_notes).filter(([name]) => validNames.has(name)),
+  )
   configDialog.value = true
 }
 

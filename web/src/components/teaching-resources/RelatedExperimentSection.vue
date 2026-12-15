@@ -8,7 +8,6 @@ import type { TeachingExperimentItem } from '@/api/types'
 
 const props = defineProps<{
   experiments?: TeachingExperimentItem[]
-  kpId?: number
 }>()
 
 const router = useRouter()
@@ -20,7 +19,7 @@ const TYPE_LABEL: Record<string, string> = {
 }
 
 function openExperiment(row: TeachingExperimentItem): void {
-  void props.kpId
+  void props.experiments
   router.push({ name: 'experiment-run', params: { id: String(row.id) } })
 }
 </script>

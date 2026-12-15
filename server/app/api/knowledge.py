@@ -42,7 +42,8 @@ from app.models import (
     UserRole,
 )
 from app.models.user import utcnow
-from app.services.knowledge import fts_index, ingestion, retrieval, scope
+from app.config import settings
+from app.services.knowledge import evidence, ingestion, retrieval, scope, vector_index
 from app.services.knowledge.cache import invalidate_retrieval
 
 logger = logging.getLogger(__name__)
@@ -149,37 +150,34 @@ def index_status(
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
     state = ingestion.course_index_state(session, course.course_uuid)
-    state["bm25_index"] = _index_brief(session, "bm25")
-    state["embedding_index"] = _index_brief(session, "embedding")
+    state["knowledge_point_index"] = _index_brief(session, "knowledge_point")
+    state["knowledge_unit_index"] = _index_brief(session, "knowledge_unit")
+    state["semantic_segment_index"] = _index_brief(session, "semantic_segment")
+    state["knowledge_engine"] = vector_index.index_state(session)
     return state
 
 
 def _index_brief(session: Session, index_type: str) -> Optional[dict]:
-    if index_type == "bm25":
-        # 词法索引已持久化到 SQLite FTS5：这里直接报实际条数，不再假装
-        # “进程内索引没有一次构建”。缺失条数即尚未回填/同步的内容。
-        state = fts_index.status(session)
-        total = state["chunk_count"]
-        # search 行存在不等于 FTS 倒排可用：FTS 为空时 built_count 必须是 0。
-        built = min(state["search_count"], state["fts_count"])
-        return {
-            "id": None,
-            "model_name": "fts5",
-            "model_version": "unicode61",
-            "corpus_revision": f"chunks-{total}",
-            "total_count": total,
-            "built_count": built,
-            "failed_count": max(0, total - built),
-            "activated_at": None,
-        }
-    row = ingestion.current_index(session, index_type)
+    """最近一次该粒度的索引构建台账（失败返回最近记录）。"""
+    from app.models import KnowledgeIndex
+    from sqlmodel import select as sql_select
+
+    row = session.exec(
+        sql_select(KnowledgeIndex)
+        .where(KnowledgeIndex.index_type == index_type)
+        .order_by(KnowledgeIndex.id.desc())  # type: ignore[attr-defined]
+    ).first()
     if row is None:
         return None
     return {
         "id": row.id,
+        "index_type": row.index_type,
         "model_name": row.model_name,
         "model_version": row.model_version,
+        "encoding_config_version": row.encoding_config_version,
+        "index_version": row.index_version,
         "corpus_revision": row.corpus_revision,
+        "status": row.status,
         "total_count": row.total_count,
         "built_count": row.built_count,
         "failed_count": row.failed_count,
@@ -193,11 +191,10 @@ def rebuild_index(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """让课程的知识内容重新参与检索（只清 FTS 统计与向量 scope 视图）。
+    """清空检索缓存（范围可见集合、召回计划与多粒度向量矩阵缓存）。
 
-    FTS5 索引随内容写入同事务同步，不需要“重建”；这里只清进程内统计缓存。
-    向量索引由 ``python scripts/ops/cli.py index-build`` 独立增量构建，
-    台账由那条命令维护。
+    三粒度向量索引由 ``python scripts/ops/cli.py index-build`` 增量构建；
+    内容变更后关联向量会标记 stale，需要运行构建命令补齐。
     """
     course = get_course_or_404(session, course_uuid)
     ensure_can_edit(user, course)
@@ -208,9 +205,9 @@ def rebuild_index(
     from app.services.knowledge import embedding
 
     if not embedding.available():
-        note = "本地向量模型不可用，当前只走词法检索"
+        note = "本地向量模型不可用，语义检索不可用"
     else:
-        note = "仅刷新了检索统计缓存；向量索引未重建，如需补齐请运行 python scripts/ops/cli.py index-build --all"
+        note = "仅刷新了检索缓存；向量索引未重建，如需补齐请运行 python scripts/ops/cli.py index-build --all"
     return {"course_uuid": course.course_uuid, "state": state, "note": note}
 
 
@@ -284,7 +281,7 @@ def search_knowledge(
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """返回候选内容与"是否有依据"的判定，前端可直接展示引用。"""
+    """语义检索 + Evidence Engine 报告（保持 has_evidence/citations 契约）。"""
     course = get_course_or_404(session, course_uuid)
     ensure_can_view(user, course)
     if kp_id is not None:
@@ -294,13 +291,26 @@ def search_knowledge(
         search_scope = scope.for_points(course.course_uuid, [kp_id])
     else:
         search_scope = scope.for_course(course.course_uuid)
-    candidates = retrieval.search(session, search_scope, q, top_k=top_k)
-    context, citations = retrieval.build_context(candidates)
+    response = retrieval.retrieve(
+        session, search_scope, q, top_k=top_k,
+        config=retrieval.RetrievalConfig.from_settings(),
+    )
+    report = evidence.evaluate_evidence(
+        session,
+        q,
+        response,
+        use_llm=bool(settings.evidence_llm_enabled),
+        user_id=int(user.id),
+    )
+    context, citations = retrieval.build_context(response.candidates)
     return {
         "query": q,
-        "has_evidence": retrieval.has_evidence(candidates),
-        "min_score": retrieval.DEFAULT_MIN_SCORE,
-        "count": len(candidates),
+        "has_evidence": report.status in ("SUFFICIENT", "PARTIAL"),
+        "evidence_status": report.status,
+        "usable": report.usable,
+        "evidence_report": report.to_dict(),
+        "evidence_ids": report.evidence_ids,
+        "count": len(response.candidates),
         "candidates": [
             {
                 "chunk_id": row.chunk_id,
@@ -309,14 +319,29 @@ def search_knowledge(
                 "title": row.title,
                 "text": row.text,
                 "score": row.score,
-                "matched_terms": row.matched_terms,
-                "significant_matched": row.significant_matched,
+                "fused_score": round(row.fused_score, 6),
+                "rerank_score": round(row.rerank_score, 4)
+                if row.rerank_score is not None
+                else None,
+                "segment_id": row.best_segment_id,
+                "segment_text": row.best_segment_text,
+                "sources": list(row.sources),
+                "channel_scores": {
+                    key: round(value, 6) for key, value in row.channel_scores.items()
+                },
+                "channel_ranks": dict(row.channel_ranks),
                 "content_type": row.content_type,
+                "course_uuid": row.course_uuid,
             }
-            for row in candidates
+            for row in response.candidates
         ],
-        "citations": citations,
+        "citations": report.citations or citations,
         "context_preview": context[:1200],
+        "retrieval_timings_ms": {
+            key: round(value, 3) for key, value in response.timings_ms.items()
+        },
+        "rerank_used": response.rerank_used,
+        "rerank_error": response.rerank_error,
     }
 
 
@@ -402,9 +427,7 @@ def _store_chunks(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    # FTS5 索引与正文同事务写入，内容落库即可检索；这里清掉统计/向量 scope
-    # 缓存，避免旧可见集合与新内容混用。
-    # 草稿课的资料不进全库可见范围，别为一次备课把全库索引打掉。
+    # 内容已入库并标记关联向量过期；清掉检索缓存，避免旧可见集合/旧矩阵被使用。
     invalidate_retrieval(
         [course.course_uuid],
         affects_global=course.status == CourseStatus.PUBLISHED,
@@ -533,8 +556,9 @@ def update_chunk(
 ) -> dict:
     """更新正文/类型/状态，或改挂知识点。
 
-    只改正文不会自动重建向量：词法索引即时同步，语义检索仍是旧向量，
-    需要运行 ``python scripts/ops/cli.py index-build``。响应里的
+    更新正文/标题/状态/关联后，关联知识点、知识单元与语义片段向量会被标记
+    stale，检索只使用 ready 且内容版本匹配的向量；需要运行
+    ``python scripts/ops/cli.py index-build`` 重建。响应里的
     ``reindex_required`` 提示前端/运维。
     """
     row = session.get(KnowledgeChunk, chunk_id)
@@ -636,23 +660,24 @@ def update_chunk(
                 )
             )
     session.add(row)
-    # FTS5 行与正文同事务：正文改了必须重算 search_text/doc_len。
-    if "content" in data:
-        fts_index.upsert_chunk_session(session, chunk_id, str(row.content), str(row.title))
-    else:
-        fts_index.ensure_chunk_session(session, chunk_id, str(row.content), str(row.title))
+    fresh_links_before_commit = _links_for(session, [chunk_id]).get(chunk_id, [])
+    affected_points = {item["kp_id"] for item in links} | {
+        item["kp_id"] for item in fresh_links_before_commit
+    }
+    # 内容/标题/状态/关联变化：知识单元、语义片段、关联知识点聚合向量全部标记 stale，
+    # 检索只读 ready 且内容版本匹配的行，重建前不会混用旧内容向量。
+    vector_index.mark_chunk_stale(session, chunk_id, extra_kp_ids=affected_points)
     session.commit()
     session.refresh(row)
     fresh_links = _links_for(session, [chunk_id]).get(chunk_id, [])
-    # 改挂知识点会同时影响旧关联与新关联所在的课程
-    affected_points = {item["kp_id"] for item in links} | {
-        item["kp_id"] for item in fresh_links
-    }
     affected_courses, published = scope.course_uuids_of_points(session, affected_points)
-    invalidate_retrieval(affected_courses, affects_global=published)
+    invalidate_retrieval(
+        affected_courses, affects_global=published, vectors_changed=True
+    )
     return {
         **chunk_payload(row, [item["kp_id"] for item in fresh_links]),
         "reindex_required": True,
+        "evidence_status": "UNCERTAIN",
     }
 
 
@@ -726,13 +751,12 @@ def delete_chunk(
         session, [item["kp_id"] for item in links]
     )
 
-    # 向量与正文同一事务：先删向量再删正文，任一步失败整体回滚，
-    # 不会出现“正文还在、向量已删”的半状态。
+    # 关联知识点聚合依据变化 → 标记其向量 stale；知识单元/片段随外键级联删除。
+    vector_index.mark_points_stale(session, [item["kp_id"] for item in links])
+    vector_index.mark_chunk_stale(session, chunk_id)
     session.exec(
         delete(ChunkVector).where(ChunkVector.chunk_id == chunk_id)  # type: ignore[attr-defined]
     )
-    # FTS5 行显式删除（DELETE 触发器同步 FTS）；外键 CASCADE 是第二道保险。
-    fts_index.delete_chunk_session(session, chunk_id)
     session.delete(row)
     session.commit()
     # 这次写操作删了 ChunkVector：必须清全库矩阵，不能只清 scope 视图。

@@ -14,6 +14,7 @@ import ExperimentCurve from '@/components/ExperimentCurve.vue'
 import * as api from '@/api/experiments'
 import type {
   ExperimentAttempt,
+  ExperimentConfig,
   ExperimentPayload,
   ExperimentParameterConfig,
   ExperimentQuestion,
@@ -65,8 +66,12 @@ let autosaveTimer: number | undefined
 let geometryTimer: number | undefined
 let uiReady = false
 let resumeAttempt: ExperimentAttempt | null = null
+// 恢复旧记录时优先使用记录创建时的配置快照，配置升级后仍按原版本解释与保存。
+const resumeConfig = ref<ExperimentConfig | null>(null)
 
-const config = computed(() => meta.value?.config_json ?? meta.value?.config ?? null)
+const config = computed(
+  () => resumeConfig.value ?? meta.value?.config_json ?? meta.value?.config ?? null,
+)
 const parameters = computed<ExperimentParameterConfig[]>(() => config.value?.parameters ?? [])
 const predictionQuestions = computed<ExperimentQuestion[]>(
   () => config.value?.questions?.prediction ?? [],
@@ -125,15 +130,20 @@ onMounted(async () => {
   loading.value = true
   try {
     const loaded = await api.getExperiment(experimentId.value)
-    meta.value = loaded
-    for (const q of loaded.config_json?.parameters ?? []) paramValues[q.key] = q.default
     if (resumeAttemptId.value) {
       try {
         resumeAttempt = await api.getAttempt(resumeAttemptId.value)
+        if (resumeAttempt?.experiment_id === experimentId.value) {
+          resumeConfig.value =
+            resumeAttempt.config_snapshot ?? resumeAttempt.experiment_config ?? null
+        }
       } catch (error) {
         attemptError.value = `读取实验记录失败：${(error as Error).message}`
       }
     }
+    meta.value = loaded
+    const initCfg = resumeConfig.value ?? loaded.config_json ?? loaded.config
+    for (const q of initCfg?.parameters ?? []) paramValues[q.key] = q.default
   } catch (error) {
     loadError.value = (error as Error).message || '实验加载失败'
   } finally {
@@ -445,6 +455,8 @@ async function submitExperiment(): Promise<void> {
     activeStep.value = 3
     saveStatus.value = 'saved'
     ElMessage.success('实验报告已提交')
+  } catch (error) {
+    ElMessage.error((error as Error).message || '提交实验失败')
   } finally {
     submitting.value = false
   }
@@ -657,21 +669,21 @@ function answerPlaceholder(q: ExperimentQuestion): string {
 
           <div class="motion-bar">
             <div class="motion-controls">
-              <el-button type="primary" :disabled="!runtimeState?.playable" @click="togglePlay">
+              <el-button type="primary" :disabled="!runtimeState?.playable || isLocked" @click="togglePlay">
                 <el-icon><VideoPause v-if="runtimeState?.playing" /><VideoPlay v-else /></el-icon>
                 {{ runtimeState?.playing ? '暂停' : '开始' }}
               </el-button>
-              <el-button :disabled="!runtimeState?.playable" @click="resetRun">
+              <el-button :disabled="!runtimeState?.playable || isLocked" @click="resetRun">
                 <el-icon><RefreshLeft /></el-icon> 复位
               </el-button>
               <template v-if="runtimeState?.motionSystem === 'kinematics'">
-                <el-button :disabled="!runtimeState?.playable" @click="stepRun(-1)">
+                <el-button :disabled="!runtimeState?.playable || isLocked" @click="stepRun(-1)">
                   <el-icon><DArrowLeft /></el-icon> 单步 -2°
                 </el-button>
-                <el-button :disabled="!runtimeState?.playable" @click="stepRun(1)">
+                <el-button :disabled="!runtimeState?.playable || isLocked" @click="stepRun(1)">
                   单步 +2° <el-icon><DArrowRight /></el-icon>
                 </el-button>
-                <el-button text size="small" :disabled="!runtimeState?.playable" @click="refreshCurve">
+                <el-button text size="small" :disabled="!runtimeState?.playable || isLocked" @click="refreshCurve">
                   重算曲线
                 </el-button>
               </template>

@@ -129,6 +129,20 @@ def update_cohort(session: Session, cohort: StudentCohort, data: dict) -> Studen
                 raise HTTPException(status_code=422, detail="行政班名称和编码不能为空")
             value = value.strip()
         setattr(cohort, field, value)
+    if data.get("status") == "archived":
+        now = utcnow()
+        active_rows = list(
+            session.exec(
+                select(CohortMember).where(
+                    CohortMember.cohort_id == cohort.id,
+                    CohortMember.status == "active",
+                )
+            ).all()
+        )
+        for row in active_rows:
+            row.status = "graduated"
+            row.left_at = now
+            session.add(row)
     session.add(cohort)
     try:
         session.commit()

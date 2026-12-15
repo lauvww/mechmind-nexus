@@ -391,7 +391,6 @@ def test_capabilities_follow_real_manifest_and_experiment_interface_reserved(
     assert listing["experiments"] == []
 
     exp = client.get(f"{PREFIX}/knowledge-points/{point.id}/teaching-experiments", headers=student_headers).json()
-    assert exp["available"] is True and exp["reserved"] is False
     assert exp["count"] == 0 and exp["experiments"] == []
     post_exp = client.post(
         f"{PREFIX}/knowledge-points/{point.id}/teaching-experiments",
@@ -440,14 +439,16 @@ def test_list_endpoint_batches_manifest_queries(
     assert len(selects) <= 8, selects
 
 
-def test_legacy_asset_kp_id_maps_to_link_table(client: TestClient, teacher_headers, course, point):
-    """旧 kp_id 创建/修改参数兼容，但真实关系落在多对多表。"""
+def test_legacy_asset_kp_id_is_not_a_relation_source(
+    client: TestClient, teacher_headers, course, point
+):
+    """旧 kp_id 写入字段已移除：关联必须通过 teaching-resources 多对多接口建立。"""
     created = client.post(
         f"{PREFIX}/assets3d",
         json={
             "course_uuid": course.course_uuid,
             "kp_id": int(point.id),
-            "name": "旧接口模型",
+            "name": "旧字段不建立关联",
             "manifest": MANIFEST_A,
             "status": "published",
         },
@@ -455,19 +456,22 @@ def test_legacy_asset_kp_id_maps_to_link_table(client: TestClient, teacher_heade
     )
     assert created.status_code == 200, created.text
     asset = created.json()
-    assert asset["kp_id"] == int(point.id)
-    listing = client.get(f"{PREFIX}/knowledge-points/{point.id}/teaching-resources", headers=teacher_headers).json()
-    assert [row["asset_id"] for row in listing["resources"]] == [asset["id"]]
-    assert listing["resources"][0]["display_role"] == "primary"
+    assert "kp_id" not in asset
+    listing = client.get(
+        f"{PREFIX}/knowledge-points/{point.id}/teaching-resources", headers=teacher_headers
+    ).json()
+    assert listing["count"] == 0
 
-    cleared = client.patch(
+    # 旧 PATCH 字段同样不能删除/创建关联
+    link = _add_link(client, teacher_headers, int(point.id), asset["id"])
+    patched = client.patch(
         f"{PREFIX}/assets3d/{asset['id']}", json={"kp_id": None}, headers=teacher_headers
     )
-    assert cleared.status_code == 200, cleared.text
-    assert cleared.json()["kp_id"] is None
-    assert client.get(
+    assert patched.status_code == 200, patched.text
+    after = client.get(
         f"{PREFIX}/knowledge-points/{point.id}/teaching-resources", headers=teacher_headers
-    ).json()["count"] == 0
+    ).json()
+    assert [row["id"] for row in after["resources"]] == [link["id"]]
 
 
 def test_kp_experiment_association_uses_existing_experiment_links(
@@ -540,8 +544,8 @@ def test_kp_experiment_association_uses_existing_experiment_links(
     assert after["count"] == 0 and after["experiments"] == []
 
 
-def test_migration_v26_backfills_legacy_single_kp_id(tmp_path: Path):
-    """v26 迁移：旧单归属 kp_id 回填新表、不重复、保留资产/分类/状态。"""
+def test_migration_v27_backfills_legacy_single_kp_id(tmp_path: Path):
+    """v27 迁移：旧单归属 kp_id 回填新表、不重复、保留资产/分类/状态。"""
     script = Path(__file__).resolve().parents[2] / "scripts" / "migrations" / "apply_light_migrations.py"
     spec = importlib.util.spec_from_file_location("apply_light_migrations_res_test", script)
     module = importlib.util.module_from_spec(spec)
@@ -584,7 +588,7 @@ def test_migration_v26_backfills_legacy_single_kp_id(tmp_path: Path):
             "INSERT INTO mm_asset3d(id, course_uuid, kp_id, category_id, owner_id, name, status) "
             "VALUES (3,'c1',NULL,4,1,'未关联资产','draft')"
         )
-        changed = module._apply_teaching_resources_migration(conn, 26, "测试迁移")
+        changed = module._apply_teaching_resources_migration(conn, 27, "测试迁移")
         assert any("回填关联 2 条" in item for item in changed)
         rows = conn.exec_driver_sql(
             "SELECT knowledge_point_id, asset_id, display_role, display_order, created_by "
@@ -624,7 +628,6 @@ def test_asset_list_kp_filter_uses_link_table_and_draft_kp_hidden_from_student(
     )
     assert listed.status_code == 200, listed.text
     assert any(row["id"] == asset["id"] for row in listed.json()["assets"])
-    assert listed.json()["assets"][0]["kp_id"] == int(point.id)
 
     # 草稿章节：学生看不到章节教学资源，编辑者仍可管理
     point.status = "draft"

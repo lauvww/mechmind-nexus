@@ -46,7 +46,7 @@ from app.models import (
 from app.services.agents import assess as assess_agent
 from app.services.agents import path as path_agent
 from app.services.agents import tutor as tutor_agent
-from app.services.knowledge import hybrid, scope
+from app.services.knowledge import retrieval, scope
 from app.services.llm import gateway
 from app.services.llm.gateway import LLMCallError
 
@@ -302,11 +302,11 @@ def test_asset_patch_rejects_null_for_not_null_columns(
     assert client.patch(url, json={"manifest": None}, headers=teacher_headers).status_code == 422
     assert client.patch(url, json={"status": None}, headers=teacher_headers).status_code == 422
 
-    # 可空列允许显式 null 清空
-    cleared = client.patch(url, json={"kp_id": None, "category_id": None}, headers=teacher_headers)
+    # 可空列允许显式 null 清空；旧 kp_id 兼容字段已移除，不再是资产输出字段
+    cleared = client.patch(url, json={"category_id": None}, headers=teacher_headers)
     assert cleared.status_code == 200
-    assert cleared.json()["kp_id"] is None
     assert cleared.json()["category_id"] is None
+    assert "kp_id" not in cleared.json()
 
 
 def test_provider_patch_rejects_null_for_required_columns(
@@ -679,12 +679,19 @@ def test_retryable_is_structured_not_text_matched():
     assert gateway._is_non_retryable(ValueError("LLM 返回非 JSON 响应")) is False
 
 
-def test_hybrid_has_no_calibration_rrf_branch():
+def test_retrieval_fusion_is_configured_and_old_hybrid_removed():
+    """旧 hybrid/BM25 模块已删除；融合参数收口到 RetrievalConfig。"""
+    import importlib
     import inspect
 
-    parameters = inspect.signature(hybrid.search_hybrid).parameters
-    assert "fusion" not in parameters
-    assert "rrf_k" not in parameters
+    for legacy in ("app.services.knowledge.hybrid", "app.services.knowledge.fts_index"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(legacy)
+    parameters = inspect.signature(retrieval.retrieve).parameters
+    assert "scope" in parameters and "config" in parameters
+    config = retrieval.RetrievalConfig()
+    assert config.rrf_k > 0
+    assert config.segment_weight >= config.unit_weight >= config.kp_weight
 
 
 def test_extractive_answer_numbers_only_emitted_citations():

@@ -26,9 +26,11 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# 依赖单独一层：只改业务代码时不会重装
+# 依赖单独一层：只改业务代码时不会重装。
+# 镜像源可通过 --build-arg PIP_INDEX_URL=... 覆盖（默认 PyPI 官方）。
+ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY server/requirements.txt server/
-RUN pip install --no-cache-dir -r server/requirements.txt
+RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" -r server/requirements.txt
 
 # 服务端代码 + 运维脚本（结构迁移、索引构建都要在容器里跑）
 COPY server/ server/

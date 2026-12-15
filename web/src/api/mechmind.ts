@@ -100,7 +100,14 @@ export async function searchKnowledge(
   courseUuid: string,
   query: string,
   kpId?: number | null,
-): Promise<{ has_evidence: boolean; candidates: SearchHit[]; citations: unknown[] }> {
+): Promise<{
+  has_evidence: boolean
+  evidence_status?: string
+  usable?: boolean
+  evidence_report?: Record<string, unknown>
+  candidates: SearchHit[]
+  citations: unknown[]
+}> {
   const { data } = await http.get('/v1/mechmind/knowledge/search', {
     params: { course_uuid: courseUuid, q: query, kp_id: kpId ?? undefined },
   })

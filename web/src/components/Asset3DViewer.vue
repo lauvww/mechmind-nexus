@@ -555,6 +555,7 @@ function getParsedManifest() {
 // 零件面板收起后不再保留高亮：面板都关了还亮着一个零件，看不出是"选中"还是"残留"
 watch(partsOpen, (open) => {
   if (open) return
+  if (props.teaching) return
   viewer.value?.highlight(null)
   activeNode.value = ''
 })

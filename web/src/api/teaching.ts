@@ -114,6 +114,7 @@ export interface TeachingOverview {
   offering_count: number
   student_count: number
   pending_grading_count: number
+  experiment_task_count?: number
   open_task_count: number
   recent_activities: Array<Record<string, any>>
 }
@@ -303,6 +304,7 @@ export interface Submission {
     created_at: string
     details: Array<Record<string, any>>
   }
+  experiment_attempt?: Record<string, any>
 }
 
 export interface QuizQuestionAnalytics {

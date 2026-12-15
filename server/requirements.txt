@@ -13,10 +13,6 @@ cryptography==44.0.0
 pytest==8.3.4
 pytest-asyncio==0.25.0
 
-# 离线一致性基准：只在 server/tests/test_fts_index.py 中使用，
-# 生产代码不导入 rank_bm25。
-rank-bm25==0.2.2
-
 # 本地向量检索（Granite 97M ONNX）。
 #
 # 注意：批大小必须是 1。这份 quint8 ONNX 的激活量化是逐张量的，

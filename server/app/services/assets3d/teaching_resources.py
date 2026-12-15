@@ -241,10 +241,6 @@ def _require_editor(session: Session, kp_id: int, user: User) -> tuple[Knowledge
     return point, course
 
 
-def ensure_kp_editor(session: Session, kp_id: int, user: User) -> None:
-    """公开给预留接口/路由的课程编辑权校验。"""
-    _require_editor(session, kp_id, user)
-
 
 def _display_sort_key(link: KnowledgePointAsset3D) -> tuple:
     return (
@@ -548,39 +544,9 @@ def list_experiments_for_kp(session: Session, kp_id: int, viewer: User) -> dict:
     )
     return {
         "knowledge_point_id": kp_id,
-        "reserved": False,
-        "available": True,
         "count": len(experiments),
         "experiments": experiments,
     }
-
-
-def primary_kp_map(session: Session, asset_ids: list[int]) -> dict[int, int]:
-    """批量取资产当前关联的知识点 id（兼容旧资产接口的 kp_id 字段）。"""
-    if not asset_ids:
-        return {}
-    rows = list(
-        session.exec(
-            select(KnowledgePointAsset3D).where(
-                KnowledgePointAsset3D.asset_id.in_(asset_ids)  # type: ignore[attr-defined]
-            )
-        ).all()
-    )
-    chosen: dict[int, KnowledgePointAsset3D] = {}
-    for row in rows:
-        current = chosen.get(int(row.asset_id))
-        if current is None:
-            chosen[int(row.asset_id)] = row
-            continue
-        if row.display_role == "primary" and current.display_role != "primary":
-            chosen[int(row.asset_id)] = row
-        elif row.display_role == current.display_role and _display_sort_key(row) < _display_sort_key(current):
-            chosen[int(row.asset_id)] = row
-    return {asset_id: int(row.knowledge_point_id) for asset_id, row in chosen.items()}
-
-
-def asset_primary_kp_id(session: Session, asset_id: int) -> Optional[int]:
-    return primary_kp_map(session, [asset_id]).get(asset_id)
 
 
 def links_for_asset(session: Session, asset_id: int, viewer: User) -> dict:
@@ -856,72 +822,6 @@ def set_primary_link(session: Session, kp_id: int, link_id: int, user: User) -> 
 # ---------------------------------------------------------------------------
 
 
-def set_legacy_asset_kp(
-    session: Session,
-    asset: Asset3D,
-    kp_id: Optional[int],
-    user: User,
-    *,
-    commit: bool = True,
-) -> int:
-    """兼容旧接口的单个 kp_id：映射为主关联（不保留两套关系来源）。"""
-    if kp_id is None:
-        rows = list(
-            session.exec(
-                select(KnowledgePointAsset3D).where(
-                    KnowledgePointAsset3D.asset_id == asset.id
-                )
-            ).all()
-        )
-        for row in rows:
-            session.delete(row)
-        if commit:
-            session.commit()
-        return 0
-    point = session.get(KnowledgePoint, kp_id)
-    if point is None:
-        raise HTTPException(status_code=404, detail="知识点不存在")
-    # 旧接口语义：一个资产只归属一个知识点，替换其它关联
-    rows = list(
-        session.exec(
-            select(KnowledgePointAsset3D).where(
-                KnowledgePointAsset3D.asset_id == asset.id
-            )
-        ).all()
-    )
-    keep = next((row for row in rows if int(row.knowledge_point_id) == int(kp_id)), None)
-    for row in rows:
-        if keep is not None and int(row.id or 0) == int(keep.id or 0):
-            continue
-        session.delete(row)
-    session.flush()
-    now = utcnow()
-    if keep is None:
-        _demote_other_primaries(session, kp_id)
-        keep = KnowledgePointAsset3D(
-            knowledge_point_id=int(kp_id),
-            asset_id=int(asset.id or 0),
-            display_role="primary",
-            focus_nodes=[],
-            node_notes={},
-            learning_note="",
-            display_order=10,
-            created_by=int(user.id) if user.id is not None else None,
-            created_at=now,
-            updated_at=now,
-        )
-        session.add(keep)
-    else:
-        _demote_other_primaries(session, kp_id, keep_id=int(keep.id or 0))
-        keep.display_role = "primary"
-        keep.updated_at = now
-        session.add(keep)
-    session.flush()
-    if commit:
-        session.commit()
-    return int(kp_id)
-
-
 def prune_invalid_teaching_refs(
     session: Session, asset_id: int, removed_nodes: set[str]
 ) -> list[dict]:
@@ -966,13 +866,11 @@ def prune_invalid_teaching_refs(
 __all__ = [
     "MAX_NOTE_LENGTH",
     "add_teaching_experiment",
-    "asset_primary_kp_id",
     "asset_visible_to",
     "can_manage_asset",
     "create_link",
     "delete_link",
     "delete_teaching_experiment_link",
-    "ensure_kp_editor",
     "links_for_asset",
     "list_experiments_for_kp",
     "list_teaching_experiments",
@@ -984,11 +882,9 @@ __all__ = [
     "normalize_learning_note",
     "normalize_node_notes",
     "normalize_role",
-    "primary_kp_map",
     "prune_invalid_teaching_refs",
     "reorder_links",
     "reorder_teaching_experiments",
-    "set_legacy_asset_kp",
     "set_primary_link",
     "update_teaching_experiment_link",
     "update_link",

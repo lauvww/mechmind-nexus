@@ -1,7 +1,7 @@
 """机理智枢：学习资源生成 Agent（五类资源 + 结构校验 + 降级模板）。
 
 生成链路：
-``知识点 → BM25 检索 → 提示词 → LLM(JSON) → 结构校验 → (失败重试一次) → 落库``
+``知识点 → Knowledge Engine 多粒度语义检索 + Evidence Engine 整理 → 提示词 → LLM(JSON) → 结构校验 → (失败重试一次) → 落库``
 
 两条硬性规则：
 1. **引用必填**：``citations`` 来自真实检索候选，为空则直接拒绝生成；
@@ -29,7 +29,8 @@ from app.models import (
 )
 from app.models.resources import RESOURCE_TYPES
 from app.models.user import utcnow
-from app.services.knowledge import retrieval
+from app.config import settings
+from app.services.knowledge import evidence, retrieval
 from app.services.knowledge import scope as scope_mod
 from app.services.llm import gateway
 from app.services.llm.async_bridge import run_async
@@ -89,34 +90,10 @@ DEGRADED_NOTICE = "本内容由课程原文整理"
 def query_from_point(point: KnowledgePoint) -> str:
     """用知识点标题与其简介构造检索查询。
 
-    刻意**不包含课程名与章号**：课程名里的通用词（「机械设计」「传动」）
-    会在整门课的 BM25 里拉到无关章节，把真正对应的知识点挤出候选池。
-    章号只用于组织展示，不参与检索。
+    查询只用知识点标题（Knowledge Engine 语义编码）：课程名/章号只用于组织展示，
+    不参与检索，避免把范围限定信息混入语义查询。
     """
     return point.title.strip()
-
-
-def query_for_point(session: Session, point: KnowledgePoint, scope_ids: Optional[set[int]]) -> str:
-    """构造检索查询；章级知识点额外用第一章内容的标题做查询扩展。
-
-    部分知识点只有一个概括性标题（「材料与热处理」），而它关联的资料是英文的
-    （MatEdU 系列）。中文标题的二元组在英文正文里一个也匹配不上，检索结果全为 0，
-    于是被判定「无依据」而拒答。这里把所关联内容的标题并进查询，让 BM25 有可
-    匹配的英文词。
-    """
-    base = query_from_point(point)
-    if not scope_ids:
-        return base
-
-    titles = session.exec(
-        select(KnowledgeChunk.title)
-        .join(ChunkKnowledgePoint, ChunkKnowledgePoint.chunk_id == KnowledgeChunk.id)
-        .where(ChunkKnowledgePoint.kp_id.in_(scope_ids))  # type: ignore[attr-defined]
-        .limit(20)
-    ).all()
-    # 只取前 3 个标题：查询越长，覆盖率分母越大，反而更容易被判成「无依据」。
-    extra = " ".join(list(dict.fromkeys(title for title in titles if title))[:3])
-    return f"{base} {extra}".strip()
 
 
 def load_point(session: Session, kp_id: int) -> Optional[KnowledgePoint]:
@@ -399,32 +376,48 @@ def run_resource_generation(
 
     try:
         timer = StepTimer()
-        # 种子只传当前知识点：for_points 内部会扩展一跳 related/extension。
-        # 之前先把 seed+related 再交进去，等于扩展了两跳，范围越滚越大。
+        # 统一走 Knowledge Engine：范围 = 当前知识点 + 一跳 related/extension（for_points）。
         seed_ids = {int(point.id)}
-        query_ids = scope_mod.expand_point_ids(session, seed_ids)
-        candidates = retrieval.search(
+        query_text = query_from_point(point)
+        retrieval_response = retrieval.retrieve(
             session,
             scope_mod.for_points(course_uuid, seed_ids),
-            query_for_point(session, point, query_ids),
+            query_text,
             top_k=6,
         )
-        context, citations = retrieval.build_context(candidates)
+        candidates = list(retrieval_response.candidates)
+        context, _context_citations = retrieval.build_context(candidates)
+        # 资源生成不额外调用 LLM 判证据（可通过配置开启）；确定性证据包仍做 ID/归属/
+        # 父子恢复/去重与引用校验，状态未确认时不得声称 SUFFICIENT。
+        evidence_report = evidence.evaluate_evidence(
+            session,
+            query_text,
+            retrieval_response,
+            use_llm=bool(settings.resource_evidence_llm_enabled),
+            user_id=user_id,
+        )
+        citations = evidence_report.citations
         ctx.trace.emit_sync(
             "retrieval",
-            f"检索到 {len(candidates)} 条资料，命中 {len(citations)} 条引用",
+            f"检索到 {len(candidates)} 条资料，可引用 {len(citations)} 条，"
+            f"证据状态 {evidence_report.status}",
             step_ms=timer.ms(),
         )
-        # 依据判定只有一条：检索信号通过，且确实形成了可引用的片段。
-        # 不再用「范围内有行就算有语料」的兜底——那会把无引用内容写进资源库，
-        # 违背「无依据不落库」的约定。
-        if not retrieval.has_evidence(candidates) or not citations:
+        # 依据门槛：必须有可引用证据 + 通过语义相关门槛；状态 INSUFFICIENT 或无候选即拒绝。
+        if (
+            not candidates
+            or not citations
+            or evidence_report.status == "INSUFFICIENT"
+            or not evidence_report.usable
+        ):
             ctx.trace.emit_sync("refusal", "知识库中没有足够依据，拒绝生成资源")
             result = {
                 "refused": True,
                 "reason": "知识库中没有与该知识点相关的可引用资料，请先上传资料并建立索引",
                 "degraded": False,
                 "citations": [],
+                "evidence_status": evidence_report.status,
+                "evidence_report": evidence_report.to_dict(),
                 "run_id": ctx.run_id,
                 "trace": ctx.trace.events,
             }
@@ -432,7 +425,11 @@ def run_resource_generation(
                 session,
                 ctx.run,
                 status="refused",
-                output={"refused": True, "reason": result["reason"]},
+                output={
+                    "refused": True,
+                    "reason": result["reason"],
+                    "evidence_status": evidence_report.status,
+                },
                 trace=ctx.trace.events,
                 error="知识库无依据",
             )
@@ -545,6 +542,9 @@ def run_resource_generation(
         if content.get("title"):
             title = str(content["title"])[:500]
         content.setdefault("notice", DEGRADED_NOTICE if degraded else "")
+        # 证据状态随资源内容保存；未确认时绝不在业务上标记为 SUFFICIENT
+        content["evidence_status"] = evidence_report.status
+        content["evidence_ids"] = evidence_report.evidence_ids
 
         resource = LearningResource(
             course_uuid=course_uuid,
@@ -580,6 +580,7 @@ def run_resource_generation(
             "degraded": degraded,
             "validation_error": validation_error,
             "citations": citations,
+            "evidence_status": evidence_report.status,
         }
         ctx.trace.emit_sync("agent_end", "资源生成完成", resource_id=resource.id)
         finish_run(
@@ -597,6 +598,8 @@ def run_resource_generation(
             "refused": False,
             "degraded": degraded,
             "citations": citations,
+            "evidence_status": evidence_report.status,
+            "evidence_report": evidence_report.to_dict(),
             "run_id": ctx.run_id,
             "trace": ctx.trace.events,
         }

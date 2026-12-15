@@ -1,26 +1,23 @@
-"""机理智枢：分块向量索引（SQLite BLOB 存储 + 进程内 numpy 矩阵缓存）。
+"""机理智枢：多粒度语义向量索引（Knowledge Engine 2.0）。
 
-存到哪里：``mm_chunk_vector`` 一行一个「内容 × 模型版本」，``vector_data`` 是
-384 维 float32 的原始字节（1,536 B/块，全库 21,523 块约 33 MB）。既不用 JSON
-（膨胀 3~4 倍、解析慢），也不引入 ChromaDB/FAISS（技术红线：运行时依赖保持
-轻可移植）。
+三套同模型、同编码配置的向量索引共存于 SQLite：
 
-怎么查：全库只保留一份连续 ``np.ndarray`` 矩阵（``(n, 384)``），查询向量与
-矩阵做一次 ``@`` 即得全部余弦（向量已 L2 归一化，余弦=点积）。
-21,523×384 的点积约 1 ms，比任何"逐条 Python 循环"快两个数量级。
+- ``mm_knowledge_point_vector``：知识点级聚合语义向量；
+- ``mm_chunk_vector``：知识单元级完整内容向量；
+- ``mm_semantic_segment``：语义片段级向量 + 父子/上下文元数据。
 
-**按范围过滤**：分块本身没有课程字段，"这门课有哪些向量"必须经由
-``mm_chunk_knowledge_point`` → ``mm_knowledge_point.course_id`` 得到。
-范围解析统一在 :mod:`app.services.knowledge.scope`，本模块只消费它的可见 chunk 集合；
-scope 只缓存 chunk_id 到矩阵行号的视图，不复制整份矩阵。
+服务进程内按需加载三份只读矩阵各一份（不按 scope 复制），scope 过滤在召回阶段
+用可见 id 掩码生效。本模块负责：
 
-缓存失效：与 :mod:`app.services.knowledge.cache` 统一控制；写向量、删分块、
-重建索引都会 :func:`invalidate_cache`。
+- 增量、可续跑、可中断的全量/单课索引构建；
+- 内容变更后的 stale 标记（知识单元 → 语义片段 → 关联知识点）；
+- 索引状态、签名新鲜度与矩阵缓存失效。
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
 import time
@@ -28,134 +25,1532 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
 import numpy as np
-from sqlalchemy import func
-from sqlmodel import Session, delete, select
+from sqlmodel import Session, delete, func, select, update
 
-from app.core.time import iso_utc
-from app.models import ChunkVector, EmbeddingMeta, KnowledgeChunk
+from app.models import (
+    ChunkKnowledgePoint,
+    EmbeddingMeta,
+    ChunkVector,
+    Course,
+    KnowledgeChunk,
+    KnowledgeIndex,
+    KnowledgePoint,
+    KnowledgePointVector,
+    SemanticSegment,
+)
 from app.models.user import utcnow
-from app.services.knowledge import embedding, fts_index
-from app.services.knowledge import scope as scope_mod
+from app.services.knowledge import embedding, segmenter
 
 logger = logging.getLogger(__name__)
 
-# 每批写库的行数（与编码批大小解耦：写库用 executemany 更划算）
-# 进度日志间隔
+MODEL_NAME = embedding.MODEL_NAME
+MODEL_VERSION = embedding.MODEL_VERSION
+ENCODING_CONFIG_VERSION = embedding.ENCODING_CONFIG_VERSION
+EMBEDDING_DIM = embedding.EMBEDDING_DIM
+# 索引结构/切分算法版本；切分规则或索引版本字段口径变化时递增
+DEFAULT_INDEX_VERSION = "ke2.0-v1"
+# 构建时每批处理的文本数量（写库/进度粒度；编码器内部仍按 token 长度分桶、batch=1）
+WRITE_BATCH = 200
 PROGRESS_EVERY = 500
-# 模型版本：与 MODEL_NAME 一起构成唯一键；换模型/换导出时改这里即可并存旧向量
-MODEL_VERSION = "r2"
+# 知识点聚合语义描述上限（字符）
+KP_DESCRIPTION_MAX_CHARS = 2400
+KP_SOURCE_CHUNKS = 14
 
 
-@dataclass(slots=True)
-class _GlobalMatrix:
-    """全库唯一一份当前模型向量矩阵（进程内）。"""
-
-    chunk_ids: np.ndarray  # (n,) int64，升序
-    matrix: np.ndarray  # (n, dim) float32，行已 L2 归一化
-    id_to_row: dict[int, int]
-    dim: int
-    model: str
+# ---------------------------------------------------------------------------
+# 编码前文本整形（与旧向量索引保持一致，确保既有 Granite 向量可复用）
+# ---------------------------------------------------------------------------
 
 
-@dataclass(slots=True)
-class _VectorMatrix:
-    """一个 scope 的只读视图：行索引指向全库矩阵，不复制矩阵。"""
+def _chunk_text_for_embedding(text: str) -> str:
+    """编码前的文本整形（与旧版一致，属于 Granite 编码配置的一部分）。
 
-    chunk_ids: np.ndarray  # (m,) int64，该 scope 可见且有向量的 chunk
-    rows: np.ndarray  # (m,) int64，指向 global_matrix 的行
-    global_matrix: np.ndarray  # 全库矩阵（共享，不复制）
-    dim: int
-    model: str
-
-    def scores(self, query_vec: np.ndarray) -> np.ndarray:
-        """余弦分数（两端已归一化，点积即余弦）；只取本 scope 的行。"""
-        return self.global_matrix @ query_vec
-
-    def scope_scores(self, query_vec: np.ndarray) -> np.ndarray:
-        return self.scores(query_vec)[self.rows]
-
-
-_global_cache: _GlobalMatrix | None = None
-_global_version = 0
-# scope 视图只存 chunk_ids + 行索引（每行 8 字节），不复制 33 MB 矩阵。
-_scope_cache: dict[str, _VectorMatrix] = {}
-_scope_bytes = 0
-# 缓存按字节与生命周期控制：scope 视图只存行索引，远小于一份矩阵；
-# 上限 32 MB 是防止异常 scope 数量把行索引累积成新的内存问题。
-_MAX_SCOPE_BYTES = 32 * 1024 * 1024
-_MAX_CACHED_SCOPES = 64
-_cache_lock = threading.Lock()
-_build_lock_global = threading.Lock()
-
-
-def _split_key(key: str) -> tuple[str, str]:
-    """缓存键 → (范围类型, 课程 uuid)。``global`` 没有 uuid。"""
-    kind, _, rest = key.partition(":")
-    return kind, rest.split(":", 1)[0]
-
-
-def _view_bytes(view: _VectorMatrix) -> int:
-    return int(view.chunk_ids.nbytes + view.rows.nbytes)
-
-
-def invalidate_cache(
-    course_uuids: Iterable[str] | None = None,
-    *,
-    affects_global: bool = True,
-) -> None:
-    """使向量矩阵缓存失效（写向量/删分块后调用）。
-
-    - ``course_uuids is None``：全清，包括全库矩阵（向量本身变了）；
-    - 给出集合：只清这些课程、全部知识点范围，以及可选的 global scope 视图。
-      全库矩阵不重建——内容可见性变化不改向量，只改 scope 的行掩码。
+    - 去掉 Markdown 表格分隔线（|---|）这类纯符号行；
+    - 合并行并压缩多余空白；
+    - 截到 2,000 字符（模型 512 token 前已足够，避免超长表拖慢分词）。
     """
-    global _global_cache, _global_version, _scope_bytes
-    with _cache_lock:
-        if course_uuids is None:
-            _global_version += 1
-            _global_cache = None
-            _scope_cache.clear()
-            _scope_bytes = 0
-            return
-        uuids = {str(uuid) for uuid in course_uuids}
-        for key in list(_scope_cache):
-            kind, uuid = _split_key(key)
-            if kind == scope_mod.SCOPE_GLOBAL:
-                if affects_global:
-                    _scope_cache.pop(key, None)
-            elif kind == scope_mod.SCOPE_POINT:
-                _scope_cache.pop(key, None)
-            elif uuid in uuids:
-                _scope_cache.pop(key, None)
-        _scope_bytes = sum(_view_bytes(view) for view in _scope_cache.values())
+    if not text:
+        return ""
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and set(stripped) <= set("|-: "):
+            continue
+        lines.append(stripped)
+    text = " ".join(part for part in lines if part)
+    return text[:2000]
 
 
-def _trim_cache_locked() -> None:
-    """按字节与 scope 数双重上限回收（调用方已持有锁）。"""
-    global _scope_bytes
-    while _scope_cache and (
-        len(_scope_cache) > _MAX_CACHED_SCOPES or _scope_bytes > _MAX_SCOPE_BYTES
-    ):
-        _, view = _scope_cache.popitem()
-        _scope_bytes -= _view_bytes(view)
+# 别名：语义更明确的新名字；旧测试/脚本可继续引用
+normalize_for_embedding = _chunk_text_for_embedding
 
 
 def _to_blob(vec: np.ndarray) -> bytes:
     return np.asarray(vec, dtype=np.float32).tobytes()
 
 
-def _from_blob(blob: bytes, dim: int) -> np.ndarray:
+def _from_blob(blob: bytes, dim: int = EMBEDDING_DIM) -> np.ndarray:
     return np.frombuffer(blob, dtype=np.float32, count=dim)
 
 
 # ---------------------------------------------------------------------------
-# 状态与元数据
+# 元数据与签名
+# ---------------------------------------------------------------------------
+
+
+def _set_meta(session: Session, key: str, value: str) -> None:
+    row = session.get(EmbeddingMeta, key)
+    if row is None:
+        row = EmbeddingMeta(key=key, value=value, updated_at=utcnow())
+    else:
+        row.value = value
+        row.updated_at = utcnow()
+    session.add(row)
+
+
+def _visible_target_chunks(session: Session, course_uuid: Optional[str], chunk_filter=None):
+    stmt = select(
+        KnowledgeChunk.id,
+        KnowledgeChunk.title,
+        KnowledgeChunk.content,
+        KnowledgeChunk.content_hash,
+    ).where(
+        KnowledgeChunk.status == "published",
+        KnowledgeChunk.quality_status == "approved",
+    )
+    if course_uuid:
+        from app.services.knowledge import scope as scope_mod
+
+        chunk_ids = sorted(
+            scope_mod.visible_chunk_ids(session, scope_mod.for_course(course_uuid)) or set()
+        )
+        if not chunk_ids:
+            return []
+        rows = []
+        for start in range(0, len(chunk_ids), 5000):
+            part = chunk_ids[start : start + 5000]
+            rows.extend(
+                session.exec(
+                    stmt.where(KnowledgeChunk.id.in_(part)).order_by(  # type: ignore[attr-defined]
+                        KnowledgeChunk.id.asc()  # type: ignore[attr-defined]
+                    )
+                ).all()
+            )
+        rows.sort(key=lambda row: int(row[0]))
+        if chunk_filter is not None:
+            rows = [row for row in rows if chunk_filter(int(row[0]))]
+        return rows
+    rows = list(
+        session.exec(
+            stmt.order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
+        ).all()
+    )
+    if chunk_filter is not None:
+        rows = [row for row in rows if chunk_filter(int(row[0]))]
+    return rows
+
+
+def _corpus_signature(session: Session, scope=None) -> str:
+    """当前语料的内容指纹（chunk_id + content_hash），用于判断索引是否过期。"""
+    stmt = select(KnowledgeChunk.id, KnowledgeChunk.content_hash).where(
+        KnowledgeChunk.status == "published",
+        KnowledgeChunk.quality_status == "approved",
+    )
+    if scope is not None:
+        from app.services.knowledge import scope as scope_mod
+
+        chunk_ids = scope_mod.visible_chunk_ids(session, scope) or set()
+        if not chunk_ids:
+            return f"{scope.cache_key}:0:"
+        stmt = stmt.where(KnowledgeChunk.id.in_(chunk_ids))  # type: ignore[attr-defined]
+    rows = sorted((int(row[0]), str(row[1] or "")) for row in session.exec(stmt).all())
+    digest = hashlib.sha256()
+    for chunk_id, content_hash in rows:
+        digest.update(f"{chunk_id}:{content_hash}\n".encode())
+    label = scope.cache_key if scope is not None else "all"
+    return f"{label}:{len(rows)}:{digest.hexdigest()[:16]}"
+
+
+def _kp_corpus_signature(session: Session, scope=None) -> str:
+    """知识点级语料指纹：kp_id + 标题 + 关联有效内容哈希集合。"""
+    from app.services.knowledge import scope as scope_mod
+
+    stmt = select(KnowledgePoint.id, KnowledgePoint.title).where(
+        KnowledgePoint.status == "published"
+    )
+    if scope is not None:
+        kp_ids = scope_mod.visible_point_ids(session, scope) or set()
+        if not kp_ids:
+            return f"{scope.cache_key}:0:"
+        stmt = stmt.where(KnowledgePoint.id.in_(kp_ids))  # type: ignore[attr-defined]
+    kp_rows = sorted((int(row[0]), str(row[1] or "")) for row in session.exec(stmt).all())
+    kp_ids = [kp_id for kp_id, _ in kp_rows]
+    link_map: dict[int, list[tuple[int, str]]] = {kp_id: [] for kp_id in kp_ids}
+    if kp_ids:
+        for start in range(0, len(kp_ids), 5000):
+            part = kp_ids[start : start + 5000]
+            links = session.exec(
+                select(
+                    ChunkKnowledgePoint.kp_id,
+                    KnowledgeChunk.id,
+                    KnowledgeChunk.content_hash,
+                )
+                .join(KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id)
+                .where(
+                    ChunkKnowledgePoint.kp_id.in_(part),  # type: ignore[attr-defined]
+                    KnowledgeChunk.status == "published",
+                    KnowledgeChunk.quality_status == "approved",
+                )
+            ).all()
+            for kp_id, chunk_id, content_hash in links:
+                link_map.setdefault(int(kp_id), []).append(
+                    (int(chunk_id), str(content_hash or ""))
+                )
+    digest = hashlib.sha256()
+    for kp_id, title in kp_rows:
+        digest.update(f"kp:{kp_id}:{title}\n".encode())
+        for chunk_id, content_hash in sorted(set(link_map.get(kp_id, []))):
+            digest.update(f"  {chunk_id}:{content_hash}\n".encode())
+    label = scope.cache_key if scope is not None else "all"
+    return f"{label}:{len(kp_rows)}:{digest.hexdigest()[:16]}"
+
+
+def _write_signature(session: Session, granularity: str, course_uuid: Optional[str]) -> None:
+    scope_mod = None
+    if course_uuid:
+        from app.services.knowledge import scope as scope_mod
+
+        target_scope = scope_mod.for_course(course_uuid)
+    else:
+        target_scope = None
+    if granularity == "knowledge_unit":
+        value = _corpus_signature(session, target_scope)
+    elif granularity == "semantic_segment":
+        value = _corpus_signature(session, target_scope)
+    else:
+        value = _kp_corpus_signature(session, target_scope)
+    if target_scope is not None:
+        # 单课构建只写该课签名，不能覆盖全库签名
+        _set_meta(session, f"signature:{granularity}:{target_scope.cache_key}", value)
+    else:
+        _set_meta(session, f"signature:{granularity}", value)
+    _set_meta(session, "model", MODEL_NAME)
+    _set_meta(session, "model_version", MODEL_VERSION)
+    _set_meta(session, "encoding_config_version", ENCODING_CONFIG_VERSION)
+    _set_meta(session, "index_version", DEFAULT_INDEX_VERSION)
+    _set_meta(session, "dim", str(EMBEDDING_DIM))
+    _set_meta(session, f"{granularity}:built_at", utcnow().isoformat() + "Z")
+
+
+def is_fresh(session: Session, scope=None, granularity: str = "knowledge_unit") -> bool:
+    """索引是否与当前内容一致（按粒度比较内容签名）。"""
+    if granularity == "knowledge_point":
+        current = _kp_corpus_signature(session, scope)
+    else:
+        current = _corpus_signature(session, scope)
+    key = (
+        f"signature:{granularity}:{scope.cache_key}"
+        if scope is not None
+        else f"signature:{granularity}"
+    )
+    from app.models import EmbeddingMeta
+
+    row = session.get(EmbeddingMeta, key)
+    return row is not None and row.value == current and row.value != ""
+
+
+# ---------------------------------------------------------------------------
+# Stale 标记（内容变更一致性）
+# ---------------------------------------------------------------------------
+
+
+def _coerce_ids(values: Iterable[int] | None) -> list[int]:
+    return sorted({int(value) for value in (values or [])})
+
+
+def mark_points_stale(session: Session, kp_ids: Iterable[int] | None) -> int:
+    """标记知识点聚合向量过期（不提交事务，由调用方统一提交）。"""
+    ids = _coerce_ids(kp_ids)
+    if not ids:
+        return 0
+    result = session.execute(
+        update(KnowledgePointVector)
+        .where(
+            KnowledgePointVector.kp_id.in_(ids),  # type: ignore[attr-defined]
+            KnowledgePointVector.model_name == MODEL_NAME,
+            KnowledgePointVector.model_version == MODEL_VERSION,
+            KnowledgePointVector.status == "ready",
+        )
+        .values(status="stale", updated_at=utcnow())
+    )
+    return int(result.rowcount or 0)
+
+
+def _related_kp_ids(session: Session, chunk_id: int) -> set[int]:
+    return {
+        int(row)
+        for row in session.exec(
+            select(ChunkKnowledgePoint.kp_id).where(
+                ChunkKnowledgePoint.chunk_id == chunk_id
+            )
+        ).all()
+    }
+
+
+def mark_chunk_stale(
+    session: Session,
+    chunk_id: int,
+    extra_kp_ids: Iterable[int] | None = None,
+) -> dict:
+    """内容/关联变更后：标记关联知识点 → 知识单元向量 → 语义片段为 stale。
+
+    顺序与需求一致：先标记关联知识点（聚合依据将变化），再标记知识单元向量，
+    最后标记该内容下的全部语义片段。不删除旧向量，重建时按内容版本覆盖；
+    检索只读取 ``status='ready'`` 且内容版本匹配的行，不会混用旧内容向量。
+    不提交事务（调用方与业务写入同一事务）。
+    """
+    kp_ids = _related_kp_ids(session, int(chunk_id)) | {int(i) for i in (extra_kp_ids or [])}
+    marked_kp = mark_points_stale(session, kp_ids)
+    unit = session.execute(
+        update(ChunkVector)
+        .where(
+            ChunkVector.chunk_id == int(chunk_id),
+            ChunkVector.model_name == MODEL_NAME,
+            ChunkVector.model_version == MODEL_VERSION,
+            ChunkVector.status == "ready",
+        )
+        .values(status="stale")
+    )
+    seg = session.execute(
+        update(SemanticSegment)
+        .where(
+            SemanticSegment.chunk_id == int(chunk_id),
+            SemanticSegment.model_name == MODEL_NAME,
+            SemanticSegment.model_version == MODEL_VERSION,
+            SemanticSegment.status == "ready",
+        )
+        .values(status="stale", updated_at=utcnow())
+    )
+    return {
+        "kp_points": marked_kp,
+        "unit_vectors": int(unit.rowcount or 0),
+        "segments": int(seg.rowcount or 0),
+    }
+
+
+def mark_all_stale(session: Session, granularity: Optional[str] = None) -> None:
+    """全部标记过期（重建失败恢复/诊断用，不提交）。"""
+    if granularity in (None, "knowledge_point"):
+        session.execute(
+            update(KnowledgePointVector).values(status="stale", updated_at=utcnow())
+        )
+    if granularity in (None, "knowledge_unit"):
+        session.execute(update(ChunkVector).values(status="stale"))
+    if granularity in (None, "semantic_segment"):
+        session.execute(update(SemanticSegment).values(status="stale", updated_at=utcnow()))
+
+
+# ---------------------------------------------------------------------------
+# 构建报告与台账
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BuildReport:
+    granularity: str = ""
+    total: int = 0
+    encoded: int = 0
+    skipped: int = 0
+    removed: int = 0
+    failed: list[int] = field(default_factory=list)
+    seconds: float = 0.0
+    details: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return {
+            "granularity": self.granularity,
+            "total": self.total,
+            "encoded": self.encoded,
+            "skipped": self.skipped,
+            "removed": self.removed,
+            "seconds": round(self.seconds, 2),
+            "failed": self.failed[:20],
+            **self.details,
+        }
+
+
+def _record_index(
+    session: Session,
+    *,
+    granularity: str,
+    report: BuildReport,
+    status: str = "ready",
+) -> None:
+    if granularity == "knowledge_unit":
+        built_count = int(
+            session.exec(
+                select(func.count()).select_from(ChunkVector).where(
+                    ChunkVector.model_name == MODEL_NAME,
+                    ChunkVector.model_version == MODEL_VERSION,
+                    ChunkVector.status == "ready",
+                )
+            ).one()
+        )
+    elif granularity == "semantic_segment":
+        built_count = int(
+            session.exec(
+                select(func.count()).select_from(SemanticSegment).where(
+                    SemanticSegment.model_name == MODEL_NAME,
+                    SemanticSegment.model_version == MODEL_VERSION,
+                    SemanticSegment.status == "ready",
+                )
+            ).one()
+        )
+    else:
+        built_count = int(
+            session.exec(
+                select(func.count()).select_from(KnowledgePointVector).where(
+                    KnowledgePointVector.model_name == MODEL_NAME,
+                    KnowledgePointVector.model_version == MODEL_VERSION,
+                    KnowledgePointVector.status == "ready",
+                )
+            ).one()
+        )
+    row = KnowledgeIndex(
+        index_type=granularity,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+        corpus_revision=f"ke2-{report.total}",
+        encoding_config_version=ENCODING_CONFIG_VERSION,
+        index_version=DEFAULT_INDEX_VERSION,
+        status=status,
+        total_count=report.total,
+        built_count=built_count,
+        failed_count=len(report.failed),
+        created_at=utcnow(),
+        activated_at=utcnow() if status == "ready" else None,
+    )
+    session.add(row)
+    session.commit()
+
+
+def _progress(progress: Optional[Callable[[str], None]], message: str) -> None:
+    if progress:
+        progress(message)
+
+
+# ---------------------------------------------------------------------------
+# 知识单元级向量构建
+# ---------------------------------------------------------------------------
+
+
+def build_unit_index(
+    session: Session,
+    course_uuid: Optional[str] = None,
+    *,
+    force: bool = False,
+    batch: Optional[int] = None,
+    progress: Optional[Callable[[str], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    record: bool = True,
+    chunk_filter: Optional[Callable[[int], bool]] = None,
+) -> BuildReport:
+    """构建/补齐知识单元级向量（每条规范知识内容一行）。"""
+    started = time.time()
+    report = BuildReport(granularity="knowledge_unit")
+    rows = _visible_target_chunks(session, course_uuid, chunk_filter)
+    report.total = len(rows)
+    if not rows:
+        report.seconds = time.time() - started
+        return report
+
+    chunk_ids = [int(row[0]) for row in rows]
+    links: dict[int, list[int]] = {cid: [] for cid in chunk_ids}
+    for start in range(0, len(chunk_ids), 500):
+        part = chunk_ids[start : start + 500]
+        for chunk_id, kp_id in session.exec(
+            select(ChunkKnowledgePoint.chunk_id, ChunkKnowledgePoint.kp_id).where(
+                ChunkKnowledgePoint.chunk_id.in_(part)  # type: ignore[attr-defined]
+            )
+        ).all():
+            links.setdefault(int(chunk_id), []).append(int(kp_id))
+
+    existing = {}
+    if force:
+        # 先删目标范围旧向量，再全部重编码；删除后 existing 为空
+        if course_uuid:
+            stale_ids = chunk_ids
+        else:
+            stale_ids = [int(cid) for cid in session.exec(select(ChunkVector.chunk_id)).all()]
+        if stale_ids:
+            for start in range(0, len(stale_ids), 500):
+                part = stale_ids[start : start + 500]
+                session.exec(
+                    delete(ChunkVector).where(
+                        ChunkVector.chunk_id.in_(part),  # type: ignore[attr-defined]
+                        ChunkVector.model_name == MODEL_NAME,
+                        ChunkVector.model_version == MODEL_VERSION,
+                    )
+                )
+            session.commit()
+            report.removed = len(stale_ids)
+        existing_rows = []
+    else:
+        existing_rows = session.exec(
+            select(
+                ChunkVector.chunk_id,
+                ChunkVector.content_hash,
+                ChunkVector.content_version,
+                ChunkVector.encoding_config_version,
+                ChunkVector.dimension,
+                ChunkVector.status,
+                ChunkVector.index_version,
+                ChunkVector.knowledge_point_ids,
+            ).where(
+                ChunkVector.model_name == MODEL_NAME,
+                ChunkVector.model_version == MODEL_VERSION,
+            )
+        ).all()
+    for (
+        cid,
+        content_hash,
+        content_version,
+        config_ver,
+        dimension,
+        status,
+        index_ver,
+        kp_json_old,
+    ) in existing_rows:
+        existing[int(cid)] = (
+            str(content_hash or ""),
+            str(content_version or ""),
+            str(config_ver or ""),
+            int(dimension),
+            str(status or ""),
+            str(index_ver or ""),
+            str(kp_json_old or "[]"),
+        )
+
+    embedder = embedding.get_embedder()
+    try:
+        embedder._ensure_loaded()  # noqa: SLF001 - 提前暴露缺模型
+    except embedding.EmbeddingUnavailable:
+        raise
+
+    todo: list[tuple[int, str, str, int]] = []
+    fresh_ids: list[int] = []
+    metadata_updates: list[tuple[str, str, int]] = []
+    for chunk_id, _title, content, content_hash in rows:
+        cid = int(chunk_id)
+        sha = str(content_hash or embedding.text_signature(content or ""))
+        have = existing.get(cid)
+        kp_json = json.dumps(sorted(set(links.get(cid, []))), ensure_ascii=False)
+        same_content = bool(
+            have
+            and have[0] == sha
+            and have[1] == sha
+            and have[2] == ENCODING_CONFIG_VERSION
+            and have[3] == EMBEDDING_DIM
+            and have[4] == "ready"
+        )
+        if not force and same_content:
+            report.skipped += 1
+            # 向量内容一致可直接复用，但索引版本/关联快照字段需要同步到当前口径
+            if have[5] != DEFAULT_INDEX_VERSION or have[6] != kp_json:
+                metadata_updates.append((DEFAULT_INDEX_VERSION, kp_json, cid))
+            continue
+        # stale 但内容/配置/维度一致：无需重新编码，只需恢复 ready 并更新关联快照
+        revive = bool(
+            not force
+            and have
+            and have[0] == sha
+            and have[2] == ENCODING_CONFIG_VERSION
+            and have[3] == EMBEDDING_DIM
+        )
+        if revive:
+            session.exec(
+                update(ChunkVector)
+                .where(
+                    ChunkVector.chunk_id == cid,
+                    ChunkVector.model_name == MODEL_NAME,
+                    ChunkVector.model_version == MODEL_VERSION,
+                )
+                .values(
+                    status="ready",
+                    content_version=sha,
+                    index_version=DEFAULT_INDEX_VERSION,
+                    knowledge_point_ids=kp_json,
+                )
+            )
+            fresh_ids.append(cid)
+            report.skipped += 1
+            continue
+        todo.append((cid, sha, _chunk_text_for_embedding(content or ""), len(links.get(cid, []))))
+
+    if metadata_updates:
+        from sqlalchemy import text
+
+        session.execute(
+            text(
+                "UPDATE mm_chunk_vector SET index_version=:index_ver, "
+                "knowledge_point_ids=:kp_json WHERE chunk_id=:cid "
+                "AND model_name=:model_name AND model_version=:model_version"
+            ),
+            [
+                {
+                    "index_ver": index_ver,
+                    "kp_json": kp_json,
+                    "cid": cid,
+                    "model_name": MODEL_NAME,
+                    "model_version": MODEL_VERSION,
+                }
+                for index_ver, kp_json, cid in metadata_updates
+            ],
+        )
+        session.commit()
+    if fresh_ids:
+        session.commit()
+
+    todo.sort(key=lambda item: len(item[2]))
+    batch_size = max(1, int(batch or WRITE_BATCH))
+    logger.info(
+        "知识单元索引待编码 %s 条（跳过 %s，批 %s）",
+        len(todo),
+        report.skipped,
+        batch_size,
+    )
+    for start in range(0, len(todo), batch_size):
+        if should_stop is not None and should_stop():
+            report.details["stopped"] = True
+            break
+        part = todo[start : start + batch_size]
+        try:
+            vectors = embedder.encode([text for _, _, text, _ in part])
+        except Exception as exc:  # noqa: BLE001 - 单批失败保留可续跑
+            logger.warning("知识单元编码失败（第 %s 批）：%s", start // batch_size, exc)
+            report.failed.extend(cid for cid, _, _, _ in part)
+            continue
+        now = utcnow()
+        write_rows = [
+            {
+                "chunk_id": cid,
+                "model_name": MODEL_NAME,
+                "model_version": MODEL_VERSION,
+                "dimension": EMBEDDING_DIM,
+                "vector_data": _to_blob(vector),
+                "content_hash": sha,
+                "content_version": sha,
+                "encoding_config_version": ENCODING_CONFIG_VERSION,
+                "index_version": DEFAULT_INDEX_VERSION,
+                "knowledge_point_ids": json.dumps(
+                    sorted(set(links.get(cid, []))), ensure_ascii=False
+                ),
+                "status": "ready",
+                "created_at": now,
+            }
+            for (cid, sha, _text, _n), vector in zip(part, vectors)
+        ]
+        session.execute(
+            ChunkVector.__table__.insert().prefix_with("OR REPLACE"), write_rows
+        )
+        session.commit()
+        report.encoded += len(part)
+        done = start + len(part)
+        if done % PROGRESS_EVERY < batch_size or done == len(todo):
+            elapsed = time.time() - started
+            rate = report.encoded / elapsed if elapsed > 0 else 0.0
+            _progress(
+                progress,
+                f"知识单元索引 {done}/{len(todo)}（{rate:.1f} 条/秒，{elapsed:.0f}s）",
+            )
+
+    session.commit()
+    report.seconds = time.time() - started
+    if chunk_filter is None:
+        _write_signature(session, "knowledge_unit", course_uuid)
+        session.commit()
+        if record and not course_uuid:
+            _record_index(session, granularity="knowledge_unit", report=report)
+    invalidate_cache()
+    logger.info("知识单元索引完成：%s", report.as_dict())
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 语义片段级向量构建
+# ---------------------------------------------------------------------------
+
+
+def _segment_rows_for_chunk(session: Session, chunk_id: int) -> list[SemanticSegment]:
+    return list(
+        session.exec(
+            select(SemanticSegment)
+            .where(
+                SemanticSegment.chunk_id == chunk_id,
+                SemanticSegment.model_name == MODEL_NAME,
+                SemanticSegment.model_version == MODEL_VERSION,
+            )
+            .order_by(SemanticSegment.segment_index.asc())  # type: ignore[attr-defined]
+        ).all()
+    )
+
+
+def build_segment_index(
+    session: Session,
+    course_uuid: Optional[str] = None,
+    *,
+    force: bool = False,
+    batch: Optional[int] = None,
+    progress: Optional[Callable[[str], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    record: bool = True,
+    chunk_filter: Optional[Callable[[int], bool]] = None,
+) -> BuildReport:
+    """构建/补齐语义片段级索引（长内容按结构边界拆分，单片段复用单元向量）。"""
+    started = time.time()
+    report = BuildReport(granularity="semantic_segment")
+    rows = _visible_target_chunks(session, course_uuid, chunk_filter)
+    report.total = len(rows)
+    if not rows:
+        report.seconds = time.time() - started
+        return report
+    chunk_ids = [int(row[0]) for row in rows]
+
+    links: dict[int, list[int]] = {cid: [] for cid in chunk_ids}
+    for start in range(0, len(chunk_ids), 500):
+        part = chunk_ids[start : start + 500]
+        for chunk_id, kp_id in session.exec(
+            select(ChunkKnowledgePoint.chunk_id, ChunkKnowledgePoint.kp_id).where(
+                ChunkKnowledgePoint.chunk_id.in_(part)  # type: ignore[attr-defined]
+            )
+        ).all():
+            links.setdefault(int(chunk_id), []).append(int(kp_id))
+
+    # 每个 chunk 现有片段摘要（判断是否需要重建，避免逐块加载正文与 BLOB）
+    segment_summary: dict[int, list[tuple[str, str, str, int, str]]] = {}
+    for chunk_id, content_version, status, config_ver, dimension, index_ver in session.exec(
+        select(
+            SemanticSegment.chunk_id,
+            SemanticSegment.content_version,
+            SemanticSegment.status,
+            SemanticSegment.encoding_config_version,
+            SemanticSegment.embedding_dimension,
+            SemanticSegment.index_version,
+        ).where(
+            SemanticSegment.model_name == MODEL_NAME,
+            SemanticSegment.model_version == MODEL_VERSION,
+        )
+    ).all():
+        segment_summary.setdefault(int(chunk_id), []).append(
+            (
+                str(content_version or ""),
+                str(status or ""),
+                str(config_ver or ""),
+                int(dimension),
+                str(index_ver or ""),
+            )
+        )
+
+    embedder = embedding.get_embedder()
+    try:
+        embedder._ensure_loaded()  # noqa: SLF001
+    except embedding.EmbeddingUnavailable:
+        raise
+
+    batch_size = max(1, int(batch or 120))
+    processed_chunks = 0
+    # (chunk_id, content_hash, drafts, unit_normalized_text)
+    pending: list[tuple[int, str, list[segmenter.SegmentDraft], str]] = []
+
+    def flush(target_chunks: list[tuple[int, str, list[segmenter.SegmentDraft], str]]) -> None:
+        if not target_chunks:
+            return
+        # 收集需要编码的片段；单片段且与知识单元编码文本一致时直接复用单元向量
+        unit_vectors: dict[int, tuple[str, bytes]] = {}
+        ids = [chunk_id for chunk_id, _, _, _ in target_chunks]
+        for cid in ids:
+            row = session.exec(
+                select(
+                    ChunkVector.content_version,
+                    ChunkVector.content_hash,
+                    ChunkVector.vector_data,
+                    ChunkVector.encoding_config_version,
+                    ChunkVector.dimension,
+                    ChunkVector.status,
+                ).where(
+                    ChunkVector.chunk_id == cid,
+                    ChunkVector.model_name == MODEL_NAME,
+                    ChunkVector.model_version == MODEL_VERSION,
+                )
+            ).first()
+            if row is not None:
+                cv, ch, blob, cfg, dim, status = row
+                if (
+                    str(cv or ch or "") and str(cfg or "") == ENCODING_CONFIG_VERSION
+                    and int(dim) == EMBEDDING_DIM and str(status) == "ready"
+                ):
+                    unit_vectors[cid] = (str(cv or ch), bytes(blob))
+
+        encoded_by_hash: dict[str, bytes] = {}
+        to_encode: list[tuple[str, str]] = []  # (hash, normalized text)
+        queued_keys: set[str] = set()
+        records: list[dict] = []
+        reused = 0
+        now = utcnow()
+        for chunk_id, sha, drafts, unit_norm in target_chunks:
+            unit = unit_vectors.get(chunk_id)
+            for draft in drafts:
+                normalized = _chunk_text_for_embedding(draft.content)
+                key = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+                blob: Optional[bytes] = None
+                if (
+                    unit is not None
+                    and unit[0] == sha
+                    and normalized == unit_norm
+                    and len(drafts) == 1
+                ):
+                    blob = unit[1]
+                    reused += 1
+                else:
+                    if normalized in encoded_by_hash:
+                        blob = encoded_by_hash[normalized]
+                        reused += 1
+                    elif key in encoded_by_hash:
+                        blob = encoded_by_hash[key]
+                        reused += 1
+                    elif key not in queued_keys:
+                        queued_keys.add(key)
+                        to_encode.append((key, normalized))
+                records.append(
+                    {
+                        "chunk_id": chunk_id,
+                        "draft": draft,
+                        "key": key,
+                        "pre_vector": blob,
+                        "content_version": sha,
+                        "kp_ids": json.dumps(
+                            sorted(set(links.get(chunk_id, []))), ensure_ascii=False
+                        ),
+                        "now": now,
+                    }
+                )
+        if to_encode:
+            texts = [text for _, text in to_encode]
+            try:
+                vectors = embedder.encode(texts)
+                for (key, _text), vector in zip(to_encode, vectors):
+                    blob = _to_blob(vector)
+                    encoded_by_hash[key] = blob
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("语义片段编码失败：%s", exc)
+                report.failed.extend(cid for cid, _, _, _ in target_chunks)
+                return
+        if not records:
+            return
+        # 先删除这些 chunk 的旧片段（含 stale），再写入新片段
+        for chunk_id in ids:
+            session.exec(
+                delete(SemanticSegment).where(
+                    SemanticSegment.chunk_id == chunk_id,
+                    SemanticSegment.model_name == MODEL_NAME,
+                    SemanticSegment.model_version == MODEL_VERSION,
+                )
+            )
+        write_rows = []
+        for rec in records:
+            draft = rec["draft"]
+            blob = rec["pre_vector"] if rec["pre_vector"] is not None else encoded_by_hash.get(rec["key"])
+            if blob is None:
+                report.failed.append(rec["chunk_id"])
+                continue
+            write_rows.append(
+                {
+                    "chunk_id": rec["chunk_id"],
+                    "parent_knowledge_id": rec["chunk_id"],
+                    "knowledge_point_ids": rec["kp_ids"],
+                    "segment_index": draft.index,
+                    "original_content": draft.original_content,
+                    "content": draft.content,
+                    "context": draft.context_json(),
+                    "heading_path": draft.heading_path,
+                    "content_hash": draft.content_hash,
+                    "char_count": draft.char_count,
+                    "token_count": draft.token_count,
+                    "model_name": MODEL_NAME,
+                    "model_version": MODEL_VERSION,
+                    "embedding_dimension": EMBEDDING_DIM,
+                    "encoding_config_version": ENCODING_CONFIG_VERSION,
+                    "content_version": rec["content_version"],
+                    "index_version": DEFAULT_INDEX_VERSION,
+                    "vector_data": blob,
+                    "status": "ready",
+                    "encoded_at": rec["now"],
+                    "created_at": rec["now"],
+                    "updated_at": rec["now"],
+                }
+            )
+        if write_rows:
+            session.execute(
+                SemanticSegment.__table__.insert().prefix_with("OR REPLACE"), write_rows
+            )
+            session.commit()
+        report.encoded += len(write_rows)
+        report.details["reused_vectors"] = report.details.get("reused_vectors", 0) + reused
+        report.details["segments"] = report.details.get("segments", 0) + len(write_rows)
+
+    def bump_processed(count: int) -> None:
+        nonlocal processed_chunks
+        processed_chunks += count
+
+    # 先处理不需要重建的 chunk
+    for chunk_id, _title, content, content_hash in rows:
+        cid = int(chunk_id)
+        sha = str(content_hash or embedding.text_signature(content or ""))
+        existing_rows = segment_summary.get(cid, [])
+        up_to_date = bool(
+            not force
+            and existing_rows
+            and all(
+                status == "ready"
+                and content_version == sha
+                and config_ver == ENCODING_CONFIG_VERSION
+                and dimension == EMBEDDING_DIM
+                and index_ver == DEFAULT_INDEX_VERSION
+                for content_version, status, config_ver, dimension, index_ver in existing_rows
+            )
+        )
+        if up_to_date:
+            report.skipped += 1
+            continue
+        drafts = segmenter.split_semantic_segments(content or "", title=_title or "")
+        pending.append((cid, sha, drafts, _chunk_text_for_embedding(content or "")))
+        if len(pending) >= batch_size:
+            if should_stop is not None and should_stop():
+                report.details["stopped"] = True
+                break
+            flush(pending)
+            bump_processed(len(pending))
+            pending = []
+            elapsed = time.time() - started
+            _progress(
+                progress,
+                f"语义片段索引：已处理 {report.skipped + processed_chunks} 内容块 / "
+                f"写入 {report.encoded} 片段（{elapsed:.0f}s）",
+            )
+    if pending:
+        flush(pending)
+        bump_processed(len(pending))
+
+    session.commit()
+    report.seconds = time.time() - started
+    if chunk_filter is None:
+        _write_signature(session, "semantic_segment", course_uuid)
+        session.commit()
+        if record and not course_uuid:
+            _record_index(session, granularity="semantic_segment", report=report)
+    invalidate_cache()
+    logger.info("语义片段索引完成：%s", report.as_dict())
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 知识点级聚合语义向量构建
+# ---------------------------------------------------------------------------
+
+
+def _first_excerpt(content: str, limit: int = 180) -> str:
+    """取内容开头一段可读摘要（去掉表格分隔线与多余空白），不参与检索打分。"""
+    text = _chunk_text_for_embedding(content or "")
+    return text[:limit].strip()
+
+
+def build_point_description(
+    session: Session,
+    point: KnowledgePoint,
+    *,
+    max_chars: int = KP_DESCRIPTION_MAX_CHARS,
+    max_chunks: int = KP_SOURCE_CHUNKS,
+) -> tuple[str, int, list[tuple[int, str]]]:
+    """由知识点标题 + 关联规范知识内容生成聚合语义描述与来源版本。
+
+    返回 ``(描述文本, 来源块数, [(chunk_id, content_hash), ...])``。描述包含知识点
+    标题和若干关联正文的代表性摘录，而不是只编码标题；来源列表用于内容版本计算。
+    """
+    rows = session.exec(
+        select(
+            KnowledgeChunk.id,
+            KnowledgeChunk.title,
+            KnowledgeChunk.content,
+            KnowledgeChunk.content_hash,
+            ChunkKnowledgePoint.relation_type,
+            ChunkKnowledgePoint.order_index,
+        )
+        .join(ChunkKnowledgePoint, ChunkKnowledgePoint.chunk_id == KnowledgeChunk.id)
+        .where(
+            ChunkKnowledgePoint.kp_id == int(point.id or 0),
+            KnowledgeChunk.status == "published",
+            KnowledgeChunk.quality_status == "approved",
+        )
+        .order_by(  # type: ignore[attr-defined]
+            ChunkKnowledgePoint.order_index.asc(),
+            KnowledgeChunk.id.asc(),
+        )
+    ).all()
+    # 排序：core 优先，再按阅读顺序
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            0 if str(row[4]) == "core" else 1,
+            int(row[5] or 0),
+            int(row[0]),
+        ),
+    )
+    seen: set[int] = set()
+    sources: list[tuple[int, str]] = []
+    lines = [f"知识点：{point.code} {point.title}".strip()]
+    used_chunks = 0
+    for chunk_id, title, content, content_hash, _relation, _order in ordered:
+        cid = int(chunk_id)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        sources.append((cid, str(content_hash or embedding.text_signature(content or ""))))
+        if used_chunks >= max_chunks:
+            continue
+        excerpt = _first_excerpt(content or "", 180)
+        if not excerpt:
+            continue
+        label = (title or "").strip()[:80]
+        lines.append(f"{label}：{excerpt}" if label else excerpt)
+        used_chunks += 1
+    text = "\n".join(lines)
+    return text[:max_chars], used_chunks, sources
+
+
+def _kp_content_version(title: str, sources: list[tuple[int, str]]) -> str:
+    digest = hashlib.sha256()
+    digest.update(f"{title}\n".encode("utf-8"))
+    for chunk_id, content_hash in sorted(set(sources)):
+        digest.update(f"{chunk_id}:{content_hash}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def build_point_index(
+    session: Session,
+    course_uuid: Optional[str] = None,
+    *,
+    force: bool = False,
+    batch: Optional[int] = None,
+    progress: Optional[Callable[[str], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    record: bool = True,
+) -> BuildReport:
+    """构建/补齐知识点级聚合语义向量（每个知识点一行）。"""
+    started = time.time()
+    report = BuildReport(granularity="knowledge_point")
+    stmt = select(
+        KnowledgePoint.id,
+        KnowledgePoint.course_id,
+        KnowledgePoint.title,
+        KnowledgePoint.code,
+    ).where(KnowledgePoint.status == "published")
+    if course_uuid:
+        course = session.exec(select(Course).where(Course.course_uuid == course_uuid)).first()
+        if course is None or course.id is None:
+            report.seconds = time.time() - started
+            return report
+        stmt = stmt.where(KnowledgePoint.course_id == int(course.id))
+    rows = list(session.exec(stmt.order_by(KnowledgePoint.id.asc())).all())  # type: ignore[attr-defined]
+    report.total = len(rows)
+    if not rows:
+        report.seconds = time.time() - started
+        return report
+
+    existing = {}
+    for row in session.exec(
+        select(
+            KnowledgePointVector.kp_id,
+            KnowledgePointVector.content_version,
+            KnowledgePointVector.encoding_config_version,
+            KnowledgePointVector.embedding_dimension,
+            KnowledgePointVector.status,
+        ).where(
+            KnowledgePointVector.model_name == MODEL_NAME,
+            KnowledgePointVector.model_version == MODEL_VERSION,
+        )
+    ).all():
+        existing[int(row[0])] = (
+            str(row[1] or ""),
+            str(row[2] or ""),
+            int(row[3]),
+            str(row[4] or ""),
+        )
+
+    embedder = embedding.get_embedder()
+    try:
+        embedder._ensure_loaded()  # noqa: SLF001
+    except embedding.EmbeddingUnavailable:
+        raise
+
+    todo: list[tuple[int, int, str, str, int, str]] = []
+    for kp_id, course_id, title, _code in rows:
+        point = session.get(KnowledgePoint, int(kp_id))
+        if point is None:
+            continue
+        description, count, sources = build_point_description(session, point)
+        version = _kp_content_version(title or "", sources)
+        have = existing.get(int(kp_id))
+        same_content = bool(
+            not force
+            and have
+            and have[0] == version
+            and have[1] == ENCODING_CONFIG_VERSION
+            and have[2] == EMBEDDING_DIM
+            and have[3] == "ready"
+        )
+        if same_content:
+            report.skipped += 1
+            continue
+        revive = bool(
+            not force
+            and have
+            and have[0] == version
+            and have[1] == ENCODING_CONFIG_VERSION
+            and have[2] == EMBEDDING_DIM
+        )
+        if revive:
+            session.exec(
+                update(KnowledgePointVector)
+                .where(
+                    KnowledgePointVector.kp_id == int(kp_id),
+                    KnowledgePointVector.model_name == MODEL_NAME,
+                    KnowledgePointVector.model_version == MODEL_VERSION,
+                )
+                .values(
+                    status="ready",
+                    index_version=DEFAULT_INDEX_VERSION,
+                    updated_at=utcnow(),
+                )
+            )
+            report.skipped += 1
+            continue
+        todo.append(
+            (
+                int(kp_id),
+                int(course_id),
+                _chunk_text_for_embedding(description),
+                version,
+                count,
+                description,
+            )
+        )
+    session.commit()
+    if force:
+        ids = [int(row[0]) for row in rows]
+        if course_uuid:
+            session.exec(
+                delete(KnowledgePointVector).where(
+                    KnowledgePointVector.kp_id.in_(ids),  # type: ignore[attr-defined]
+                    KnowledgePointVector.model_name == MODEL_NAME,
+                    KnowledgePointVector.model_version == MODEL_VERSION,
+                )
+            )
+        else:
+            session.exec(
+                delete(KnowledgePointVector).where(
+                    KnowledgePointVector.model_name == MODEL_NAME,
+                    KnowledgePointVector.model_version == MODEL_VERSION
+                )
+            )
+        session.commit()
+        report.removed = len(todo)
+        # force 时 todo 已包含全部需要重建的知识点；删除后照常写入
+
+    batch_size = max(1, int(batch or 32))
+    for start in range(0, len(todo), batch_size):
+        if should_stop is not None and should_stop():
+            report.details["stopped"] = True
+            break
+        part = todo[start : start + batch_size]
+        try:
+            vectors = embedder.encode([item[2] for item in part])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("知识点编码失败：%s", exc)
+            report.failed.extend(item[0] for item in part)
+            continue
+        now = utcnow()
+        for (kp_id, course_id, _text, version, count, description), vector in zip(part, vectors):
+            row = session.exec(
+                select(KnowledgePointVector).where(
+                    KnowledgePointVector.kp_id == kp_id,
+                    KnowledgePointVector.model_name == MODEL_NAME,
+                    KnowledgePointVector.model_version == MODEL_VERSION,
+                )
+            ).first()
+            if row is None:
+                row = KnowledgePointVector(
+                    kp_id=kp_id,
+                    course_id=course_id,
+                    model_name=MODEL_NAME,
+                    model_version=MODEL_VERSION,
+                    embedding_dimension=EMBEDDING_DIM,
+                    encoding_config_version=ENCODING_CONFIG_VERSION,
+                    content_version=version,
+                    index_version=DEFAULT_INDEX_VERSION,
+                    description=description,
+                    source_chunk_count=count,
+                    vector_data=_to_blob(vector),
+                    status="ready",
+                    encoded_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            else:
+                row.course_id = course_id
+                row.embedding_dimension = EMBEDDING_DIM
+                row.encoding_config_version = ENCODING_CONFIG_VERSION
+                row.content_version = version
+                row.index_version = DEFAULT_INDEX_VERSION
+                row.description = description
+                row.source_chunk_count = count
+                row.vector_data = _to_blob(vector)
+                row.status = "ready"
+                row.encoded_at = now
+                row.updated_at = now
+            session.add(row)
+        session.commit()
+        report.encoded += len(part)
+        _progress(progress, f"知识点索引 {min(start + len(part), len(todo))}/{len(todo)}")
+
+    report.seconds = time.time() - started
+    _write_signature(session, "knowledge_point", course_uuid)
+    session.commit()
+    if record and not course_uuid:
+        _record_index(session, granularity="knowledge_point", report=report)
+    invalidate_cache()
+    logger.info("知识点索引完成：%s", report.as_dict())
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 统一编排
+# ---------------------------------------------------------------------------
+
+
+def build_all_indexes(
+    session: Session,
+    course_uuid: Optional[str] = None,
+    *,
+    force: bool = False,
+    batch: Optional[int] = None,
+    granularities: Iterable[str] = ("knowledge_unit", "semantic_segment", "knowledge_point"),
+    progress: Optional[Callable[[str], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    chunk_filter: Optional[Callable[[int], bool]] = None,
+) -> dict[str, BuildReport]:
+    """按依赖顺序构建三套索引：知识单元 → 语义片段 → 知识点聚合。"""
+    selected = set(granularities)
+    reports: dict[str, BuildReport] = {}
+    if "knowledge_unit" in selected:
+        reports["knowledge_unit"] = build_unit_index(
+            session,
+            course_uuid,
+            force=force,
+            batch=batch,
+            progress=progress,
+            should_stop=should_stop,
+            chunk_filter=chunk_filter,
+        )
+    if "semantic_segment" in selected:
+        reports["semantic_segment"] = build_segment_index(
+            session,
+            course_uuid,
+            force=force,
+            batch=batch,
+            progress=progress,
+            should_stop=should_stop,
+            chunk_filter=chunk_filter,
+        )
+    if "knowledge_point" in selected:
+        reports["knowledge_point"] = build_point_index(
+            session,
+            course_uuid,
+            force=force,
+            batch=batch,
+            progress=progress,
+            should_stop=should_stop,
+        )
+    return reports
+
+
+# ---------------------------------------------------------------------------
+# 矩阵缓存与加载
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class MatrixStore:
+    """一份只读向量矩阵（全库唯一）。"""
+
+    ids: np.ndarray  # (n,) int64
+    vectors: np.ndarray  # (n, dim) float32, L2 归一化
+    dim: int
+    model: str
+    model_version: str
+    encoding_config_version: str
+    # 仅语义片段有：父级知识内容 id
+    parent_ids: Optional[np.ndarray] = None
+    id_to_row: dict = field(default_factory=dict)
+
+    @property
+    def size(self) -> int:
+        return int(self.ids.size)
+
+    def __post_init__(self) -> None:
+        if not self.id_to_row and self.ids.size:
+            self.id_to_row = {int(cid): i for i, cid in enumerate(self.ids)}
+
+
+_cache_lock = threading.Lock()
+_build_lock = threading.Lock()
+_stores: dict[str, MatrixStore] = {}
+_generation = 0
+
+
+def invalidate_cache() -> None:
+    """清空三份矩阵缓存（内容/向量写入后调用）。"""
+    global _stores, _generation
+    with _cache_lock:
+        _stores = {}
+        _generation += 1
+
+
+def _normalize_matrix(matrix: np.ndarray) -> np.ndarray:
+    if matrix.size == 0:
+        return matrix
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return matrix / norms
+
+
+def _empty_store(kind: str) -> MatrixStore:
+    return MatrixStore(
+        ids=np.zeros((0,), dtype=np.int64),
+        vectors=np.zeros((0, EMBEDDING_DIM), dtype=np.float32),
+        dim=EMBEDDING_DIM,
+        model=MODEL_NAME,
+        model_version=MODEL_VERSION,
+        encoding_config_version=ENCODING_CONFIG_VERSION,
+        parent_ids=np.zeros((0,), dtype=np.int64) if kind == "segment" else None,
+    )
+
+
+def _load_unit_store(session: Session) -> MatrixStore:
+    rows = session.exec(
+        select(ChunkVector.chunk_id, ChunkVector.vector_data)
+        .join(KnowledgeChunk, KnowledgeChunk.id == ChunkVector.chunk_id)
+        .where(
+            ChunkVector.model_name == MODEL_NAME,
+            ChunkVector.model_version == MODEL_VERSION,
+            ChunkVector.dimension == EMBEDDING_DIM,
+            ChunkVector.encoding_config_version == ENCODING_CONFIG_VERSION,
+            ChunkVector.status == "ready",
+            ChunkVector.content_version == KnowledgeChunk.content_hash,
+            KnowledgeChunk.status == "published",
+            KnowledgeChunk.quality_status == "approved",
+        )
+        .order_by(ChunkVector.chunk_id.asc())  # type: ignore[attr-defined]
+    ).all()
+    if not rows:
+        return _empty_store("unit")
+    ids = np.fromiter((int(row[0]) for row in rows), dtype=np.int64, count=len(rows))
+    matrix = np.empty((len(rows), EMBEDDING_DIM), dtype=np.float32)
+    for index, row in enumerate(rows):
+        matrix[index] = _from_blob(row[1])
+    return MatrixStore(
+        ids=ids,
+        vectors=_normalize_matrix(matrix),
+        dim=EMBEDDING_DIM,
+        model=MODEL_NAME,
+        model_version=MODEL_VERSION,
+        encoding_config_version=ENCODING_CONFIG_VERSION,
+    )
+
+
+def _load_segment_store(session: Session) -> MatrixStore:
+    rows = session.exec(
+        select(SemanticSegment.id, SemanticSegment.chunk_id, SemanticSegment.vector_data)
+        .join(KnowledgeChunk, KnowledgeChunk.id == SemanticSegment.chunk_id)
+        .where(
+            SemanticSegment.model_name == MODEL_NAME,
+            SemanticSegment.model_version == MODEL_VERSION,
+            SemanticSegment.embedding_dimension == EMBEDDING_DIM,
+            SemanticSegment.encoding_config_version == ENCODING_CONFIG_VERSION,
+            SemanticSegment.status == "ready",
+            SemanticSegment.content_version == KnowledgeChunk.content_hash,
+            KnowledgeChunk.status == "published",
+            KnowledgeChunk.quality_status == "approved",
+        )
+        .order_by(SemanticSegment.id.asc())  # type: ignore[attr-defined]
+    ).all()
+    if not rows:
+        return _empty_store("segment")
+    ids = np.fromiter((int(row[0]) for row in rows), dtype=np.int64, count=len(rows))
+    parent_ids = np.fromiter((int(row[1]) for row in rows), dtype=np.int64, count=len(rows))
+    matrix = np.empty((len(rows), EMBEDDING_DIM), dtype=np.float32)
+    for index, row in enumerate(rows):
+        matrix[index] = _from_blob(row[2])
+    return MatrixStore(
+        ids=ids,
+        vectors=_normalize_matrix(matrix),
+        dim=EMBEDDING_DIM,
+        model=MODEL_NAME,
+        model_version=MODEL_VERSION,
+        encoding_config_version=ENCODING_CONFIG_VERSION,
+        parent_ids=parent_ids,
+    )
+
+
+def _current_point_versions(session: Session) -> dict[int, str]:
+    """批量计算每个知识点当前聚合内容版本（防止旧版本聚合向量被使用）。"""
+    titles = {
+        int(kp_id): str(title or "")
+        for kp_id, title in session.exec(
+            select(KnowledgePoint.id, KnowledgePoint.title).where(
+                KnowledgePoint.status == "published"
+            )
+        ).all()
+    }
+    if not titles:
+        return {}
+    sources: dict[int, list[tuple[int, str]]] = {kp_id: [] for kp_id in titles}
+    rows = session.exec(
+        select(
+            ChunkKnowledgePoint.kp_id,
+            KnowledgeChunk.id,
+            KnowledgeChunk.content_hash,
+        )
+        .join(KnowledgeChunk, KnowledgeChunk.id == ChunkKnowledgePoint.chunk_id)
+        .where(
+            KnowledgeChunk.status == "published",
+            KnowledgeChunk.quality_status == "approved",
+        )
+    ).all()
+    for kp_id, chunk_id, content_hash in rows:
+        if int(kp_id) in sources:
+            sources[int(kp_id)].append((int(chunk_id), str(content_hash or "")))
+    return {
+        kp_id: _kp_content_version(title, sources.get(kp_id, []))
+        for kp_id, title in titles.items()
+    }
+
+
+def _load_point_store(session: Session) -> MatrixStore:
+    rows = session.exec(
+        select(
+            KnowledgePointVector.kp_id,
+            KnowledgePointVector.vector_data,
+            KnowledgePointVector.content_version,
+        )
+        .join(KnowledgePoint, KnowledgePoint.id == KnowledgePointVector.kp_id)
+        .where(
+            KnowledgePointVector.model_name == MODEL_NAME,
+            KnowledgePointVector.model_version == MODEL_VERSION,
+            KnowledgePointVector.embedding_dimension == EMBEDDING_DIM,
+            KnowledgePointVector.encoding_config_version == ENCODING_CONFIG_VERSION,
+            KnowledgePointVector.status == "ready",
+            KnowledgePoint.status == "published",
+        )
+        .order_by(KnowledgePointVector.kp_id.asc())  # type: ignore[attr-defined]
+    ).all()
+    if not rows:
+        return _empty_store("point")
+    current_versions = _current_point_versions(session)
+    valid = [
+        row
+        for row in rows
+        if current_versions.get(int(row[0])) == str(row[2] or "")
+    ]
+    if not valid:
+        return _empty_store("point")
+    ids = np.fromiter((int(row[0]) for row in valid), dtype=np.int64, count=len(valid))
+    matrix = np.empty((len(valid), EMBEDDING_DIM), dtype=np.float32)
+    for index, row in enumerate(valid):
+        matrix[index] = _from_blob(row[1])
+    return MatrixStore(
+        ids=ids,
+        vectors=_normalize_matrix(matrix),
+        dim=EMBEDDING_DIM,
+        model=MODEL_NAME,
+        model_version=MODEL_VERSION,
+        encoding_config_version=ENCODING_CONFIG_VERSION,
+    )
+
+
+_LOADERS = {
+    "knowledge_point": _load_point_store,
+    "knowledge_unit": _load_unit_store,
+    "semantic_segment": _load_segment_store,
+}
+
+
+def load_store(session: Session, granularity: str) -> MatrixStore:
+    """加载（或复用）某个粒度的全库向量矩阵。"""
+    global _generation
+    with _cache_lock:
+        cached = _stores.get(granularity)
+        if cached is not None:
+            return cached
+        generation = _generation
+    with _build_lock:
+        with _cache_lock:
+            cached = _stores.get(granularity)
+            if cached is not None:
+                return cached
+        store = _LOADERS[granularity](session)
+        with _cache_lock:
+            if _generation == generation:
+                _stores[granularity] = store
+            return store
+
+
+def load_unit_store(session: Session) -> MatrixStore:
+    return load_store(session, "knowledge_unit")
+
+
+def load_segment_store(session: Session) -> MatrixStore:
+    return load_store(session, "semantic_segment")
+
+
+def load_point_store(session: Session) -> MatrixStore:
+    return load_store(session, "knowledge_point")
+
+
+def store_stats() -> dict:
+    with _cache_lock:
+        return {
+            "loaded": {
+                key: {
+                    "rows": store.size,
+                    "dim": store.dim,
+                    "bytes": int(store.vectors.nbytes),
+                }
+                for key, store in _stores.items()
+            },
+            "generation": _generation,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 状态与统计
 # ---------------------------------------------------------------------------
 
 
 def index_state(session: Session) -> dict:
-    """向量索引总体状态（运维/CLI 展示用）。"""
-    total_chunks = int(
+    """三粒度索引状态（运维/接口展示）。"""
+    from sqlalchemy import func
+
+    chunk_count = int(
         session.exec(
             select(func.count())
             .select_from(KnowledgeChunk)
@@ -165,555 +1560,90 @@ def index_state(session: Session) -> dict:
             )
         ).one()
     )
-    rows = session.exec(
-        select(ChunkVector.model_name, ChunkVector.dimension).where(
-            ChunkVector.model_name == embedding.MODEL_NAME,
-            ChunkVector.model_version == MODEL_VERSION,
-        )
-    ).all()
-    by_model: dict[str, int] = {}
-    dims = set()
-    for model_name, dimension in rows:
-        by_model[str(model_name)] = by_model.get(str(model_name), 0) + 1
-        dims.add(int(dimension))
-    meta = {
-        row.key: row.value
-        for row in session.exec(select(EmbeddingMeta)).all()
-    }
-    return {
-        "chunk_count": total_chunks,
-        "vector_count": len(rows),
-        "missing": max(0, total_chunks - len(rows)),
-        "models": by_model,
-        "dims": sorted(dims),
-        "model_name": embedding.MODEL_NAME,
-        "model_version": MODEL_VERSION,
-        "meta": meta,
-    }
-
-
-def _set_meta(session: Session, key: str, value: str) -> None:
-    row = session.get(EmbeddingMeta, key)
-    if row is None:
-        row = EmbeddingMeta(key=key, value=value)
-    else:
-        row.value = value
-        row.updated_at = utcnow()
-    session.add(row)
-
-
-def _corpus_signature(session: Session, scope: Optional[scope_mod.RetrievalScope] = None) -> str:
-    """内容集合指纹：(chunk_id, content_hash) 逐行的稳定哈希。
-
-    只用来判断"索引是否可能过期"，不参与检索；只读 id 与哈希，不把正文
-    读进内存。范围参数只影响"哪些内容算进来"，因此单课与全库各有一个签名。
-    """
-    stmt = select(KnowledgeChunk.id, KnowledgeChunk.content_hash).where(
-        KnowledgeChunk.status == "published",
-        KnowledgeChunk.quality_status == "approved",
-    )
-    if scope is not None:
-        chunk_ids = scope_mod.visible_chunk_ids(session, scope) or set()
-        if not chunk_ids:
-            return f"{scope.cache_key}:0:"
-        stmt = stmt.where(KnowledgeChunk.id.in_(chunk_ids))  # type: ignore[attr-defined]
-    rows = sorted((int(row[0]), str(row[1] or "")) for row in session.exec(stmt).all())
-    digest = hashlib.sha256()
-    for chunk_id, content_hash in rows:
-        digest.update(f"{chunk_id}:{content_hash}\n".encode())
-    return f"{scope.cache_key if scope is not None else 'all'}:{len(rows)}:{digest.hexdigest()[:16]}"
-
-
-def is_fresh(session: Session, scope: Optional[scope_mod.RetrievalScope] = None) -> bool:
-    """向量索引是否与当前内容集合一致（粗判，不逐条比对文本）。
-
-    ``scope`` 只接受 :class:`RetrievalScope` 或 ``None``（全库）；不再兼容
-    课程 uuid 字符串，避免同一个范围在两层用两种表示。
-    """
-    key = "signature" if scope is None else f"signature:{scope.cache_key}"
-    row = session.get(EmbeddingMeta, key)
-    if row is None:
-        return False
-    return row.value == _corpus_signature(session, scope)
-
-
-# ---------------------------------------------------------------------------
-# 建索引
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class BuildReport:
-    """一次建索引的结果。"""
-
-    total: int = 0
-    encoded: int = 0
-    skipped: int = 0
-    removed: int = 0
-    seconds: float = 0.0
-    failed: list[int] = field(default_factory=list)
-
-    def as_dict(self) -> dict:
-        return {
-            "total": self.total,
-            "encoded": self.encoded,
-            "skipped": self.skipped,
-            "removed": self.removed,
-            "seconds": round(self.seconds, 2),
-            "failed": self.failed[:20],
-        }
-
-
-def _chunk_text_for_embedding(text: str) -> str:
-    """编码前的文本整形。
-
-    分块正文里 LaTeX 用 ``$$...$$`` 包裹、Markdown 表格用 ``|`` 分隔。
-    模型用的是 180K 词表的多语分词器，这些符号会被拆成单字符 token，
-    既浪费上下文又稀释语义。实测（245 个公式块的专项对比）表明直接编码
-    已经可用，这里只做**轻量**归一化：合并连续空白、去掉行首的表格竖线，
-    不改动公式本身（公式符号是检索的关键词面信号）。
-    """
-    if not text:
-        return ""
-    lines = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        # 纯表格分隔线（|---|---|）对语义无贡献，且会占掉大量 token
-        if stripped and set(stripped) <= set("|-: "):
-            continue
-        lines.append(stripped)
-    text = " ".join(part for part in lines if part)
-    # 模型最大 512 token；超长表格/公式块在分词阶段就会被截断，这里先按
-    # 字符上限收口，避免对 1 万字符的大表做无意义的分词（实测长表会把
-    # 建索引吞吐从 ~30 块/秒拖到个位数）。2,000 字符已远超 512 token。
-    return text[:2000]
-
-
-def build_index(
-    session: Session,
-    course_uuid: Optional[str] = None,
-    *,
-    force: bool = False,
-    batch: Optional[int] = None,
-    progress: Optional[Callable[[str], None]] = None,
-    should_stop: Optional[Callable[[], bool]] = None,
-) -> BuildReport:
-    """为知识内容建立/补齐向量索引（增量，可中断续跑）。
-
-    参数：
-    - ``course_uuid``：只处理某门课关联的内容；None 表示全库；
-    - ``force``：忽略已有向量，全部重算；
-    - ``batch``：编码批大小，默认取配置（16）；
-    - ``progress``：进度回调（CLI 打印与测试断言用）；
-    - ``should_stop``：返回 True 时在批边界安全退出（已写的向量保留，可续跑）。
-
-    幂等性：已存在且 ``model`` / ``version`` / ``dimension`` / ``content_hash``
-    都一致的行直接跳过，因此中断后重跑只补缺失部分。
-
-    同一段内容被多门课共享时只编码一次——这正是内容级去重的价值。
-    """
-    started = time.time()
-    report = BuildReport()
-
-    stmt = select(KnowledgeChunk.id, KnowledgeChunk.content, KnowledgeChunk.content_hash)
-    rows: list[tuple[int, str, str]] = []
-    if course_uuid:
-        from app.services.knowledge.scope import for_course
-
-        chunk_ids = sorted(
-            scope_mod.visible_chunk_ids(session, for_course(course_uuid)) or set()
-        )
-        if not chunk_ids:
-            return report
-        # SQLite 变量上限 32766：全库两万级块时分批，避免语料扩充后一次性 IN 失败
-        for start in range(0, len(chunk_ids), 5000):
-            part = stmt.where(
-                KnowledgeChunk.id.in_(chunk_ids[start : start + 5000])  # type: ignore[attr-defined]
-            ).order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
-            rows.extend(session.exec(part).all())
-        rows.sort(key=lambda row: int(row[0]))
-    else:
-        rows = list(
-            session.exec(
-                stmt.where(
-                    KnowledgeChunk.status == "published",
-                    KnowledgeChunk.quality_status == "approved",
-                ).order_by(KnowledgeChunk.id.asc())  # type: ignore[attr-defined]
-            ).all()
-        )
-    report.total = len(rows)
-
-    # 清理孤儿向量（内容已删）：SQLite 外键是 CASCADE，但历史数据/手工改库
-    # 可能留下孤儿行，清掉避免矩阵里出现没有正文的 id。
-    if force:
-        if course_uuid:
-            stale = [int(cid) for cid, _, _ in rows]
-        else:
-            stale = [int(cid) for cid in session.exec(select(ChunkVector.chunk_id)).all()]
-        if stale:
-            for start in range(0, len(stale), 500):
-                session.exec(
-                    delete(ChunkVector).where(
-                        ChunkVector.chunk_id.in_(stale[start : start + 500])  # type: ignore[attr-defined]
-                    )
-                )
-            session.commit()
-            report.removed = len(stale)
-
-    known: dict[int, tuple[str, str, int, str]] = {}
-    if not force:
-        existing = session.exec(
-            select(
-                ChunkVector.chunk_id,
-                ChunkVector.model_name,
-                ChunkVector.model_version,
-                ChunkVector.dimension,
-                ChunkVector.content_hash,
-            )
-        ).all()
-        known = {
-            int(cid): (model_name, model_version, int(dimension), content_hash)
-            for cid, model_name, model_version, dimension, content_hash in existing
-        }
-
-    embedder = embedding.get_embedder()
-    try:
-        embedder._ensure_loaded()  # noqa: SLF001 - 同包私有方法，提前暴露缺模型
-    except embedding.EmbeddingUnavailable:
-        raise
-
-    todo: list[tuple[int, str, str]] = []
-    for chunk_id, content, content_hash in rows:
-        cid = int(chunk_id)
-        sha = content_hash or embedding.text_signature(content or "")
-        have = known.get(cid)
-        if (
-            have
-            and have[0] == embedding.MODEL_NAME
-            and have[1] == MODEL_VERSION
-            and have[2] == embedding.EMBEDDING_DIM
-            and have[3] == sha
-        ):
-            report.skipped += 1
-            continue
-        todo.append((cid, sha, _chunk_text_for_embedding(content or "")))
-
-    batch_size = max(1, int(batch or embedder.batch_size))
-    # 按文本长度排序后再分批：让同一批的分词结果长度接近。
-    # 注意编码器内部还会按 token 长度再分桶且**不做 padding**（这份 quint8
-    # 导出的 attention_mask 挡不住 pad，补齐会污染 CLS 向量，详见
-    # embedding.encode 的说明）；这里排序的意义是让桶内的 batch 更
-    # 容易凑满，减少前向调用次数。写入按 chunk_id 定位，顺序变化不影响结果。
-    todo.sort(key=lambda row: len(row[2]))
-    logger.info(
-        "向量索引待处理 %s 块（跳过 %s，批大小 %s）", len(todo), report.skipped, batch_size
-    )
-
-    for start in range(0, len(todo), batch_size):
-        if should_stop is not None and should_stop():
-            logger.info("收到停止信号，已在第 %s 块处安全退出（可续跑）", start)
-            break
-        part = todo[start : start + batch_size]
-        try:
-            vectors = embedder.encode([text for _, _, text in part])
-        except Exception as exc:  # noqa: BLE001 - 单批失败不应毁掉整个索引
-            logger.warning("编码失败（第 %s 批，%s 块）：%s", start // batch_size, len(part), exc)
-            report.failed.extend(cid for cid, _, _ in part)
-            continue
-
-        rows_to_write = [
-            {
-                "chunk_id": cid,
-                "model_name": embedding.MODEL_NAME,
-                "model_version": MODEL_VERSION,
-                "dimension": embedding.EMBEDDING_DIM,
-                "vector_data": _to_blob(vector),
-                "content_hash": sha,
-                "created_at": utcnow(),
-            }
-            for (cid, sha, _text), vector in zip(part, vectors)
-        ]
-        # 直接 executemany + INSERT OR REPLACE（唯一键 chunk+model+version）：
-        # 用 ORM 的 merge() 会把每个 ChunkVector 挂进 identity map，
-        # 全量 ORM 对象会让 session 常驻数百 MB（实测被 OOM kill 过），
-        # 这里只写字节、不进 ORM 身份表。
-        session.execute(
-            ChunkVector.__table__.insert().prefix_with("OR REPLACE"), rows_to_write
-        )
-        session.commit()
-        report.encoded += len(part)
-
-        done = start + len(part)
-        if done % PROGRESS_EVERY < batch_size or done == len(todo):
-            elapsed = time.time() - started
-            rate = report.encoded / elapsed if elapsed > 0 else 0.0
-            message = (
-                f"向量索引进度 {done}/{len(todo)}（{rate:.1f} 块/秒，"
-                f"已用时 {elapsed:.0f}s）"
-            )
-            logger.info(message)
-            if progress:
-                progress(message)
-
-    report.seconds = time.time() - started
-    # 单课构建只更新该课的签名，不能把全库 signature 覆盖成单课内容集合，
-    # 否则 is_fresh() 会把“全库已过期”误判为新鲜（P2-1）。
-    if course_uuid:
-        from app.services.knowledge.scope import for_course
-
-        _set_meta(
-            session,
-            f"signature:course:{course_uuid}",
-            _corpus_signature(session, for_course(course_uuid)),
-        )
-    else:
-        _set_meta(session, "signature", _corpus_signature(session, None))
-    _set_meta(session, "model", embedding.MODEL_NAME)
-    _set_meta(session, "model_version", MODEL_VERSION)
-    _set_meta(session, "dim", str(embedding.EMBEDDING_DIM))
-    _set_meta(session, "built_at", iso_utc(utcnow()) or "")
-    session.commit()
-
-    invalidate_cache()
-    # 登记构建结果：mm_knowledge_index 是两类索引的统一台账，
-    # embedding 这一行让运维能看出"当前生效的是哪次构建、失败了几条"。
-    from app.services.knowledge.ingestion import record_index
-
-    # 台账只记录全库构建的 total；单课增量不写全库台账（否则课程页会显示
-    # 单课条数而不是全库条数，P2-1）。
-    if not course_uuid:
-        record_index(
-            session,
-            index_type="embedding",
-            status="ready" if not report.failed else "failed",
-            total_count=report.total,
-            built_count=report.encoded,
-            failed_count=len(report.failed),
-            model_name=embedding.MODEL_NAME,
-            model_version=MODEL_VERSION,
-            corpus_revision=f"chunks-{report.total}",
-        )
-    logger.info("向量索引完成：%s", report.as_dict())
-    return report
-
-
-def delete_vectors(session: Session, chunk_ids: Iterable[int]) -> int:
-    """删除指定内容的向量（内容被删时调用；FK CASCADE 之外的兜底）。"""
-    ids = [int(cid) for cid in chunk_ids]
-    if not ids:
-        return 0
-    session.exec(delete(ChunkVector).where(ChunkVector.chunk_id.in_(ids)))  # type: ignore[attr-defined]
-    session.commit()
-    invalidate_cache()
-    return len(ids)
-
-
-# ---------------------------------------------------------------------------
-# 查询
-# ---------------------------------------------------------------------------
-
-
-def _load_global_matrix(session: Session) -> _GlobalMatrix:
-    """加载（或复用）全库唯一一份当前模型向量矩阵。"""
-    global _global_cache
-    with _cache_lock:
-        cached = _global_cache
-    if cached is not None:
-        return cached
-    with _build_lock_global:
-        with _cache_lock:
-            cached = _global_cache
-        if cached is not None:
-            return cached
-        snap = _build_global_matrix(session)
-        with _cache_lock:
-            _global_cache = snap
-        return snap
-
-
-def _build_global_matrix(session: Session) -> _GlobalMatrix:
-    """从库里读当前模型的全部向量（全库一份，不再按 scope 复制）。"""
-    rows = session.exec(
-        select(ChunkVector.chunk_id, ChunkVector.vector_data)
+    unit_rows = session.exec(
+        select(ChunkVector.status, func.count())
         .where(
-            ChunkVector.model_name == embedding.MODEL_NAME,
+            ChunkVector.model_name == MODEL_NAME,
             ChunkVector.model_version == MODEL_VERSION,
-            ChunkVector.dimension == embedding.EMBEDDING_DIM,
         )
-        .order_by(ChunkVector.chunk_id.asc())  # type: ignore[attr-defined]
+        .group_by(ChunkVector.status)
     ).all()
-    if not rows:
-        return _GlobalMatrix(
-            chunk_ids=np.zeros((0,), dtype=np.int64),
-            matrix=np.zeros((0, embedding.EMBEDDING_DIM), dtype=np.float32),
-            id_to_row={},
-            dim=embedding.EMBEDDING_DIM,
-            model=embedding.MODEL_NAME,
+    unit_ready = sum(int(n) for status, n in unit_rows if status == "ready")
+    unit_stale = sum(int(n) for status, n in unit_rows if status != "ready")
+    seg_rows = session.exec(
+        select(SemanticSegment.status, func.count())
+        .where(
+            SemanticSegment.model_name == MODEL_NAME,
+            SemanticSegment.model_version == MODEL_VERSION,
         )
-    chunk_ids = np.fromiter((int(row[0]) for row in rows), dtype=np.int64, count=len(rows))
-    matrix = np.empty((len(rows), embedding.EMBEDDING_DIM), dtype=np.float32)
-    for position, row in enumerate(rows):
-        matrix[position] = _from_blob(row[1], embedding.EMBEDDING_DIM)
-    # 归一化兜底：历史数据/手工写入的向量可能未归一化
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    matrix /= norms
-    return _GlobalMatrix(
-        chunk_ids=chunk_ids,
-        matrix=matrix,
-        id_to_row={int(cid): index for index, cid in enumerate(chunk_ids)},
-        dim=embedding.EMBEDDING_DIM,
-        model=embedding.MODEL_NAME,
-    )
-
-
-def load_matrix(session: Session, scope) -> _VectorMatrix:
-    """加载（或复用）一个 scope 的只读视图（不复制全库矩阵）。
-
-    可见性走 :func:`app.services.knowledge.fts_index.visible_chunk_ids`，
-    与 FTS5 召回共用同一份 scope 缓存；全库矩阵只保留一份。
-    """
-    global _scope_bytes
-    global_snap = _load_global_matrix(session)
-    key = scope.cache_key
-    with _cache_lock:
-        cached = _scope_cache.get(key)
-    if cached is not None and cached.global_matrix is global_snap.matrix:
-        return cached
-
-    visible = fts_index.visible_chunk_ids(session, scope)
-    rows = np.fromiter(
-        (
-            global_snap.id_to_row[int(cid)]
-            for cid in visible
-            if int(cid) in global_snap.id_to_row
-        ),
-        dtype=np.int64,
-    )
-    chunk_ids = (
-        global_snap.chunk_ids[rows] if rows.size else np.zeros((0,), dtype=np.int64)
-    )
-    view = _VectorMatrix(
-        chunk_ids=chunk_ids,
-        rows=rows,
-        global_matrix=global_snap.matrix,
-        dim=global_snap.dim,
-        model=global_snap.model,
-    )
-    with _cache_lock:
-        cached = _scope_cache.get(key)
-        if cached is not None and cached.global_matrix is global_snap.matrix:
-            return cached
-        previous = _scope_cache.get(key)
-        if previous is not None:
-            _scope_bytes -= _view_bytes(previous)
-        _scope_cache[key] = view
-        _scope_bytes += _view_bytes(view)
-        _trim_cache_locked()
-        return view
-
-
-def search_vectors(
-    session: Session,
-    query_vec: np.ndarray,
-    *,
-    scope=None,
-    candidate_ids: Optional[Iterable[int]] = None,
-    top_k: int = 50,
-) -> list[tuple[int, float]]:
-    """向量检索，返回 ``[(chunk_id, cosine), ...]`` 按相似度降序。
-
-    - ``scope``：检索范围（``None`` 即全库可见课程）；
-    - ``candidate_ids``：额外限定候选集合（融合检索时一般**不传**，
-      因为这一路的存在意义就是召回 BM25 没召回的内容）；
-    - ``top_k``：返回条数。
-    """
-    if scope is None:
-        from app.services.knowledge.scope import GLOBAL_VISIBLE
-
-        scope = GLOBAL_VISIBLE
-    snap = load_matrix(session, scope)
-    if snap.chunk_ids.size == 0:
-        return []
-
-    query = np.asarray(query_vec, dtype=np.float32).reshape(-1)
-    if query.shape[0] != snap.dim:
-        raise ValueError(f"查询向量维度 {query.shape[0]} 与索引维度 {snap.dim} 不一致")
-    norm = float(np.linalg.norm(query))
-    if norm == 0.0:
-        return []
-    query = query / norm
-
-    # 先算全库一份矩阵，再按 scope 行索引取值；绝不 matrix[mask] 复制整份矩阵。
-    scores = snap.scope_scores(query)
-
-    if candidate_ids is not None:
-        allowed = {int(cid) for cid in candidate_ids}
-        if not allowed:
-            return []
-        mask = np.fromiter(
-            (int(cid) in allowed for cid in snap.chunk_ids), dtype=bool, count=scores.size
+        .group_by(SemanticSegment.status)
+    ).all()
+    seg_ready = sum(int(n) for status, n in seg_rows if status == "ready")
+    seg_stale = sum(int(n) for status, n in seg_rows if status != "ready")
+    kp_rows = session.exec(
+        select(KnowledgePointVector.status, func.count())
+        .where(
+            KnowledgePointVector.model_name == MODEL_NAME,
+            KnowledgePointVector.model_version == MODEL_VERSION,
         )
-        if not mask.any():
-            return []
-        scores = np.where(mask, scores, -np.inf)
+        .group_by(KnowledgePointVector.status)
+    ).all()
+    kp_ready = sum(int(n) for status, n in kp_rows if status == "ready")
+    kp_stale = sum(int(n) for status, n in kp_rows if status != "ready")
 
-    k = min(int(top_k), scores.shape[0])
-    if k <= 0:
-        return []
-    # argpartition 取 top-k，再对 k 个元素排序
-    top_idx = np.argpartition(-scores, k - 1)[:k]
-    top_idx = top_idx[np.argsort(-scores[top_idx])]
-    return [
-        (int(snap.chunk_ids[i]), float(scores[i]))
-        for i in top_idx
-        if np.isfinite(scores[i])
-    ]
-
-
-def search_text(
-    session: Session,
-    query: str,
-    *,
-    scope=None,
-    top_k: int = 50,
-) -> list[tuple[int, float]]:
-    """便捷入口：编码查询文本后做向量检索（模型不可用时抛 EmbeddingUnavailable）。"""
-    vector = embedding.encode_one(query)
-    return search_vectors(session, vector, scope=scope, top_k=top_k)
-
-
-def matrix_stats(session: Session, scope=None) -> dict:
-    """矩阵缓存状态（诊断用）。"""
-    if scope is None:
-        from app.services.knowledge.scope import GLOBAL_VISIBLE
-
-        scope = GLOBAL_VISIBLE
-    global_snap = _load_global_matrix(session)
-    snap = load_matrix(session, scope)
+    meta = {row.key: row.value for row in session.exec(select(EmbeddingMeta)).all()}
     return {
-        "rows": int(snap.chunk_ids.size),
-        "global_rows": int(global_snap.chunk_ids.size),
-        "dim": snap.dim,
-        "model": snap.model,
+        "chunk_count": chunk_count,
+        "model_name": MODEL_NAME,
         "model_version": MODEL_VERSION,
-        "bytes": int(global_snap.matrix.nbytes),
-        "scope_bytes": _scope_bytes,
-        "cached_scopes": len(_scope_cache),
-        "version": _global_version,
+        "encoding_config_version": ENCODING_CONFIG_VERSION,
+        "index_version": DEFAULT_INDEX_VERSION,
+        "dimension": EMBEDDING_DIM,
+        "unit": {
+            "ready": unit_ready,
+            "stale": unit_stale,
+            "missing": max(0, chunk_count - unit_ready),
+        },
+        "semantic_segment": {
+            "ready": seg_ready,
+            "stale": seg_stale,
+        },
+        "knowledge_point": {
+            "ready": kp_ready,
+            "stale": kp_stale,
+        },
+        "fresh": {
+            "knowledge_unit": is_fresh(session, None, "knowledge_unit"),
+            "semantic_segment": is_fresh(session, None, "semantic_segment"),
+            "knowledge_point": is_fresh(session, None, "knowledge_point"),
+        },
+        "meta": meta,
+        "matrix_cache": store_stats(),
     }
 
 
 __all__ = [
-    "MODEL_VERSION",
     "BuildReport",
-    "build_index",
-    "delete_vectors",
+    "DEFAULT_INDEX_VERSION",
+    "EMBEDDING_DIM",
+    "ENCODING_CONFIG_VERSION",
+    "MODEL_NAME",
+    "MODEL_VERSION",
+    "MatrixStore",
+    "build_all_indexes",
+    "build_point_description",
+    "build_point_index",
+    "build_segment_index",
+    "build_unit_index",
     "index_state",
     "invalidate_cache",
     "is_fresh",
-    "load_matrix",
-    "matrix_stats",
-    "search_text",
-    "search_vectors",
+    "load_point_store",
+    "load_segment_store",
+    "load_store",
+    "load_unit_store",
+    "mark_all_stale",
+    "mark_chunk_stale",
+    "mark_points_stale",
+    "normalize_for_embedding",
 ]

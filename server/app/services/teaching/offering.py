@@ -73,19 +73,6 @@ def active_teacher_assignment(
     ).first()
 
 
-def any_teacher_assignment(
-    session: Session, offering_id: int, user_id: int
-) -> Optional[CourseOfferingTeacher]:
-    return session.exec(
-        select(CourseOfferingTeacher)
-        .where(
-            CourseOfferingTeacher.offering_id == offering_id,
-            CourseOfferingTeacher.teacher_id == user_id,
-        )
-        .order_by(CourseOfferingTeacher.id.desc())  # type: ignore[attr-defined]
-    ).first()
-
-
 def active_membership(
     session: Session, offering_id: int, user_id: int
 ) -> Optional[CourseOfferingMember]:
@@ -108,7 +95,7 @@ def require_offering_view(session: Session, user: User, offering: CourseOffering
     if user.role == UserRole.ADMIN:
         return
     if user.role == UserRole.TEACHER:
-        if any_teacher_assignment(session, int(offering.id or 0), int(user.id or 0)) is not None:
+        if active_teacher_assignment(session, int(offering.id or 0), int(user.id or 0)) is not None:
             return
         raise HTTPException(status_code=403, detail="无权查看该教学班")
     if active_membership(session, int(offering.id or 0), int(user.id or 0)) is not None:
@@ -326,7 +313,7 @@ def offering_payload(
                 "can_teach": can_teach,
                 "can_grade": can_teach,
             }
-            if any_teacher_assignment(session, int(offering.id or 0), int(viewer.id or 0)):
+            if active is not None:
                 payload["enrollment_code"] = offering.enrollment_code
         else:
             payload["my_role"] = "student"
@@ -498,7 +485,10 @@ def list_offerings(
         visible = rows
     elif actor.role == UserRole.TEACHER:
         teacher_rows = session.exec(
-            select(CourseOfferingTeacher).where(CourseOfferingTeacher.teacher_id == actor.id)
+            select(CourseOfferingTeacher).where(
+                CourseOfferingTeacher.teacher_id == actor.id,
+                CourseOfferingTeacher.is_active == True,  # noqa: E712
+            )
         ).all()
         allowed = {row.offering_id for row in teacher_rows}
         visible = [row for row in rows if row.id in allowed]
@@ -978,7 +968,6 @@ __all__ = [
     "active_membership",
     "active_teacher_assignment",
     "add_offering_member",
-    "any_teacher_assignment",
     "archive_offering",
     "assign_teacher",
     "create_offering",

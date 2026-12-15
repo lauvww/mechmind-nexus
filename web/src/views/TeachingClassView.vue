@@ -330,7 +330,7 @@ async function loadSubmissions(): Promise<void> {
   submissionLoading.value = true
   try {
     submissions.value = await api.listOfferingSubmissions(offeringId.value, {
-      task_type: 'assignment',
+      task_type: 'assignment,experiment',
       grading_status: submissionFilter.value === 'all' ? undefined : submissionFilter.value,
     })
   } catch {
@@ -717,14 +717,14 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
           <el-card shadow="never" class="block">
             <div class="toolbar">
               <el-radio-group v-model="submissionFilter" @change="loadSubmissions">
-                <el-radio-button value="pending">待批改</el-radio-button>
+                <el-radio-button value="pending">待批改（作业/实验）</el-radio-button>
                 <el-radio-button value="graded">已批改</el-radio-button>
                 <el-radio-button value="all">全部提交</el-radio-button>
               </el-radio-group>
               <div class="spacer" />
               <el-button @click="loadSubmissions">刷新</el-button>
             </div>
-            <el-table v-loading="submissionLoading" :data="submissions" size="small" empty-text="暂无工程作业提交">
+            <el-table v-loading="submissionLoading" :data="submissions" size="small" empty-text="暂无作业或实验提交">
               <el-table-column label="学生" min-width="150">
                 <template #default="{ row }">
                   <div>{{ row.student.username || '未设置姓名' }}</div>
@@ -795,7 +795,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
                 <el-table-column prop="stats.overdue" label="逾期" width="65" />
                 <el-table-column label="批改进度" width="120">
                   <template #default="{ row }">
-                    <template v-if="row.task_type === 'assignment'">
+                    <template v-if="row.task_type === 'assignment' || row.task_type === 'experiment'">
                       已批 {{ row.stats.graded }} / 待批 {{ row.stats.pending_grading }}
                     </template>
                     <span v-else class="mm-muted">自动批改</span>

@@ -372,14 +372,22 @@ def test_knowledge_search_endpoint_marks_evidence(
         f"/api/v1/mechmind/knowledge/search?course_uuid={corpus['course'].course_uuid}&q=机械臂由哪些部分组成",
         headers=teacher_headers,
     ).json()
-    assert inside["has_evidence"] is True
+    # 无 LLM 时 Evidence 状态不得默认充分：候选与引用可用但状态为 UNCERTAIN
+    assert inside["candidates"]
     assert inside["citations"]
+    assert inside["evidence_status"] == "UNCERTAIN"
+    assert inside["has_evidence"] is False
+    assert inside["evidence_report"]["status"] == "UNCERTAIN"
+    for candidate in inside["candidates"]:
+        assert candidate["sources"]
+        assert candidate["segment_id"] is not None
 
     outside = client.get(
         f"/api/v1/mechmind/knowledge/search?course_uuid={corpus['course'].course_uuid}&q=量子纠缠退相干",
         headers=teacher_headers,
     ).json()
     assert outside["has_evidence"] is False
+    assert outside["evidence_status"] in ("INSUFFICIENT", "UNCERTAIN")
 
 
 def test_student_cannot_import_knowledge(client: TestClient, student_headers, course, point):
@@ -701,8 +709,8 @@ def test_assess_rejects_items_from_other_resource(
         },
         headers=student_headers,
     )
-    # 未指定 resource_id 时题目存在即可批改
-    assert response.status_code == 200
+    # 未指定 resource_id 时也只能提交本课程已审核测验下的题目
+    assert response.status_code == 422
 
 
 def test_assets3d_crud(client: TestClient, teacher_headers, course, point):
@@ -710,7 +718,6 @@ def test_assets3d_crud(client: TestClient, teacher_headers, course, point):
         "/api/v1/mechmind/assets3d",
         json={
             "course_uuid": course.course_uuid,
-            "kp_id": point.id,
             "name": "六轴机械臂",
             "glb_path": "",
             "manifest": {"nodes": ["base", "link1"], "scale": 1.0},

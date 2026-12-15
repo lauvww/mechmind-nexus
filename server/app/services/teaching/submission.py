@@ -162,6 +162,15 @@ def submission_payload(
             "max_attempts": task.max_attempts if task else 0,
         },
     }
+    if include_attempt:
+        exp_attempt_id = (row.rubric_result_json or {}).get("experiment_attempt_id")
+        if exp_attempt_id:
+            from app.models import ExperimentAttempt
+            from app.services.experiments.attempts import attempt_payload as experiment_attempt_payload
+
+            exp_attempt = session.get(ExperimentAttempt, int(exp_attempt_id))
+            if exp_attempt is not None:
+                payload["experiment_attempt"] = experiment_attempt_payload(session, exp_attempt)
     if include_attempt and row.quiz_attempt_id is not None:
         attempt = session.get(QuizAttempt, row.quiz_attempt_id)
         if attempt is not None:
@@ -360,7 +369,11 @@ def list_offering_submissions(
     if task_id is not None:
         task_statement = task_statement.where(TeachingTask.id == task_id)
     if task_type:
-        task_statement = task_statement.where(TeachingTask.task_type == task_type)
+        task_types = [item.strip() for item in task_type.split(",") if item.strip()]
+        if len(task_types) == 1:
+            task_statement = task_statement.where(TeachingTask.task_type == task_types[0])
+        elif task_types:
+            task_statement = task_statement.where(TeachingTask.task_type.in_(task_types))  # type: ignore[attr-defined]
     tasks = {
         int(t.id): t
         for t in session.exec(task_statement).all()

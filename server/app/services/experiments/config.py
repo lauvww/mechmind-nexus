@@ -168,8 +168,15 @@ def _check_kinematics_manifest(manifest: dict) -> list[str]:
                     errors.append(f"约束[{index}].line.through 无效")
                 if not isinstance(axis, list) or len(axis) < 2:
                     errors.append(f"约束[{index}].line.axis 无效")
-                elif abs(float(axis[0] or 0)) < 1e-12 and abs(float(axis[1] or 0)) < 1e-12:
-                    errors.append(f"约束[{index}] 导路方向退化")
+                else:
+                    try:
+                        ax0 = float(axis[0] or 0)
+                        ax1 = float(axis[1] or 0)
+                    except (TypeError, ValueError):
+                        errors.append(f"约束[{index}].line.axis 必须是数字")
+                    else:
+                        if abs(ax0) < 1e-12 and abs(ax1) < 1e-12:
+                            errors.append(f"约束[{index}] 导路方向退化")
             if constraint.get("point"):
                 _point_ok(f"{body}.{constraint['point']}", f"约束[{index}].point")
         elif ctype == "distance":
@@ -665,16 +672,3 @@ def validate_experiment_config(
 
     stats.update({"parameters": len(parameters), "outputs": len(outputs)})
     return {"valid": not errors, "errors": errors, "warnings": warnings, "stats": stats}
-
-
-def assert_config_structural(config: dict) -> None:
-    """保存草稿时的轻量结构校验：不要求资产已发布，但类型/白名单必须合法。"""
-    if not isinstance(config, dict):
-        raise HTTPException(status_code=422, detail="实验配置必须是 JSON 对象")
-    extra = sorted(set(config.keys()) - CONFIG_TOP_KEYS)
-    if extra:
-        raise HTTPException(status_code=422, detail=f"实验配置包含不允许的字段：{', '.join(extra)}")
-    if config.get("version") != CONFIG_VERSION:
-        raise HTTPException(status_code=422, detail=f"实验配置 version 必须为 {CONFIG_VERSION}")
-    if config.get("experiment_type") not in EXPERIMENT_TYPES:
-        raise HTTPException(status_code=422, detail="实验类型无效")

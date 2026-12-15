@@ -404,10 +404,14 @@ def test_offering_creation_teacher_assignment_join_and_permissions(
     assert teachers["count"] == 2 and teachers["active_count"] == 1
     assert any(row["teacher_id"] == assistant.id and not row["is_active"] for row in teachers["teachers"])
 
-    # 被移除的教师不再拥有教学班管理权限（仍可只读查看历史）
+    # 被移除的教师不再拥有教学班任何访问权限（含详情/邀请码），历史分配仅保留在教师列表中
     assert client.get(
         f"{API}/offerings/{offering['id']}", headers=assistant_headers
-    ).status_code == 200
+    ).status_code == 403
+    assert all(
+        row["id"] != offering["id"]
+        for row in client.get(f"{API}/offerings", headers=assistant_headers).json()["offerings"]
+    )
     assert client.post(
         f"{API}/offerings/{offering['id']}/tasks",
         json={"task_type": "chapter", "title": "should fail"},

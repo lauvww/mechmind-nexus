@@ -92,7 +92,6 @@ interface MotionNode {
   axis: unknown
 }
 
-const RAD2DEG = 180 / Math.PI
 const WRAP = (deg: number): number => ((deg % 360) + 360) % 360
 
 function round(value: number, digits = 4): number {
@@ -849,5 +848,3 @@ export class ExperimentRuntime {
     }
   }
 }
-
-export { RAD2DEG }

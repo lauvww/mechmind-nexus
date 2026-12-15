@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         session.commit()
-        # 删除了正文与随外键级联的向量行：清全库向量矩阵与 FTS 统计。
+        # 删除了正文与随外键级联的向量行：清全库范围/矩阵缓存。
         invalidate_retrieval(vectors_changed=True)
         print(f"已删除 {len(orphan_ids)} 条孤儿内容（向量随外键级联）")
     return 0

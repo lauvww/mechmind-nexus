@@ -190,6 +190,53 @@ async def upload_media(
     return media_payload(media)
 
 
+def _teacher_attachment_uuids(session: Session, user: User) -> set[str]:
+    """当前教师有效任教教学班内学生作业提交引用的附件 uuid 集合。"""
+    from app.models import CourseOfferingTeacher, TeachingTask, TeachingTaskSubmission
+
+    offering_ids = [
+        int(row)
+        for row in session.exec(
+            select(CourseOfferingTeacher.offering_id).where(
+                CourseOfferingTeacher.teacher_id == user.id,
+                CourseOfferingTeacher.is_active == True,  # noqa: E712
+            )
+        ).all()
+        if row is not None
+    ]
+    if not offering_ids:
+        return set()
+    task_ids = [
+        int(row)
+        for row in session.exec(
+            select(TeachingTask.id).where(
+                TeachingTask.offering_id.in_(offering_ids)  # type: ignore[attr-defined]
+            )
+        ).all()
+        if row is not None
+    ]
+    if not task_ids:
+        return set()
+    allowed: set[str] = set()
+    rows = session.exec(
+        select(TeachingTaskSubmission.attachment_refs).where(
+            TeachingTaskSubmission.task_id.in_(task_ids)  # type: ignore[attr-defined]
+        )
+    ).all()
+    for refs in rows:
+        if isinstance(refs, list):
+            allowed.update(str(item) for item in refs if item)
+    return allowed
+
+
+def _teacher_can_access_media(session: Session, user: User, media: MediaFile) -> bool:
+    if media.uploader_id == user.id:
+        return True
+    if _is_public_asset(session, media.media_uuid):
+        return True
+    return media.media_uuid in _teacher_attachment_uuids(session, user)
+
+
 @router.get("/media", summary="媒体列表")
 def list_media(
     session: Session = Depends(get_session),
@@ -202,6 +249,10 @@ def list_media(
     if user.role == UserRole.STUDENT:
         statement = statement.where(MediaFile.uploader_id == user.id)
     rows = list(session.exec(statement.order_by(MediaFile.id.desc())).all())  # type: ignore[attr-defined]
+    if user.role == UserRole.TEACHER:
+        # 教师只看到自己上传、公开三维资产引用、以及自己有效任教教学班学生提交的附件；
+        # 不能借全局媒体列表枚举其它班级/教师的文件。
+        rows = [row for row in rows if _teacher_can_access_media(session, user, row)]
     return {"count": len(rows), "media": [media_payload(row) for row in rows]}
 
 
@@ -287,11 +338,12 @@ def download_media(
     - 被「已发布」3D 资产引用的模型（学生需要看课程模型）。
     """
     media = _resolve_media(session, media_uuid)
-    allowed = (
-        media.uploader_id == user.id
-        or user.role in (UserRole.TEACHER, UserRole.ADMIN)
-        or _is_public_asset(session, media_uuid)
-    )
+    if user.role == UserRole.ADMIN:
+        allowed = True
+    elif user.role == UserRole.TEACHER:
+        allowed = _teacher_can_access_media(session, user, media)
+    else:
+        allowed = media.uploader_id == user.id or _is_public_asset(session, media_uuid)
     if not allowed:
         raise HTTPException(status_code=403, detail="无权访问该文件")
     path = settings.upload_path / media.stored_path

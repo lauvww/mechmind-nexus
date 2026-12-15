@@ -289,7 +289,6 @@ export interface Hotspot {
 export interface Asset3D {
   id: number
   course_uuid: string | null
-  kp_id: number | null
   category_id: number | null
   /** 上传者；历史数据为 null */
   owner_id: number | null
@@ -346,8 +345,10 @@ export interface IndexStatus {
     chapter_no: number
     chunk_count: number
   }>
-  bm25_index?: Record<string, unknown> | null
-  embedding_index?: Record<string, unknown> | null
+  knowledge_point_index?: Record<string, unknown> | null
+  knowledge_unit_index?: Record<string, unknown> | null
+  semantic_segment_index?: Record<string, unknown> | null
+  knowledge_engine?: Record<string, unknown> | null
 }
 
 export interface SearchHit {
@@ -357,9 +358,15 @@ export interface SearchHit {
   title: string
   text: string
   score: number
-  matched_terms: number
-  significant_matched: number
+  fused_score?: number
+  rerank_score?: number | null
+  segment_id?: number | null
+  segment_text?: string
+  sources?: string[]
+  channel_scores?: Record<string, number>
+  channel_ranks?: Record<string, number>
   content_type: string
+  course_uuid?: string
 }
 
 export interface AgentRun {

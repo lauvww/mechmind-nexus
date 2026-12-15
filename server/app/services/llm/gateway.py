@@ -160,7 +160,7 @@ def _env_provider() -> Optional[ProviderConfig]:
         model_fast=(settings.llm_model_fast or "").strip(),
         model_standard=(settings.llm_model_standard or "").strip(),
         model_pro=(settings.llm_model_pro or "").strip(),
-        embedding_model=(settings.llm_embedding_model or "").strip(),
+        embedding_model="",
         provider_id=None,
         source="env",
     )
@@ -774,32 +774,6 @@ async def test_connectivity(session: Session, provider_row: LLMProvider) -> bool
     return ok
 
 
-async def embed_texts(provider: ProviderConfig, texts: list[str]) -> Optional[list[list[float]]]:
-    """调用 OpenAI 兼容 ``/embeddings``；失败返回 None（由调用方回退）。"""
-    if not texts:
-        return []
-    url = f"{provider.base_url}/embeddings"
-    headers = {"Content-Type": "application/json"}
-    if provider.api_key:
-        headers["Authorization"] = f"Bearer {provider.api_key}"
-    payload = {"model": provider.embedding_model, "input": texts}
-    try:
-        async with _client(20.0) as client:
-            response = await client.post(url, headers=headers, json=payload)
-        if response.status_code >= 400:
-            logger.debug("嵌入接口返回 %s，回退纯词法检索", response.status_code)
-            return None
-        data = response.json()
-        items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
-        vectors = [item.get("embedding") for item in items]
-        if any(not isinstance(vec, list) for vec in vectors):
-            return None
-        return vectors
-    except (httpx.HTTPError, ValueError, KeyError, ImportError, OSError) as exc:
-        logger.debug("向量重排失败，回退纯词法检索：%s", exc)
-        return None
-
-
 __all__ = [
     "DegradedResult",
     "LLMCallError",
@@ -807,7 +781,6 @@ __all__ = [
     "NoProviderConfigured",
     "ProviderConfig",
     "compute_cost",
-    "embed_texts",
     "estimate_tokens",
     "generate",
     "generate_stream",

@@ -10,10 +10,8 @@ const props = withDefaults(
     xUnit?: string
     yUnit?: string
     failed?: { index: number; angleDeg: number; message: string } | null
-    source?: string
     color?: string
     height?: number
-    equalAspect?: boolean
   }>(),
   {
     xLabel: 'x',
@@ -21,10 +19,8 @@ const props = withDefaults(
     xUnit: '',
     yUnit: '',
     failed: null,
-    source: '',
     color: '#2563eb',
     height: 230,
-    equalAspect: false,
   },
 )
 

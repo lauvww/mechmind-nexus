@@ -34,9 +34,8 @@ os.environ["MECHMIND_ADMIN_PASSWORD"] = "admin12345"
 os.environ["MECHMIND_LLM_ALLOW_PRIVATE_HOSTS"] = "true"
 os.environ["MECHMIND_LLM_BASE_URL"] = ""
 os.environ["MECHMIND_LLM_API_KEY"] = ""
-# 测试里向量检索开关交给用例自己决定：依赖本地模型的用例会 _needs_model() 跳过，
-# 不依赖模型的用例显式传 use_vector=False。不能全局关掉——hybrid 用例需要真矩阵。
-os.environ.setdefault("MECHMIND_EMBEDDING_ENABLED", "true")
+# 测试进程默认开启本地 Granite + 本地 Cross-Encoder；模型文件缺失时依赖模型的
+# 用例会自行跳过。测试不依赖远程 LLM：gateway 无供应商时 Evidence 状态为 UNCERTAIN。
 
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlmodel import Session, SQLModel, select  # noqa: E402
@@ -52,7 +51,7 @@ from app.models import (  # noqa: E402
     User,
     UserRole,
 )
-from app.services.knowledge import fts_index, ingestion  # noqa: E402
+from app.services.knowledge import ingestion  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -69,14 +68,14 @@ def _fresh_db() -> Iterator[None]:
     数据库是同一个临时文件，但表结构/数据逐测试重置——否则上一个用例写入的
     内容会被下一个用例检索到，造成假失败（已实测踩到）。
     """
-    # FTS5 虚拟表不在 SQLModel 元数据里，必须显式删掉；否则上一个用例的
-    # 倒排会残留，下一个用例检索到已删除的内容。先删 FTS，避免外键引用
-    # 阻止 SQLModel 删除 mm_knowledge_chunk。
-    with engine.begin() as conn:
-        fts_index.drop_schema(conn)
+    from app.services.knowledge import cache as knowledge_cache
+
+    # 每个用例前重建全部表；向量索引表也在 SQLModel 元数据中，随 drop_all 清理。
     SQLModel.metadata.drop_all(engine)
     init_db()
+    knowledge_cache.invalidate_retrieval()
     yield
+    knowledge_cache.invalidate_retrieval()
 
 
 @pytest.fixture(autouse=True)
@@ -94,14 +93,18 @@ def _clear_login_failures() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _clear_index_cache() -> Iterator[None]:
-    """每个测试前后清空 FTS 统计与向量 scope 视图，避免跨测试串味。"""
-    from app.services.knowledge import vector_index
+    """每个测试前后清空范围可见集合、召回计划与向量矩阵缓存，避免跨测试串味。"""
+    from app.services.knowledge import scope, vector_index
+    from app.services.knowledge import retrieval, cache as knowledge_cache
 
-    fts_index.invalidate_cache()
-    vector_index.invalidate_cache()
+    def _clear() -> None:
+        scope.clear_scope_cache()
+        vector_index.invalidate_cache()
+        retrieval.clear_plan_cache()
+
+    _clear()
     yield
-    fts_index.invalidate_cache()
-    vector_index.invalidate_cache()
+    _clear()
 
 
 @pytest.fixture
@@ -323,6 +326,13 @@ def add_document(
     assert chunk is not None
     session.commit()
     session.refresh(chunk)
+    # 测试夹具：写入后同步构建三粒度语义索引，使后续检索/证据测试使用真实向量。
+    # 需要测试“未建索引/过期”时用 ingestion.create_chunk 或直接写表，不走此夹具。
+    from app.services.knowledge import vector_index as _vector_index
+    from app.services.knowledge.cache import invalidate_retrieval as _invalidate
+
+    _vector_index.build_all_indexes(session)
+    _invalidate([course.course_uuid], affects_global=True, vectors_changed=True)
     return chunk
 
 

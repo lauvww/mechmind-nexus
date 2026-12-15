@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
+from app.core.deps import can_view, ensure_can_edit
 from app.core.time import iso_utc
 from app.models import (
     Asset3D,
@@ -43,12 +44,33 @@ def can_manage_experiment(exp: Experiment, user: Optional[User]) -> bool:
     return user.role == UserRole.TEACHER and exp.created_by == user.id
 
 
+def experiment_consumable(session: Session, exp: Experiment, user: Optional[User] = None) -> bool:
+    """已发布实验能否对学生/普通教师开放：关联资产及所属课程必须仍为 published 且可见。"""
+    if exp.status != "published":
+        return False
+    asset = session.get(Asset3D, exp.asset_id)
+    if asset is None or asset.status != "published":
+        return False
+    if asset.course_uuid:
+        course = session.exec(select(Course).where(Course.course_uuid == asset.course_uuid)).first()
+        if course is None or course.status != "published":
+            return False
+        if user is not None and not can_view(user, course):
+            return False
+    return True
+
+
 def require_manage_experiment(exp: Experiment, user: User) -> None:
     if not can_manage_experiment(exp, user):
         raise HTTPException(status_code=403, detail="无权管理该实验（仅创建者或管理员）")
 
 
-def normalize_kp_ids(session: Session, raw: Any, asset: Optional[Asset3D] = None) -> list[int]:
+def normalize_kp_ids(
+    session: Session,
+    raw: Any,
+    asset: Optional[Asset3D] = None,
+    user: Optional[User] = None,
+) -> list[int]:
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -64,6 +86,12 @@ def normalize_kp_ids(session: Session, raw: Any, asset: Optional[Asset3D] = None
         point = session.get(KnowledgePoint, kp_id)
         if point is None:
             raise HTTPException(status_code=422, detail=f"知识点不存在：{kp_id}")
+        course = session.get(Course, point.course_id)
+        if course is None:
+            raise HTTPException(status_code=422, detail=f"知识点所属课程不存在：{kp_id}")
+        if user is not None:
+            # 关联实验到知识点属于课程编辑行为：教师必须是该课程负责人，管理员不限。
+            ensure_can_edit(user, course)
         cleaned.append(kp_id)
     if len(cleaned) > 10:
         raise HTTPException(status_code=422, detail="关联知识点不能超过 10 个")
@@ -88,6 +116,7 @@ def set_experiment_kps(session: Session, exp: Experiment, kp_ids: list[int]) -> 
         row = by_kp.get(kp_id)
         if row is not None:
             row.is_primary = index == 0
+            row.display_order = (index + 1) * 10
             session.add(row)
             continue
         session.add(
@@ -101,7 +130,9 @@ def set_experiment_kps(session: Session, exp: Experiment, kp_ids: list[int]) -> 
         )
 
 
-def experiment_knowledge_points(session: Session, exp_id: int) -> list[dict]:
+def experiment_knowledge_points(
+    session: Session, exp_id: int, *, include_unpublished: bool = True
+) -> list[dict]:
     rows = list(
         session.exec(
             select(ExperimentKnowledgePoint)
@@ -118,6 +149,11 @@ def experiment_knowledge_points(session: Session, exp_id: int) -> list[dict]:
         if point is None:
             continue
         course = session.get(Course, point.course_id)
+        if not include_unpublished:
+            if course is None or course.status != "published":
+                continue
+            if getattr(point, "status", "published") != "published":
+                continue
         result.append(
             {
                 "id": point.id,
@@ -160,7 +196,9 @@ def experiment_payload(
 ) -> dict:
     asset = session.get(Asset3D, exp.asset_id)
     config = exp.config_json or {}
-    kps = experiment_knowledge_points(session, int(exp.id or 0))
+    kps = experiment_knowledge_points(
+        session, int(exp.id or 0), include_unpublished=can_manage_experiment(exp, user)
+    )
     payload = {
         "id": exp.id,
         "asset_id": exp.asset_id,
@@ -223,7 +261,7 @@ def validate_for_asset(
     asset = session.get(Asset3D, asset_id)
     if asset is None:
         return {"valid": False, "errors": ["关联三维资产不存在"], "warnings": [], "stats": {}}
-    return validate_experiment_config(
+    report = validate_experiment_config(
         config,
         manifest=asset.manifest or {},
         asset_id=asset.id,
@@ -231,6 +269,30 @@ def validate_for_asset(
         asset_glb_path=asset.glb_path or "",
         require_asset_ready=require_ready,
     )
+    if require_ready and asset.glb_path:
+        # 发布前额外核对 GLB 媒体真实存在且是有效 GLB 文件头，不能只检查字符串非空。
+        from app.config import settings
+        from app.models import MediaFile
+
+        media = session.exec(
+            select(MediaFile).where(MediaFile.media_uuid == asset.glb_path)
+        ).first()
+        if media is None:
+            report["errors"].append("关联 GLB 媒体不存在")
+        else:
+            path = settings.upload_path / media.stored_path
+            if not path.is_file():
+                report["errors"].append("关联 GLB 媒体文件已丢失")
+            else:
+                try:
+                    with path.open("rb") as fh:
+                        magic = fh.read(4)
+                except OSError:
+                    magic = b""
+                if magic != b"glTF":
+                    report["errors"].append("关联 GLB 媒体不是有效的 GLB 文件")
+        report["valid"] = not report["errors"]
+    return report
 
 
 def _raise_if_invalid(report: dict) -> None:
@@ -272,7 +334,7 @@ def create_experiment(
     normalized = _normalize_config(asset_id, experiment_type, config)
     report = validate_for_asset(session, asset_id, normalized, require_ready=False)
     _raise_if_invalid(report)
-    kp_clean = normalize_kp_ids(session, kp_ids, asset)
+    kp_clean = normalize_kp_ids(session, kp_ids, asset, user)
     exp = Experiment(
         asset_id=asset_id,
         title=title,
@@ -335,7 +397,9 @@ def update_experiment(session: Session, exp: Experiment, actor: User, data: dict
             exp.config_json = normalized
             config_changed = True
     if "knowledge_point_ids" in data and data["knowledge_point_ids"] is not None:
-        set_experiment_kps(session, exp, normalize_kp_ids(session, data["knowledge_point_ids"]))
+        set_experiment_kps(
+            session, exp, normalize_kp_ids(session, data["knowledge_point_ids"], user=actor)
+        )
     exp.updated_at = utcnow()
     session.add(exp)
     session.commit()
@@ -397,9 +461,11 @@ def list_catalog(
     statement = select(Experiment).where(Experiment.status == "published")
     if experiment_type:
         statement = statement.where(Experiment.experiment_type == experiment_type)
-    rows = list(
-        session.exec(statement.order_by(Experiment.updated_at.desc())).all()  # type: ignore[attr-defined]
-    )
+    rows = [
+        row
+        for row in session.exec(statement.order_by(Experiment.updated_at.desc())).all()  # type: ignore[attr-defined]
+        if experiment_consumable(session, row, user)
+    ]
     attempt_counts: dict[int, dict[str, int]] = {}
     if rows:
         for row in session.exec(

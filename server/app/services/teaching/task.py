@@ -911,7 +911,7 @@ def _check_task_open_for_student(task: TeachingTask) -> None:
         raise HTTPException(status_code=409, detail="教学任务已截止")
 
 
-def start_task(session: Session, student: User, task: TeachingTask) -> dict:
+def start_task(session: Session, student: User, task: TeachingTask, *, commit: bool = True) -> dict:
     offering = _task_offering(session, task)
     if active_membership(session, int(offering.id or 0), int(student.id or 0)) is None:
         raise HTTPException(status_code=403, detail="你未加入该教学班")
@@ -936,6 +936,9 @@ def start_task(session: Session, student: User, task: TeachingTask) -> dict:
         progress_service.touch_progress(
             session, user_id=int(student.id or 0), point_id=int(task.knowledge_point_id), commit=False
         )
+    if not commit:
+        session.flush()
+        return {"status": row.status}
     session.commit()
     session.refresh(row)
     return _student_task_payload(session, task, row, student_id=int(student.id or 0))
@@ -1027,6 +1030,29 @@ def submit_quiz_task(
     course = session.get(Course, offering.course_id) if offering else None
     if course is None:
         raise HTTPException(status_code=404, detail="课程不存在")
+    # 先在事务内占用 (task_id, student_id, submission_no)，用唯一约束挡住并发重复提交；
+    # 占位失败时不执行评分，避免产生没有任务提交记录的孤儿 QuizAttempt/错题/掌握度。
+    placeholder = TeachingTaskSubmission(
+        task_id=int(task.id or 0),
+        student_id=int(student.id or 0),
+        submission_no=existing_count + 1,
+        answer_text="",
+        attachment_refs=[],
+        submitted_at=now,
+        grading_status="graded",
+        teacher_score_ratio=None,
+        final_score=0.0,
+        rubric_result_json={"source": "auto_quiz"},
+        teacher_feedback="",
+        graded_at=now,
+        quiz_attempt_id=None,
+    )
+    session.add(placeholder)
+    try:
+        session.flush()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="提交冲突或已达到最大作答次数，请刷新后重试") from None
     from app.services.agents import assess as assess_agent
 
     result = assess_agent.run_assessment(
@@ -1039,6 +1065,8 @@ def submit_quiz_task(
     )
     attempt_id = result.get("attempt_id")
     if not attempt_id:
+        session.delete(placeholder)
+        session.commit()
         return result
     attempt = session.get(QuizAttempt, int(attempt_id))
     if attempt is None:
@@ -1061,21 +1089,13 @@ def submit_quiz_task(
     final_score = round(weighted_ratio * total_points, 2)
     result["score"] = weighted_ratio
     result["final_score"] = final_score
-    submission = TeachingTaskSubmission(
-        task_id=int(task.id or 0),
-        student_id=int(student.id or 0),
-        submission_no=existing_count + 1,
-        answer_text="",
-        attachment_refs=[],
-        submitted_at=now,
-        grading_status="graded",
-        teacher_score_ratio=None,
-        final_score=final_score,
-        rubric_result_json={"source": "auto_quiz", "score_ratio": attempt.score},
-        teacher_feedback="",
-        graded_at=now,
-        quiz_attempt_id=attempt.id,
-    )
+    submission = session.get(TeachingTaskSubmission, placeholder.id)
+    if submission is None:
+        raise HTTPException(status_code=409, detail="任务提交记录冲突，请重试")
+    submission.final_score = final_score
+    submission.rubric_result_json = {"source": "auto_quiz", "score_ratio": attempt.score}
+    submission.quiz_attempt_id = attempt.id
+    submission.graded_at = now
     session.add(submission)
     session.flush()
     part = _get_or_create_participation(session, int(task.id or 0), int(student.id or 0))

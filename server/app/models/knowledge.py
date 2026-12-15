@@ -9,8 +9,8 @@
   多个知识点（含跨课程的辅助资料），不再把内容复制多份。
 - **知识点之间可建教学关联**：:class:`KnowledgePointRelation` 表达前置
   （prerequisite，有方向）与相关/拓展（无向，写入时去重）。
-- **索引状态可追溯**：:class:`KnowledgeIndex` 记录 BM25 / embedding 两类索引
-  的构建版本，便于"重建失败不破坏当前有效索引"。
+- **索引状态可追溯**：:class:`KnowledgeIndex` 记录知识点 / 知识单元 / 语义片段
+  三粒度向量索引的构建版本，便于重建失败不破坏当前有效索引。
 
 单机构部署下没有 ``org_id``：所有数据属于同一所学校，
 权限隔离靠用户角色与课程归属实现，而不是多租户字段。
@@ -49,7 +49,11 @@ POINT_RELATION_TYPES: tuple[str, ...] = ("prerequisite", "related", "extension")
 # 无向关系：写入时按 (小 id, 大 id) 归一化去重
 UNDIRECTED_POINT_RELATIONS: frozenset[str] = frozenset({"related", "extension"})
 # 索引类型
-INDEX_TYPES: tuple[str, ...] = ("bm25", "embedding")
+INDEX_TYPES: tuple[str, ...] = (
+    "knowledge_point",
+    "knowledge_unit",
+    "semantic_segment",
+)
 INDEX_STATUSES: tuple[str, ...] = ("building", "ready", "failed")
 
 
@@ -175,11 +179,10 @@ class KnowledgePointRelation(SQLModel, table=True):
 
 
 class KnowledgeIndex(SQLModel, table=True):
-    """索引构建状态（BM25 / embedding 各一条"当前有效"记录）。
+    """多粒度向量索引构建台账（知识点 / 知识单元 / 语义片段）。
 
-    索引数据本体：BM25 倒排在 SQLite FTS5（``mm_chunk_search`` +
-    ``mm_chunk_fts``），向量在 ``mm_chunk_vector``；这张表只记版本、计数与
-    激活时间，供运维查看与失败恢复。
+    索引数据本体分别在 ``mm_knowledge_point_vector``、``mm_chunk_vector``、
+    ``mm_semantic_segment``；这张表只记版本、计数与激活时间，供运维查看与失败恢复。
     """
 
     __tablename__ = "mm_knowledge_index"
@@ -189,11 +192,13 @@ class KnowledgeIndex(SQLModel, table=True):
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    # bm25 | embedding
-    index_type: str = Field(max_length=16)
+    # knowledge_point | knowledge_unit | semantic_segment
+    index_type: str = Field(max_length=32)
     model_name: str = Field(default="", max_length=128)
     model_version: str = Field(default="", max_length=64)
     corpus_revision: str = Field(default="", max_length=64)
+    encoding_config_version: str = Field(default="", max_length=64)
+    index_version: str = Field(default="", max_length=64)
     # building | ready | failed
     status: str = Field(default="building", max_length=16)
     total_count: int = Field(default=0)

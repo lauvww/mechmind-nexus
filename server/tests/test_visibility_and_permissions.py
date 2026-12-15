@@ -59,7 +59,7 @@ def test_course_unpublish_invalidates_retrieval_cache(
     course = corpus["course"]
     chunk_ids = {int(row.id) for row in corpus["documents"]}
     try:
-        first = retrieval.search(session, GLOBAL_VISIBLE, "机械臂", top_k=10)
+        first = retrieval.retrieve(session, GLOBAL_VISIBLE, "机械臂", top_k=10).candidates
         assert chunk_ids & {row.chunk_id for row in first}
 
         response = client.patch(
@@ -69,7 +69,7 @@ def test_course_unpublish_invalidates_retrieval_cache(
         )
         assert response.status_code == 200
 
-        second = retrieval.search(session, GLOBAL_VISIBLE, "机械臂", top_k=10)
+        second = retrieval.retrieve(session, GLOBAL_VISIBLE, "机械臂", top_k=10).candidates
         assert not (chunk_ids & {row.chunk_id for row in second})
     finally:
         client.patch(

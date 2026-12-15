@@ -103,6 +103,8 @@ COLUMN_MIGRATIONS: dict[int, tuple[str, list[tuple[str, str, str]]]] = {
     25: ("班级教学工作台、教学任务与错题本表", []),
     26: ("虚拟实验中心：实验定义、知识点关联、学生实验记录与教学任务关联", []),
     27: ("知识点三维教学资源关联表 mm_knowledge_point_asset3d（旧单归属 kp_id 幂等回填）", []),
+    28: ("Knowledge Engine 2.0：多粒度向量索引表与版本字段", []),
+    29: ("删除 FTS5/BM25 词法检索索引", []),
 }
 
 MIGRATION_TABLE = "mm_schema_migration"
@@ -291,20 +293,193 @@ def _apply_point_description_drop_migration(conn, version: int, name: str) -> li
     return changed
 
 
-def _apply_fts5_migration(conn, version: int, name: str) -> list[str]:
-    """v24：建 FTS5 表并回填全部内容（同一事务，失败回滚）。
-
-    回填必须在迁移里完成：只建空表会让检索静默返回空结果。21k 条内容的
-    tokenize 与 FTS 写入约 20 秒，迁移是一次性运维动作。
-    """
-    if _table_columns(conn, "mm_knowledge_chunk") is None:
-        raise RuntimeError("表 mm_knowledge_chunk 不存在，请先启动应用完成建表")
-    from app.services.knowledge import fts_index
-
-    fts_index.ensure_schema(conn)
-    report = fts_index.rebuild(conn)
+def _apply_legacy_fts5_noop(conn, version: int, name: str) -> list[str]:
+    """v24 词法索引已废弃：不再建立 FTS5 表；仅记录版本以兼容历史版本链。"""
     _record(conn, version, name)
-    return [f"mm_chunk_search/mm_chunk_fts 回填 {report['chunks']} 条"]
+    return ["FTS5 已废弃（不再建立词法索引）"]
+
+
+def _apply_knowledge_engine_v2_migration(conn, version: int, name: str) -> list[str]:
+    """v28：Knowledge Engine 2.0 多粒度向量表与版本字段（幂等）。
+
+    - 扩展 ``mm_chunk_vector`` 为知识单元级向量表（编码配置/内容/索引版本与状态）；
+    - 新建 ``mm_knowledge_point_vector``（知识点聚合向量）与
+      ``mm_semantic_segment``（语义片段 + 父子上下文 + 向量）；
+    - 旧向量行按当前 Granite 编码配置回填版本字段，内容已不匹配的标记 stale，
+      不删除任何业务数据；索引本体仍由 ``scripts/ops/cli.py index-build`` 补齐。
+    """
+    changed: list[str] = []
+    required = ("mm_knowledge_chunk", "mm_chunk_vector", "mm_knowledge_index", "mm_knowledge_point", "mm_course")
+    for table in required:
+        if _table_columns(conn, table) is None:
+            raise RuntimeError(f"表 {table} 不存在，请先启动应用完成建表")
+
+    chunk_vector_columns = _table_columns(conn, "mm_chunk_vector") or set()
+    additions = [
+        ("encoding_config_version", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("content_version", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("index_version", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("knowledge_point_ids", "TEXT NOT NULL DEFAULT '[]'"),
+        ("status", "VARCHAR(16) NOT NULL DEFAULT 'ready'"),
+    ]
+    for column, ddl in additions:
+        if column not in chunk_vector_columns:
+            conn.exec_driver_sql(f"ALTER TABLE mm_chunk_vector ADD COLUMN {column} {ddl}")
+            changed.append(f"mm_chunk_vector.{column}")
+
+    index_columns = _table_columns(conn, "mm_knowledge_index") or set()
+    for column, ddl in (
+        ("encoding_config_version", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("index_version", "VARCHAR(64) NOT NULL DEFAULT ''"),
+    ):
+        if column not in index_columns:
+            conn.exec_driver_sql(f"ALTER TABLE mm_knowledge_index ADD COLUMN {column} {ddl}")
+            changed.append(f"mm_knowledge_index.{column}")
+
+    conn.exec_driver_sql(
+        """
+        CREATE TABLE IF NOT EXISTS mm_knowledge_point_vector (
+            id INTEGER PRIMARY KEY,
+            kp_id INTEGER NOT NULL REFERENCES mm_knowledge_point(id) ON DELETE CASCADE,
+            course_id INTEGER NOT NULL REFERENCES mm_course(id) ON DELETE CASCADE,
+            model_name VARCHAR(128) NOT NULL DEFAULT '',
+            model_version VARCHAR(64) NOT NULL DEFAULT '',
+            embedding_dimension INTEGER NOT NULL DEFAULT 384,
+            encoding_config_version VARCHAR(64) NOT NULL DEFAULT '',
+            content_version VARCHAR(64) NOT NULL DEFAULT '',
+            index_version VARCHAR(64) NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            source_chunk_count INTEGER NOT NULL DEFAULT 0,
+            vector_data BLOB NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'ready',
+            encoded_at DATETIME NOT NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        )
+        """
+    )
+    conn.exec_driver_sql(
+        """
+        CREATE TABLE IF NOT EXISTS mm_semantic_segment (
+            id INTEGER PRIMARY KEY,
+            chunk_id INTEGER NOT NULL REFERENCES mm_knowledge_chunk(id) ON DELETE CASCADE,
+            parent_knowledge_id INTEGER NOT NULL DEFAULT 0,
+            knowledge_point_ids TEXT NOT NULL DEFAULT '[]',
+            segment_index INTEGER NOT NULL DEFAULT 0,
+            original_content TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            context TEXT NOT NULL DEFAULT '{}',
+            heading_path VARCHAR(1000) NOT NULL DEFAULT '',
+            content_hash VARCHAR(64) NOT NULL DEFAULT '',
+            char_count INTEGER NOT NULL DEFAULT 0,
+            token_count INTEGER NOT NULL DEFAULT 0,
+            model_name VARCHAR(128) NOT NULL DEFAULT '',
+            model_version VARCHAR(64) NOT NULL DEFAULT '',
+            embedding_dimension INTEGER NOT NULL DEFAULT 384,
+            encoding_config_version VARCHAR(64) NOT NULL DEFAULT '',
+            content_version VARCHAR(64) NOT NULL DEFAULT '',
+            index_version VARCHAR(64) NOT NULL DEFAULT '',
+            vector_data BLOB NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'ready',
+            encoded_at DATETIME NOT NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        )
+        """
+    )
+    for ddl in (
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_kp_vector ON mm_knowledge_point_vector(kp_id, model_name, model_version)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_kp_vector_model ON mm_knowledge_point_vector(model_name, model_version)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_kp_vector_status ON mm_knowledge_point_vector(status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_kp_vector_course ON mm_knowledge_point_vector(course_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_mm_semantic_segment ON mm_semantic_segment(chunk_id, segment_index, model_name, model_version)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_semantic_segment_parent ON mm_semantic_segment(chunk_id, segment_index)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_semantic_segment_kp_parent ON mm_semantic_segment(parent_knowledge_id)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_semantic_segment_model ON mm_semantic_segment(model_name, model_version)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_semantic_segment_status ON mm_semantic_segment(status)",
+        "CREATE INDEX IF NOT EXISTS ix_mm_chunk_vector_status ON mm_chunk_vector(status)",
+    ):
+        conn.exec_driver_sql(ddl)
+
+    # 旧向量行：与 Granite 当前编码配置一致可复用（同一模型/Tokenizer/CLS/L2/分桶），
+    # 内容已变或内容不可见/非 approved 的标记 stale，重建前不会被检索使用。
+    conn.exec_driver_sql(
+        """
+        UPDATE mm_chunk_vector
+        SET encoding_config_version = CASE WHEN encoding_config_version = '' THEN 'granite-r2-cls384-l2-v1'
+                                          ELSE encoding_config_version END,
+            content_version = CASE WHEN content_version = '' THEN content_hash ELSE content_version END,
+            index_version = CASE WHEN index_version = '' THEN 'legacy-v27' ELSE index_version END
+        WHERE model_name = 'ibm-granite/granite-embedding-97m-multilingual-r2'
+          AND model_version = 'r2'
+        """
+    )
+    conn.exec_driver_sql(
+        """
+        UPDATE mm_chunk_vector
+        SET status = 'stale'
+        WHERE NOT EXISTS (
+            SELECT 1 FROM mm_knowledge_chunk k
+            WHERE k.id = mm_chunk_vector.chunk_id
+              AND k.content_hash = mm_chunk_vector.content_hash
+              AND k.status = 'published'
+              AND k.quality_status = 'approved'
+        ) OR dimension <> 384
+          OR model_name <> 'ibm-granite/granite-embedding-97m-multilingual-r2'
+          OR model_version <> 'r2'
+        """
+    )
+    # 回填知识单元向量快照中的关联知识点 id（JSON 数组；归属仍以关联表为准）
+    import json as _json
+
+    link_rows = conn.exec_driver_sql(
+        "SELECT chunk_id, kp_id FROM mm_chunk_knowledge_point ORDER BY chunk_id, kp_id"
+    ).fetchall()
+    link_map: dict[int, list[int]] = {}
+    for chunk_id, kp_id in link_rows:
+        link_map.setdefault(int(chunk_id), []).append(int(kp_id))
+    if link_map:
+        conn.exec_driver_sql("DROP TABLE IF EXISTS temp._kp_backfill")
+        conn.exec_driver_sql(
+            "CREATE TEMP TABLE _kp_backfill (chunk_id INTEGER PRIMARY KEY, kp_json TEXT NOT NULL)"
+        )
+        for cid, kps in link_map.items():
+            conn.exec_driver_sql(
+                "INSERT INTO temp._kp_backfill(chunk_id, kp_json) VALUES (?, ?)",
+                (cid, _json.dumps(sorted(set(kps)))),
+            )
+        conn.exec_driver_sql(
+            "UPDATE mm_chunk_vector SET knowledge_point_ids = "
+            "(SELECT kp_json FROM temp._kp_backfill b WHERE b.chunk_id = mm_chunk_vector.chunk_id) "
+            "WHERE chunk_id IN (SELECT chunk_id FROM temp._kp_backfill) "
+            "AND (knowledge_point_ids = '[]' OR knowledge_point_ids = '')"
+        )
+        conn.exec_driver_sql("DELETE FROM temp._kp_backfill")
+    changed.append("回填旧向量版本/关联字段并标记不一致向量 stale")
+    _record(conn, version, name)
+    return changed
+
+
+def _apply_drop_fts5_migration(conn, version: int, name: str) -> list[str]:
+    """v29：删除 FTS5/BM25 词法检索索引与旧索引台账记录（业务数据不动）。"""
+    changed: list[str] = []
+    for trigger in ("mm_chunk_search_ai", "mm_chunk_search_ad", "mm_chunk_search_au"):
+        conn.exec_driver_sql(f"DROP TRIGGER IF EXISTS {trigger}")
+    for table in ("mm_chunk_fts_vocab", "mm_chunk_fts", "mm_chunk_search"):
+        exists = conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?", (table,)
+        ).fetchone()
+        if exists:
+            conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+            changed.append(f"drop {table}")
+    if _table_columns(conn, "mm_knowledge_index") is not None:
+        removed = conn.exec_driver_sql(
+            "DELETE FROM mm_knowledge_index WHERE index_type IN ('bm25','embedding')"
+        ).rowcount
+        if removed:
+            changed.append(f"清理旧索引台账 {removed} 条")
+    _record(conn, version, name)
+    return changed
 
 
 def _apply_column_migration(conn, version: int, name: str, columns: list[tuple[str, str, str]]) -> list[str]:
@@ -819,6 +994,8 @@ def _apply_experiment_tables_migration(conn, version: int, name: str) -> list[st
                 experiment_id INTEGER NOT NULL REFERENCES mm_3d_experiment (id) ON DELETE CASCADE,
                 knowledge_point_id INTEGER NOT NULL REFERENCES mm_knowledge_point (id) ON DELETE CASCADE,
                 is_primary BOOLEAN NOT NULL DEFAULT 0,
+                display_order INTEGER NOT NULL DEFAULT 0,
+                learning_note TEXT NOT NULL DEFAULT '',
                 CONSTRAINT ux_mm_experiment_kp UNIQUE (experiment_id, knowledge_point_id)
             )
         """,
@@ -853,6 +1030,18 @@ def _apply_experiment_tables_migration(conn, version: int, name: str) -> list[st
         if exists is None:
             conn.exec_driver_sql(ddl)
             changed.append(f"create {table}")
+
+    exp_link_cols = _table_columns(conn, "mm_3d_experiment_knowledge_point") or set()
+    if "display_order" not in exp_link_cols:
+        conn.exec_driver_sql(
+            "ALTER TABLE mm_3d_experiment_knowledge_point ADD COLUMN display_order INTEGER NOT NULL DEFAULT 0"
+        )
+        changed.append("mm_3d_experiment_knowledge_point.display_order")
+    if "learning_note" not in exp_link_cols:
+        conn.exec_driver_sql(
+            "ALTER TABLE mm_3d_experiment_knowledge_point ADD COLUMN learning_note TEXT NOT NULL DEFAULT ''"
+        )
+        changed.append("mm_3d_experiment_knowledge_point.learning_note")
 
     task_cols = _table_columns(conn, "mm_teaching_task")
     if task_cols is None:
@@ -909,21 +1098,40 @@ def _apply_experiment_tables_migration(conn, version: int, name: str) -> list[st
         existing_cs = conn.exec_driver_sql(
             "SELECT id FROM mm_asset3d WHERE name=? LIMIT 1", (CRANK_SLIDER_NAME,)
         ).fetchone()
+        seed_asset_kp: dict[str, int] = {}
         if existing_cs is None:
             manifest_json = _json.dumps(build_crank_slider_manifest(), ensure_ascii=False)
             conn.exec_driver_sql(
-                "INSERT INTO mm_asset3d (course_uuid, kp_id, name, glb_path, manifest, hotspots, status, created_at, updated_at, category_id, owner_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO mm_asset3d (course_uuid, name, glb_path, manifest, hotspots, status, created_at, updated_at, category_id, owner_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
-                    course_uuid, cs_kp, CRANK_SLIDER_NAME, "", manifest_json, "[]",
+                    course_uuid, CRANK_SLIDER_NAME, "", manifest_json, "[]",
                     "published", now, now, category_id, admin_id,
                 ),
             )
+            if cs_kp is not None:
+                seed_asset_kp[CRANK_SLIDER_NAME] = int(cs_kp)
             changed.append("seed asset 参数化曲柄滑块机构")
 
-        asset_rows = conn.exec_driver_sql("SELECT id, name, course_uuid, kp_id FROM mm_asset3d").fetchall()
+        asset_columns = _table_columns(conn, "mm_asset3d") or set()
+        has_legacy_kp = "kp_id" in asset_columns
+        if has_legacy_kp:
+            asset_rows = conn.exec_driver_sql(
+                "SELECT id, name, course_uuid, kp_id FROM mm_asset3d"
+            ).fetchall()
+        else:
+            asset_rows = conn.exec_driver_sql(
+                "SELECT id, name, course_uuid FROM mm_asset3d"
+            ).fetchall()
         asset_ids = {str(row[1]): int(row[0]) for row in asset_rows}
-        asset_meta = {str(row[1]): (str(row[2] or ""), row[3]) for row in asset_rows}
+        asset_meta = {
+            str(row[1]): (
+                str(row[2] or ""),
+                (row[3] if has_legacy_kp and len(row) > 3 else None)
+                or seed_asset_kp.get(str(row[1])),
+            )
+            for row in asset_rows
+        }
         for item in build_builtin_experiments(asset_ids):
             asset_id = int(item["asset_id"])
             exists = conn.exec_driver_sql(
@@ -967,8 +1175,10 @@ def _apply_experiment_tables_migration(conn, version: int, name: str) -> list[st
                     kp_id = int(row[0]) if row else None
             if kp_id is not None:
                 conn.exec_driver_sql(
-                    "INSERT OR IGNORE INTO mm_3d_experiment_knowledge_point (experiment_id, knowledge_point_id, is_primary) VALUES (?,?,?)",
-                    (exp_id, int(kp_id), 1),
+                    "INSERT OR IGNORE INTO mm_3d_experiment_knowledge_point "
+                    "(experiment_id, knowledge_point_id, is_primary, display_order, learning_note) "
+                    "VALUES (?,?,?,?,?)",
+                    (exp_id, int(kp_id), 1, 10, ""),
                 )
 
     already = conn.exec_driver_sql(
@@ -1145,7 +1355,12 @@ def apply_migrations() -> int:
         name, columns = COLUMN_MIGRATIONS[version]
         try:
             with engine.begin() as conn:
-                if version == 9:
+                if version == 8:
+                    # 旧表 mm_content_block 已在 v22 删除；新库由当前模型直接建表，
+                    # 不存在该表时只需记录版本，不能阻断全新数据库迁移。
+                    _record(conn, version, name)
+                    changed = []
+                elif version == 9:
                     changed = _apply_index_migration(conn, version, name)
                 elif version == 18:
                     changed = _apply_progress_table_migration(conn, version, name)
@@ -1160,13 +1375,17 @@ def apply_migrations() -> int:
                 elif version == 23:
                     changed = _apply_point_description_drop_migration(conn, version, name)
                 elif version == 24:
-                    changed = _apply_fts5_migration(conn, version, name)
+                    changed = _apply_legacy_fts5_noop(conn, version, name)
                 elif version == 25:
                     changed = _apply_teaching_tables_migration(conn, version, name)
                 elif version == 26:
                     changed = _apply_experiment_tables_migration(conn, version, name)
                 elif version == 27:
                     changed = _apply_teaching_resources_migration(conn, version, name)
+                elif version == 28:
+                    changed = _apply_knowledge_engine_v2_migration(conn, version, name)
+                elif version == 29:
+                    changed = _apply_drop_fts5_migration(conn, version, name)
                 elif version in (10, 11, 12, 13, 14, 15, 16, 17):
                     changed = _apply_unique_index_migration(conn, version, name)
                 else:

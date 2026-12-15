@@ -63,3 +63,37 @@ docker compose run --rm api python scripts/ops/cli.py index-status
 
 服务进程线程数默认 1（`config.py` 的 `embedding_threads`）；批量建索引用
 `index-build --threads 8`。提高线程数或批大小会显著抬高峰值，容器内有 OOM 风险。
+
+---
+
+# 本地 Cross-Encoder 精排模型（Knowledge Engine 2.0）
+
+独立于 Granite Embedding，只用于多粒度候选排序，不产生向量、不作为 Evidence 概率。
+
+| 项 | 值 |
+|---|---|
+| 模型 | `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` |
+| 许可 | Apache-2.0（Hugging Face 模型卡核实，2026-12-15） |
+| 架构 | XLM-RoBERTa 交叉编码器（mMiniLMv2-L12-H384，12 层 / 隐藏维 384 / XLMR 词表），多语言含中文 |
+| 文件 | `model_quint8_avx2.onnx` 118,620,016 B（int8 量化，CPU）、`tokenizer.json` 17,082,660 B、`config.json`、`tokenizer_config.json`、`special_tokens_map.json`、`sentencepiece.bpe.model` |
+| 校验 | 下载后逐文件大小 + sha256 校验（见 `scripts/ops/embedding/reranker_fetch.py`） |
+| 目录 | `models/reranker-mmarco-mMiniLMv2-L12-H384/`（约 136 MB，不进 git，挂卷） |
+| 运行时 | ONNX Runtime CPU；服务进程单例加载一次、批量推理默认 8、并发 1、最大长度 512；可 `MECHMIND_RERANKER_ENABLED=false` 关闭；缺失/失败/超时自动退回多粒度融合排序 |
+
+## 获取与校验
+
+```bash
+docker compose run --rm api python scripts/ops/cli.py reranker-fetch
+docker compose run --rm api python scripts/ops/cli.py reranker-fetch --check
+```
+
+脚本优先 Hugging Face，访问失败回退 ModelScope 镜像，但最终以固定 sha256 为准，不接受校验失败文件。
+模型量化后同批与逐条推理存在少量分值差异（实测排序稳定），默认批大小 8；需要严格可复现比较时可把
+`MECHMIND_RERANKER_BATCH_SIZE` 设为 1。
+
+## 为什么不是 bge-reranker-base
+
+选型时下载并实测了 `Xenova/bge-reranker-base`（`BAAI/bge-reranker-base` ONNX 转换，MIT 基础模型，
+quantized ONNX 279 MB）：加载后进程 maxrss 约 515 MB；mMARCO 同条件约 264 MB。容器内存上限 1.5 GB，
+Granite 本身已占约 420 MB，加三粒度矩阵约 140 MB；mMARCO 中文相关/无关得分分离度满足需求且为
+1.5 GB 容器留出余量，因此选择 mMARCO，并保留关闭精排配置。

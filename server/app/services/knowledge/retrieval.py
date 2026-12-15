@@ -1,630 +1,974 @@
-"""机理智枢：知识库检索（FTS5 召回 ∪ 向量两路融合，BM25Plus 精确重排）。
+"""机理智枢：多粒度语义检索引擎（Knowledge Engine 2.0，统一检索入口）。
 
-检索入口 :func:`search` 优先走 :mod:`app.services.knowledge.hybrid` 的两路融合；
-本地向量索引不可用时逐级降级：远程 embedding 重排（若配了
-``provider.embedding_model``）→ 纯词法检索。降级过程都有日志，不静默。
+一次查询只做一次 Granite 编码，然后把同一个 384 维查询向量**并行**提交给
+三个语义通道（全向量余弦，无关键词/FTS/BM25 通道）：
 
-词法检索的实现
---------------
-- **倒排**在 SQLite FTS5 磁盘索引里（``mm_chunk_search`` + ``mm_chunk_fts``），
-  不把全库 token 与 ``BM25Plus`` 常驻进程内存；
-- **分数**由 :func:`app.services.knowledge.fts_index.score_documents`
-  按 BM25Plus 公式精确计算：N / df / avgdl 全部按 ``RetrievalScope`` 局部统计；
-- FTS5 的 ``bm25()`` 只用于挑候选，绝不直接当业务分数传给 Hybrid/Evidence。
+1. 知识点级（默认 Top-5）：在知识点聚合语义向量上召回领域与相关知识范围；
+2. 知识单元级（默认 Top-20）：在完整规范知识内容向量上召回知识单元；
+3. 语义片段级（默认 Top-30）：在语义片段向量上召回精确知识依据。
 
-为什么不用 jieba：
-赛题不引入新的中文分词依赖。中文检索在没有分词器时，
-**字符二元组（bigram）+ 单字兜底** 是无监督方案里最稳的一种：
-它对未登录词稳健，不需要词典，且与 BM25 的词频统计天然兼容。
-切分规则：
-- 连续英文/数字 → 一个小写词项（例如 ``pid``、``2024``）；
-- 连续 CJK 字符 → 相邻两字组成一个词项；单字额外保留，保证口语化短查询有召回。
+范围（``GLOBAL_VISIBLE`` / ``for_course`` / ``for_points``）在召回阶段用可见 id
+集合掩码生效：只对当前 scope 可见的行计算/参与 top-k，不做“先全库召回再过滤”。
 
-为什么用 ``BM25Plus`` 而不是 ``BM25Okapi``：
-Okapi 的 IDF 是 ln((N - df + 0.5)/(df + 0.5))，当语料只有 2~3 个分块时，
-只出现在 1 个分块里的词项 IDF 会退化为 0，导致"明明有资料却检索不到"。
-BM25Plus 把 IDF 取为 ln((N+1)/df) 并保留 delta 项，小语料下依然有区分度。
+融合采用可配置的**加权 RRF**（按各通道原始排名融合，保存原始余弦与排名；
+不把分布不同的原始余弦直接相加）：
+- 语义片段按父级知识内容合并，最佳片段计主分；同一父内容多个不重复片段只给
+  封顶的极小加分，避免重复片段刷排名；
+- 知识点通道提供领域加分，并召回其关联内容进入候选池（权重低于片段级）；
+- 保留候选的召回来源、各通道原始分/排名、关联知识点、父子片段上下文。
 
-**多知识点**：一段知识内容可以关联多个知识点（含跨课程）。候选快照里保存
-``kp_ids``（关联的全部知识点）与 ``course_uuids``（这些知识点所属课程），
-因此一条候选可以在引用里同时标注多个知识点，也能按课程边界过滤。
+之后可选调用本地 Cross-Encoder 对融合候选精排；精排关闭/失败/超时自动退回
+多粒度融合顺序。Evidence 状态判定不在本模块（见 ``evidence.py``）。
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Optional, Sequence
+
+import numpy as np
+from sqlmodel import Session, select
 
 from app.config import settings
-import math
-import re
-from dataclasses import dataclass
-from typing import Iterable, Optional
-
-from app.services.llm.async_bridge import run_async
-from sqlmodel import Session
-
 from app.models import KnowledgeChunk
-from app.services.knowledge import fts_index
+from app.services.knowledge import embedding, scope as scope_mod, vector_index
 from app.services.knowledge.scope import RetrievalScope
 
 logger = logging.getLogger(__name__)
 
-# 英文/数字词：字母数字下划线连写视为一个词项
-_WORD_RE = re.compile(r"[a-z0-9_]+")
-# CJK 统一表意文字（含扩展 A）与日文假名：按字符二元组切分
-_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+")
-# 希腊字母（含扩展区）：数学/力学符号，按单字符入索引。
-# 不能丢：只认 ASCII 与 CJK 时 ``α``/``β`` 会直接消失。
-_GREEK_RE = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]+")
-# 覆盖率统计用的切分器：中文段、希腊字母段与 ASCII 词段
-_CJK_OR_WORD_RE = re.compile(
-    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+"
-    r"|[\u0370-\u03ff\u1f00-\u1fff]+"
-    r"|[A-Za-z0-9]+"
-)
-
-# 检索默认参数
-DEFAULT_TOP_K = 5
-# 低于该分数视为"知识库无依据"，上层必须拒答。
-# 分数由"BM25 归一化 + 查询词项覆盖率"加权得到（见 search），
-# 因此阈值 0.35 表示"至少约三分之一的查询词项在资料中出现且排序靠前"。
-DEFAULT_MIN_SCORE = 0.35
-# 综合分的权重：BM25 排序能力 + 词项覆盖率（防止长文档仅靠长度占优）
-BM25_WEIGHT = 0.5
-OVERLAP_WEIGHT = 0.5
 # 单条上下文最多注入的字符数，防止提示词超长
 MAX_CONTEXT_CHARS = 6000
-# 依据判定要求的最低"IDF 加权覆盖率"。
-# 短查询（≤4 个内容单元）要求更高：3 个单元命中 1 个就已 0.33，
-# 很容易让"心理学理论"这类库外问题靠"理学/理论"过线。
-# 实测标定（40 条探针：20 条库外 + 20 条库内）：
-#   库外问题最高加权覆盖率 0.222，库内问题最低 0.395。
-# 取 0.45 位于两者之间，既拦住库外（余量 2 倍），又不误伤"硬度测试/切削热"
-# 这类术语只有一个词命中的正常提问。
-MIN_COVERAGE_SHORT = 0.45
-MIN_COVERAGE_SHORT_UNITS = 4
-# 依据判定要求的最低"查询内容字符覆盖率"。
-# 只要求命中过词项并不够："通常""多少""时间"这类疑问/功能词也存在于技术资料里，
-# 会让任何问题都"看起来有依据"（已实测：问量子纠缠也能命中"通常/时间"）。
-# 因此这里统计的是：查询去掉功能字后，有多少比例的字符落在命中的二元组里。
-MIN_COVERAGE = 0.30
-
-# 中文功能字/疑问字：构造二元组前先剔除，避免"的工""是什""么作"这类
-# 跨词边界的噪声二元组涌入索引与分母（它们既不能召回也不能代表主题）。
-_CJK_STOP_CHARS = set("的得了着过吗呢吧啊是在有和与及或为对从到把被让使就都也还很更最不没受")
-_CJK_INTERROGATIVE = set("什么怎如何哪哪些多少是否请问介绍简述说明解释讲一下")
-# 疑问/功能二元组：即便拼出来也不参与"是否有依据"的显著词项统计。
-_STOP_BIGRAMS = {
-    "哪些", "什么", "怎么", "如何", "多少", "是否", "可以", "能否", "请问",
-    "介绍", "简述", "说明", "解释", "通常", "一般", "我们", "你们", "他们",
-    "这个", "那个", "这些", "那些", "以及", "并且", "但是", "因为", "所以",
-    "时间", "时候", "问题", "方法", "情况", "过程", "意思", "区别", "工作",
-}
-
-# 公开别名：检索与融合是两个模块，融合层不应直接引用私有符号
-STOP_BIGRAMS = _STOP_BIGRAMS
-
-
-@dataclass(slots=True)
-class Candidate:
-    """一条检索候选（一段规范知识内容）。
-
-    ``kp_ids`` 是该内容关联的全部知识点；``kp_id`` 是其中的主归属（core），
-    检索结果按 core 的课程归属排序与展示；引用里两者都会带上。
-    """
-
-    chunk_id: int
-    kp_ids: tuple[int, ...]
-    title: str
-    text: str
-    score: float
-    # 主归属知识点（core 关联）；没有 core 关联时取第一个关联知识点
-    kp_id: Optional[int] = None
-    # 命中的查询词项数（含单字，用于展示）
-    matched_terms: int = 0
-    # 命中的"显著词项"数（二元组/英文词，不含单字与疑问词），用于依据判定
-    significant_matched: int = 0
-    # 查询内容字符覆盖率：命中的二元组覆盖了多少比例的查询内容字符
-    coverage: float = 0.0
-    # IDF 加权覆盖率：通用词（理论/基本/原理）权重接近 0，稀有词/未登录词权重高。
-    # 这是修掉"库外问题 50% 被判有依据"的核心指标。
-    weighted_coverage: float = 0.0
-    # 命中的稀有词项数（df ≤ 语料 2%），要求"至少一个真正有区分度的词"命中
-    rare_matched: int = 0
-    # 本次查询要求的加权覆盖率（短查询门槛更高，见 MIN_COVERAGE_SHORT）
-    required_coverage: float = 0.30
-    # 查询中"整个语料都没出现过"的词占的权重比例。
-    # 「农业生产」里"农业"从未出现，占比 0.48 —— 明显不属于本课程域。
-    unseen_share: float = 0.0
-    # 该内容的 content_type（text/formula/example/reference）
-    content_type: str = "text"
-    # 关联知识点所属课程（去重后按 core 优先排序）；全库检索时用于标注来源
-    course_uuids: tuple[str, ...] = ()
-    course_titles: tuple[str, ...] = ()
-    # ---------- 向量信号（混合检索时填充；纯词法下为 None/0） ----------
-    # 该候选与查询的余弦相似度（向量已 L2 归一化，等价于点积）
-    cosine: float = 0.0
-    # 本候选的 BM25 原始分与"本批归一化分"（后者只用于融合排序）
-    bm25_raw: float = 0.0
-    bm25_norm: float = 0.0
-    # 整片语料上余弦分布的关键统计：top1 / top5 均值 / 均值 / 标准差。
-    # top1 是**全范围**统计而不是候选自己的余弦：判定"这片语料里到底有没有一条
-    # 真答案"要看最高分，而不是被融合排序排到前面的某一条。
-    cosine_top1: float = 0.0
-    cosine_top5: float = 0.0
-    cosine_mean: float = 0.0
-    cosine_std: float = 0.0
-    # 查询的"全局未登录词权重占比"：查询词项里 df=0（整库一次都没出现）的
-    # 部分占多少权重。与候选无关，是整条查询的属性。
-    global_unseen: float = 0.0
-    # 跨语言信号：查询含中文，而全库 top1 分块几乎不含中文（<5% 汉字）。
-    # 这类问题词面覆盖率天然为 0（中文词对不上英文文本），不能按同一套
-    # 词法门槛判，否则「硬度测试的方法有哪些」永远答不出来。
-    cross_lingual: bool = False
-    # "语料中存在"的查询词项被该候选覆盖的比例。
-    # 与 weighted_coverage 的区别：分子分母都剔除了 df=0 的词项。
-    # 为什么需要：中文查英文资料时，候选块里一个中文词都没有，普通覆盖率
-    # 恒为 0；而"硬度/洛氏/淬透性"这些中文词在中文资料里是存在的，
-    # 用 seen_coverage 才能判断"这门课里到底有没有这个主题"。
-    seen_coverage: float = 0.0
-
-    @property
-    def course_uuid(self) -> str:
-        """主归属课程 uuid（第一个关联课程）；无课程关联时为空。"""
-        return self.course_uuids[0] if self.course_uuids else ""
-
-    @property
-    def course_title(self) -> str:
-        """主归属课程名称（第一个关联课程）。"""
-        return self.course_titles[0] if self.course_titles else ""
-
-
-def tokenize(text: str) -> list[str]:
-    """把文本切成 BM25 词项（英文词 + 中文二元组/单字 + 希腊字母单字）。
-
-    中文单字也入索引：只有二元组时，"机械臂由哪些部分组成" 这类自然问句
-    与原文的重合词项太少，召回会漏；单字的 IDF 天然较低，对排序影响有限，
-    却能保证短查询/口语化提问仍能命中。英文与数字按整词处理；希腊字母
-    （``α``/``β``/``Ω`` 等）按单字符处理，避免数学符号在 tokenize 阶段丢失。
-    """
-    if not text:
-        return []
-    lowered = text.lower()
-    terms: list[str] = _WORD_RE.findall(lowered)
-    for segment in _CJK_RE.findall(text):
-        if len(segment) == 1:
-            terms.append(segment)
-            continue
-        # 二元组：长度 n 的串产生 n-1 个词项
-        terms.extend(segment[i : i + 2] for i in range(len(segment) - 1))
-        # 单字兜底召回
-        terms.extend(segment)
-    # 希腊字母按单字符入索引；用 lowered 保证查询与索引大小写一致。
-    for segment in _GREEK_RE.findall(lowered):
-        terms.extend(segment)
-    return terms
 
 
 def count_tokens_estimate(text: str) -> int:
-    """粗略估算 token 数（中文按 1 字≈1 token，英文按 4 字符≈1 token）。
-
-    只用于上下文预算与统计展示，不参与计费（计费以供应商返回的 usage 为准）。
-    """
+    """粗略估算 token 数（中文按字，其余按 4 字符 1 token），只用于展示/预算。"""
     if not text:
         return 0
-    # ``_CJK_RE.findall`` 返回的是**中文片段**，不是字符数：
-    # 一段 100 字的连续中文只会返回 1 个结果，于是 100 字被算成 1 token，
-    # 全库统计因此低估约 4 倍（实测 620 万字符只报 157 万 token）。
-    cjk = sum(len(segment) for segment in _CJK_RE.findall(text))
+    cjk = sum(
+        1
+        for ch in text
+        if "\u3400" <= ch <= "\u4dbf"
+        or "\u4e00" <= ch <= "\u9fff"
+        or "\u3040" <= ch <= "\u30ff"
+    )
     other = max(0, len(text) - cjk)
     return cjk + math.ceil(other / 4)
 
 
-def is_significant(term: str) -> bool:
-    """显著词项：中文二元组或英文/数字整词（长度 ≥2），单字不算。"""
-    return len(term) >= 2
+@dataclass(frozen=True)
+class RetrievalConfig:
+    """三路召回/融合/精排参数（全部可由配置覆盖）。"""
+
+    kp_top_k: int = 5
+    unit_top_k: int = 20
+    segment_top_k: int = 30
+    fused_pool: int = 30
+    final_top_k: int = 5
+    rrf_k: int = 60
+    kp_weight: float = 0.25
+    unit_weight: float = 0.60
+    segment_weight: float = 1.00
+    multi_segment_bonus: float = 0.03
+    multi_segment_cap: float = 0.09
+    max_segments_per_parent: int = 3
+    kp_expand_per_point: int = 2
+    reranker_enabled: bool = True
+    reranker_top_n: int = 20
+
+    @classmethod
+    def from_settings(cls) -> "RetrievalConfig":
+        return cls(
+            kp_top_k=int(settings.retrieval_kp_top_k),
+            unit_top_k=int(settings.retrieval_unit_top_k),
+            segment_top_k=int(settings.retrieval_segment_top_k),
+            fused_pool=int(settings.retrieval_fused_pool),
+            final_top_k=int(settings.retrieval_final_top_k),
+            rrf_k=int(settings.retrieval_rrf_k),
+            kp_weight=float(settings.retrieval_kp_weight),
+            unit_weight=float(settings.retrieval_unit_weight),
+            segment_weight=float(settings.retrieval_segment_weight),
+            multi_segment_bonus=float(settings.retrieval_multi_segment_bonus),
+            multi_segment_cap=float(settings.retrieval_multi_segment_cap),
+            max_segments_per_parent=int(settings.retrieval_max_segments_per_parent),
+            reranker_enabled=bool(settings.reranker_enabled),
+            reranker_top_n=int(settings.reranker_top_n),
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "kp_top_k": self.kp_top_k,
+            "unit_top_k": self.unit_top_k,
+            "segment_top_k": self.segment_top_k,
+            "fused_pool": self.fused_pool,
+            "final_top_k": self.final_top_k,
+            "rrf_k": self.rrf_k,
+            "kp_weight": self.kp_weight,
+            "unit_weight": self.unit_weight,
+            "segment_weight": self.segment_weight,
+            "multi_segment_bonus": self.multi_segment_bonus,
+            "multi_segment_cap": self.multi_segment_cap,
+            "max_segments_per_parent": self.max_segments_per_parent,
+            "reranker_enabled": self.reranker_enabled,
+            "reranker_top_n": self.reranker_top_n,
+        }
 
 
-def content_units(text: str) -> list[str]:
-    """把查询拆成"内容单元"用于覆盖率统计。
+@dataclass(slots=True)
+class Candidate:
+    """统一多粒度候选（父级规范知识内容 + 命中的语义片段）。
 
-    - 中文：去掉功能字后按**二元组**滚动（与索引侧一致）；
-    - 英文/数字：按**整词**（空格与标点天然就是边界，不能像中文那样粘连，
-      否则 ``harmonic drive`` 会被拼成 ``harmonicdrive``，永远匹配不上索引里的
-      ``harmonic``/``drive`` 两个词——这是实测踩到的真实缺陷）；
-    - 单字中文：保留为单字单元。
-
-    例：``谐波减速器的工作原理`` → ``["谐波","波减","减速","速器","工作","作原","原理"]``；
-    ``harmonic drive`` → ``["harmonic","drive"]``。
+    旧字段名 ``matched_terms`` / ``significant_matched`` 已彻底移除：候选不再
+    基于关键词匹配，而是携带语义通道来源、原始分数/排名与片段上下文。
     """
-    units: list[str] = []
-    # 先按非"中日韩字符"切成若干段，中文段做二元组，ASCII 段做整词。
-    #
-    # 注意：**先在原文上切二元组，再丢弃含功能字的项**，不能先删功能字再切。
-    # 先删再切会造出跨词边界的伪二元组：「减速器的结构」→ 删"的"→
-    # 「减速器结构」→ 切出「器结」（语料里根本不存在），覆盖率被拉到 0.16，
-    # 一个完全正常的专业提问被判成"无依据"。
-    for segment in _CJK_OR_WORD_RE.findall(text or ""):
-        if _GREEK_RE.match(segment[0]):
-            # 与 tokenize 的希腊字母口径一致：逐字符
-            units.extend(segment.lower())
-            continue
-        if _CJK_RE.match(segment[0]):
-            if len(segment) == 1:
-                if segment not in _CJK_STOP_CHARS and segment not in _CJK_INTERROGATIVE:
-                    units.append(segment)
-                continue
-            for i in range(len(segment) - 1):
-                bigram = segment[i : i + 2]
-                if any(
-                    char in _CJK_STOP_CHARS or char in _CJK_INTERROGATIVE
-                    for char in bigram
-                ):
-                    continue
-                units.append(bigram)
-        else:
-            word = segment.lower()
-            if len(word) >= 2:
-                units.append(word)
-    return units
+
+    chunk_id: int
+    kp_ids: tuple[int, ...]
+    kp_id: Optional[int]
+    title: str
+    text: str
+    score: float
+    content_type: str = "text"
+    course_uuids: tuple[str, ...] = ()
+    course_titles: tuple[str, ...] = ()
+    # 语义片段（父内容下最佳片段 + 去重后的命中片段列表）
+    best_segment_id: Optional[int] = None
+    best_segment_index: Optional[int] = None
+    best_segment_text: str = ""
+    matched_segments: list[dict] = field(default_factory=list)
+    heading_paths: tuple[str, ...] = ()
+    # 融合与精排诊断
+    fused_score: float = 0.0
+    rerank_score: Optional[float] = None
+    channel_scores: dict[str, float] = field(default_factory=dict)
+    channel_ranks: dict[str, int] = field(default_factory=dict)
+    sources: tuple[str, ...] = ()
+    semantic_score: float = 0.0
+    # 父级内容恢复标志：best_segment 来自语义片段时 text 仍为父级完整内容
+    parent_recovered: bool = False
+
+    @property
+    def course_uuid(self) -> str:
+        return self.course_uuids[0] if self.course_uuids else ""
+
+    @property
+    def course_title(self) -> str:
+        return self.course_titles[0] if self.course_titles else ""
 
 
-def char_coverage(query: str, chunk_terms: set[str]) -> float:
-    """查询的"内容单元"被分块命中的比例（0~1）。
+@dataclass(slots=True)
+class RetrievalResponse:
+    """统一检索结果（三粒度候选 + 通道诊断 + 分阶段耗时）。"""
 
-    中文按二元组计权、英文按整词计权，避免"一两个虚词重合就当成有依据"，
-    也避免纯英文查询因为空格被抹掉而永远判为无依据。
-    """
-    units = content_units(query)
-    if not units:
-        return 0.0
-    hits = sum(1 for unit in units if unit in chunk_terms)
-    return round(min(1.0, hits / len(units)), 4)
+    query: str
+    scope: RetrievalScope
+    candidates: list[Candidate] = field(default_factory=list)
+    timings_ms: dict[str, float] = field(default_factory=dict)
+    channels: dict[str, int] = field(default_factory=dict)
+    point_hits: list[dict] = field(default_factory=list)
+    degraded: bool = False
+    fallback_reason: str = ""
+    rerank_used: bool = False
+    rerank_model: str = ""
+    rerank_error: str = ""
+    config: dict = field(default_factory=dict)
+    total_ms: float = 0.0
+
+    @property
+    def scope_key(self) -> str:
+        return self.scope.cache_key
+
+    def to_dict(self) -> dict:
+        return {
+            "query": self.query,
+            "scope_key": self.scope_key,
+            "scope_kind": self.scope.kind,
+            "count": len(self.candidates),
+            "candidates": [
+                {
+                    "chunk_id": row.chunk_id,
+                    "kp_id": row.kp_id,
+                    "kp_ids": list(row.kp_ids),
+                    "title": row.title,
+                    "text": row.text,
+                    "score": row.score,
+                    "fused_score": round(row.fused_score, 6),
+                    "rerank_score": round(row.rerank_score, 4)
+                    if row.rerank_score is not None
+                    else None,
+                    "content_type": row.content_type,
+                    "segment_id": row.best_segment_id,
+                    "segment_text": row.best_segment_text,
+                    "heading_paths": list(row.heading_paths),
+                    "sources": list(row.sources),
+                    "channel_scores": {
+                        key: round(value, 6) for key, value in row.channel_scores.items()
+                    },
+                    "channel_ranks": dict(row.channel_ranks),
+                    "semantic_score": round(row.semantic_score, 6),
+                    "course_uuid": row.course_uuid,
+                    "course_title": row.course_title,
+                    "parent_recovered": row.parent_recovered,
+                }
+                for row in self.candidates
+            ],
+            "timings_ms": {key: round(value, 3) for key, value in self.timings_ms.items()},
+            "total_ms": round(self.total_ms, 3),
+            "channels": dict(self.channels),
+            "point_hits": self.point_hits,
+            "degraded": self.degraded,
+            "fallback_reason": self.fallback_reason,
+            "rerank_used": self.rerank_used,
+            "reranker_model": self.rerank_model,
+            "rerank_error": self.rerank_error,
+            "config": dict(self.config),
+        }
 
 
-def weighted_coverage(
-    query: str, chunk_terms: set[str], doc_freq: dict[str, int], total_chunks: int
-) -> tuple[float, int, float]:
-    """IDF 加权覆盖率，返回 (覆盖率, 稀有词命中数, 未登录词权重占比)。
-
-    为什么不能只数"命中了几个二元组"：
-    「音乐理论中的和声学」会切出 ``理论/基本/原理`` 这类**通用词**，它们在
-    教学质量标准里到处都是，于是一道完全跑题的提问也能拿到 coverage=0.3
-    并通过依据判定（实测 24 个库外问题里 12 个被判为"有依据"）。
-
-    加权规则：``weight = ln(1 + N / (df + 1))``。
-    - 语料里到处都是的通用词（df 大）权重趋近 0；
-    - 语料里很少出现的专业术语（df 小）权重高；
-    - **语料里根本没出现过的词（df=0）权重最高**——这很关键：
-      「量子」「音乐」不在机械语料里，它们的高权重会把覆盖率拉低，
-      从而正确判为"无依据"。
-
-    ``rare_matched`` 统计命中的、df 低于语料 2% 的词项数，用于要求
-    "至少有一个真正有区分度的词命中"，而不是靠一堆通用词凑数。
-    """
-    units = content_units(query)
-    if not units:
-        return 0.0, 0, 0.0
-
-    total_weight = 0.0
-    hit_weight = 0.0
-    unseen_weight = 0.0
-    rare_matched = 0
-    rare_threshold = max(2, int(total_chunks * 0.02))
-    for unit in units:
-        df = doc_freq.get(unit, 0)
-        weight = math.log(1.0 + total_chunks / (df + 1.0))
-        total_weight += weight
-        if unit in chunk_terms:
-            hit_weight += weight
-            if df <= rare_threshold:
-                rare_matched += 1
-        elif df == 0:
-            # 这个单元在**整个语料**里一次都没出现：查询很可能不属于本课程域
-            unseen_weight += weight
-    if total_weight <= 0:
-        return 0.0, 0, 0.0
-    coverage = round(min(1.0, hit_weight / total_weight), 4)
-    unseen_share = unseen_weight / total_weight
-    return coverage, rare_matched, round(unseen_share, 4)
+# ---------------------------------------------------------------------------
+# Scope 可见行计划（召回阶段过滤；按 scope 缓存，失效时清空）
+# ---------------------------------------------------------------------------
 
 
-def is_numeric_query(units: list[str]) -> bool:
-    """整条查询只有数字/符号（如「3.14」「2024」）——不构成可回答的问题。"""
-    return bool(units) and all(unit.isdigit() for unit in units)
+_plan_lock = threading.Lock()
+_plan_cache: dict[tuple[str, int, int, int], Any] = {}
+_PLAN_CACHE_MAX = 64
 
 
-def search(
-    session: Session,
-    scope: RetrievalScope,
-    query: str,
-    top_k: int = DEFAULT_TOP_K,
-    *,
-    use_vector: bool = True,
-) -> list[Candidate]:
-    """检索入口，返回按分数降序的候选列表。
+def clear_plan_cache() -> None:
+    with _plan_lock:
+        _plan_cache.clear()
 
-    **两路召回融合**（FTS5 词法 ∪ 向量）：
-    本地向量索引可用时交给 :mod:`app.services.knowledge.hybrid` —— FTS5 召回 +
-    BM25Plus 精确重排的 top-50 与向量 top-50 求并集，按
-    ``α·归一化BM25Plus + β·余弦`` 融合。之所以不再用"词法召回后再重排"：
-    重排只能改变已召回那几十条的顺序，救不回词法完全没召回的正确答案
-    （「齿轮的失效形式有哪些」就属于这种情况）。
 
-    降级顺序（每一级都有日志，不静默）：
-    1. 本地向量可用 → 两路融合；
-    2. 本地不可用但供应商配了 ``embedding_model`` → 远程 API 向量重排；
-    3. 都不行 → 纯词法检索（FTS5 召回 + BM25Plus 精确重排）。
+def _visible_rows(store: vector_index.MatrixStore, visible_ids: set[int]) -> Optional[np.ndarray]:
+    """返回 store 中可见行索引数组；``None`` 表示全部行可见。"""
+    if store.size == 0:
+        return np.zeros((0,), dtype=np.int64)
+    if not visible_ids:
+        return np.zeros((0,), dtype=np.int64)
+    if len(visible_ids) >= store.size:
+        # 仍需精确判断是否覆盖全部 id，避免 id 对不上时漏过滤
+        mask = np.fromiter(
+            (int(value) in visible_ids for value in store.ids), dtype=bool, count=store.size
+        )
+    else:
+        mask = np.fromiter(
+            (int(value) in visible_ids for value in store.ids), dtype=bool, count=store.size
+        )
+    if bool(mask.all()):
+        return None
+    return np.flatnonzero(mask).astype(np.int64)
 
-    范围由调用场景决定，见 :mod:`app.services.knowledge.scope`：
-    学习助手 → ``GLOBAL_VISIBLE``；课程资料页 → ``for_course``；
-    资源生成 / 评测 → ``for_points``（种子知识点 + 关联知识点）。
 
-    知识点范围里若一条都没命中，**不退回整门课程**：那会让"知识点 A 的
-    资源生成"读到课程里任意章节的内容，跨章串味。范围为空就返回空列表，
-    由调用方明确拒答或换数据。
-    """
-    query_terms = tokenize(query)
-    if not query_terms:
-        return []
-    # 纯数字查询（「3.14」「2024」）不构成可回答的问题：
-    # 否则会命中任意含该数字的分块并给出 coverage=1.0 的"有依据"。
-    if is_numeric_query(content_units(query)):
-        return []
-
-    if use_vector and not settings.embedding_enabled:
-        # 运维显式关闭向量检索：直接走纯词法降级路径（DEPLOY.md 的开关就是这条）
-        use_vector = False
-
-    if use_vector:
-        from app.services.knowledge import hybrid
-
-        fused = hybrid.search_hybrid(session, scope, query, top_k=top_k)
-        if fused is not None:
-            return fused[:top_k]
-
-    return _search_bm25(
-        session, scope, query, top_k=top_k, use_vector=use_vector
+def _segment_visible_rows(
+    store: vector_index.MatrixStore, visible_chunks: set[int]
+) -> Optional[np.ndarray]:
+    if store.size == 0:
+        return np.zeros((0,), dtype=np.int64)
+    if not visible_chunks or store.parent_ids is None:
+        return np.zeros((0,), dtype=np.int64)
+    parent_ids = store.parent_ids
+    mask = np.fromiter(
+        (int(pid) in visible_chunks for pid in parent_ids), dtype=bool, count=store.size
     )
+    if bool(mask.all()):
+        return None
+    return np.flatnonzero(mask).astype(np.int64)
 
 
-def _search_bm25(
+@dataclass(slots=True)
+class _ScopePlan:
+    unit_rows: Optional[np.ndarray]
+    segment_rows: Optional[np.ndarray]
+    point_rows: Optional[np.ndarray]
+    visible_chunks: set[int]
+    visible_points: set[int]
+
+
+def _get_scope_plan(
     session: Session,
     scope: RetrievalScope,
-    query: str,
+    unit_store: vector_index.MatrixStore,
+    segment_store: vector_index.MatrixStore,
+    point_store: vector_index.MatrixStore,
+) -> _ScopePlan:
+    key = (
+        scope.cache_key,
+        id(unit_store),
+        id(segment_store),
+        id(point_store),
+    )
+    with _plan_lock:
+        cached = _plan_cache.get(key)
+    if cached is not None:
+        return cached
+    visible_chunks = scope_mod.visible_chunk_ids(session, scope) or set()
+    visible_points = scope_mod.visible_point_ids(session, scope) or set()
+    plan = _ScopePlan(
+        unit_rows=_visible_rows(unit_store, visible_chunks),
+        segment_rows=_segment_visible_rows(segment_store, visible_chunks),
+        point_rows=_visible_rows(point_store, visible_points),
+        visible_chunks=visible_chunks,
+        visible_points=visible_points,
+    )
+    with _plan_lock:
+        if len(_plan_cache) >= _PLAN_CACHE_MAX:
+            _plan_cache.pop(next(iter(_plan_cache)), None)
+        _plan_cache[key] = plan
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# 三路并行召回
+# ---------------------------------------------------------------------------
+
+
+def _cosine_topk(
+    store: vector_index.MatrixStore,
+    rows: Optional[np.ndarray],
+    query_vec: np.ndarray,
     top_k: int,
-    *,
-    use_vector: bool,
-) -> list[Candidate]:
-    """纯词法检索（FTS5 召回 + BM25Plus 精确重排）+ 可选远程向量重排。"""
-    query_terms = tokenize(query)
-    if not query_terms:
+) -> list[tuple[int, float]]:
+    """对可见行计算精确余弦 top-k，返回 ``[(id, score), ...]`` 降序。"""
+    if store.size == 0 or top_k <= 0:
         return []
-    if is_numeric_query(content_units(query)):
+    if rows is None:
+        scores = store.vectors @ query_vec
+        ids = store.ids
+    else:
+        if rows.size == 0:
+            return []
+        scores = store.vectors[rows] @ query_vec
+        ids = store.ids[rows]
+    k = min(int(top_k), scores.shape[0])
+    if k <= 0:
         return []
+    top_idx = np.argpartition(-scores, k - 1)[:k]
+    top_idx = top_idx[np.argsort(-scores[top_idx])]
+    return [(int(ids[i]), float(scores[i])) for i in top_idx]
 
-    query_units = content_units(query)
-    # 统计量只算查询涉及的词项；不建全量 Python 词频字典。
-    stats = fts_index.scope_stats(
-        session, scope, set(query_terms) | set(query_units)
-    )
-    if stats.n_docs <= 0:
-        return []
 
-    candidate_ids = fts_index.fill_to(
-        session,
-        scope,
-        fts_index.candidate_ids(session, scope, query_terms),
-        max(top_k * 3, top_k),
-        query_terms,
-        stats,
-    )
-    if not candidate_ids:
-        return []
-    scores = fts_index.score_documents(
-        query_terms, stats, fts_index.scoring_rows(session, candidate_ids)
-    )
-    order = sorted(candidate_ids, key=lambda cid: (-scores.get(cid, 0.0), cid))
-    pool_size = max(top_k * 3, top_k)
-    pool = [cid for cid in order[:pool_size] if scores.get(cid, 0.0) > 0]
-    if not pool:
-        return []
+@dataclass(slots=True)
+class _ChannelOutputs:
+    points: list[tuple[int, float]] = field(default_factory=list)
+    units: list[tuple[int, float]] = field(default_factory=list)
+    segments: list[tuple[int, float]] = field(default_factory=list)
+    timings_ms: dict[str, float] = field(default_factory=dict)
 
-    snapshots = fts_index.load_snapshots(session, scope, pool)
-    query_set = set(query_terms)
-    # 显著查询词项：长度 ≥2、不是疑问/功能词；英文词与中文二元组都算
-    significant_query = {
-        term
-        for term in query_set
-        if is_significant(term) and term not in _STOP_BIGRAMS
-    }
-    total_chunks = stats.n_docs
-    # 短查询要求更高的加权覆盖率：单元越少，"蒙对一半"越容易
-    required_coverage = (
-        MIN_COVERAGE_SHORT if len(query_units) <= MIN_COVERAGE_SHORT_UNITS else MIN_COVERAGE
+
+def _run_channels(
+    stores: dict[str, vector_index.MatrixStore],
+    plan: _ScopePlan,
+    query_vec: np.ndarray,
+    config: RetrievalConfig,
+) -> _ChannelOutputs:
+    def points() -> list[tuple[int, float]]:
+        return _cosine_topk(
+            stores["knowledge_point"], plan.point_rows, query_vec, config.kp_top_k
+        )
+
+    def units() -> list[tuple[int, float]]:
+        return _cosine_topk(
+            stores["knowledge_unit"], plan.unit_rows, query_vec, config.unit_top_k
+        )
+
+    def segments() -> list[tuple[int, float]]:
+        return _cosine_topk(
+            stores["semantic_segment"], plan.segment_rows, query_vec, config.segment_top_k
+        )
+
+    outputs = _ChannelOutputs()
+    # 纯 numpy 计算不共享 Session / 不写库；三路并行只读各自矩阵。
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="ke-recall") as pool:
+        started = time.perf_counter()
+        futures = {
+            "knowledge_point": pool.submit(points),
+            "knowledge_unit": pool.submit(units),
+            "semantic_segment": pool.submit(segments),
+        }
+        for name in ("knowledge_point", "knowledge_unit", "semantic_segment"):
+            t0 = time.perf_counter()
+            result = futures[name].result()
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            outputs.timings_ms[f"{name}_ms"] = elapsed
+            if name == "knowledge_point":
+                outputs.points = result
+            elif name == "knowledge_unit":
+                outputs.units = result
+            else:
+                outputs.segments = result
+        outputs.timings_ms["parallel_recall_wall_ms"] = (
+            time.perf_counter() - started
+        ) * 1000.0
+    return outputs
+
+
+# ---------------------------------------------------------------------------
+# 融合
+# ---------------------------------------------------------------------------
+
+
+def _fetch_chunks(session: Session, chunk_ids: Sequence[int]) -> dict[int, KnowledgeChunk]:
+    ids = sorted({int(cid) for cid in chunk_ids})
+    if not ids:
+        return {}
+    rows: list[KnowledgeChunk] = []
+    for start in range(0, len(ids), 500):
+        part = ids[start : start + 500]
+        rows.extend(
+            session.exec(
+                select(KnowledgeChunk).where(KnowledgeChunk.id.in_(part))  # type: ignore[attr-defined]
+            ).all()
+        )
+    return {int(row.id): row for row in rows if row.id is not None}
+
+
+def _fetch_segments(session: Session, segment_ids: Sequence[int]) -> dict[int, dict]:
+    from app.models import SemanticSegment
+
+    ids = sorted({int(sid) for sid in segment_ids})
+    if not ids:
+        return {}
+    rows: list[SemanticSegment] = []
+    for start in range(0, len(ids), 500):
+        part = ids[start : start + 500]
+        rows.extend(
+            session.exec(
+                select(SemanticSegment).where(SemanticSegment.id.in_(part))  # type: ignore[attr-defined]
+            ).all()
+        )
+    result: dict[int, dict] = {}
+    for row in rows:
+        if row.id is None:
+            continue
+        try:
+            context = json.loads(row.context or "{}")
+        except ValueError:
+            context = {}
+        result[int(row.id)] = {
+            "segment_id": int(row.id),
+            "chunk_id": int(row.chunk_id),
+            "segment_index": int(row.segment_index),
+            "content": row.content,
+            "context": context,
+            "heading_path": row.heading_path,
+            "content_hash": row.content_hash,
+        }
+    return result
+
+
+def _expand_point_chunks(
+    session: Session,
+    point_hits: list[tuple[int, float]],
+    visible_chunks: set[int],
+    per_point: int,
+) -> dict[int, list[int]]:
+    """知识点通道：召回每个 Top 知识点关联的代表性内容 id，建立知识点→内容范围。"""
+    from app.models import ChunkKnowledgePoint
+
+    result: dict[int, list[int]] = {}
+    if not point_hits or per_point <= 0:
+        return result
+    kp_ids = [kp_id for kp_id, _ in point_hits]
+    rows = session.exec(
+        select(
+            ChunkKnowledgePoint.kp_id,
+            ChunkKnowledgePoint.chunk_id,
+            ChunkKnowledgePoint.relation_type,
+            ChunkKnowledgePoint.order_index,
+        ).where(ChunkKnowledgePoint.kp_id.in_(kp_ids))  # type: ignore[attr-defined]
+    ).all()
+    grouped: dict[int, list[tuple[int, int, int]]] = {kp_id: [] for kp_id in kp_ids}
+    for kp_id, chunk_id, relation, order_index in rows:
+        cid = int(chunk_id)
+        if cid not in visible_chunks:
+            continue
+        grouped.setdefault(int(kp_id), []).append(
+            (0 if str(relation) == "core" else 1, int(order_index or 0), cid)
+        )
+    for kp_id in kp_ids:
+        items = sorted(set(grouped.get(kp_id, [])))
+        result[kp_id] = [cid for _rel, _order, cid in items[:per_point]]
+    return result
+
+
+def _fuse_candidates(
+    session: Session,
+    scope: RetrievalScope,
+    plan: _ScopePlan,
+    outputs: _ChannelOutputs,
+    config: RetrievalConfig,
+) -> tuple[list[Candidate], list[dict]]:
+    """加权 RRF 融合三路召回结果，恢复父级内容与片段上下文。"""
+    k = max(1, int(config.rrf_k))
+    point_hits = outputs.points
+    unit_hits = outputs.units
+    segment_hits = outputs.segments
+
+    point_rank = {kp_id: rank for rank, (kp_id, _score) in enumerate(point_hits, start=1)}
+    point_score = {kp_id: score for kp_id, score in point_hits}
+    unit_rank = {cid: rank for rank, (cid, _score) in enumerate(unit_hits, start=1)}
+    unit_score = {cid: score for cid, score in unit_hits}
+
+    # 语义片段：取回片段内容，按父内容合并；相同内容哈希只保留最佳排名
+    segment_rows = _fetch_segments(session, [sid for sid, _ in segment_hits])
+    segment_rank: dict[int, int] = {}
+    segment_score: dict[int, float] = {}
+    segments_by_parent: dict[int, list[tuple[int, int, float]]] = {}
+    for rank, (sid, score) in enumerate(segment_hits, start=1):
+        row = segment_rows.get(int(sid))
+        if row is None:
+            continue
+        segment_rank[int(sid)] = rank
+        segment_score[int(sid)] = score
+        parent = int(row["chunk_id"])
+        segments_by_parent.setdefault(parent, []).append((rank, int(sid), score))
+
+    parent_best_segment_rank: dict[int, int] = {}
+    parent_best_segment_score: dict[int, float] = {}
+    parent_unique_segments: dict[int, list[int]] = {}
+    for parent, items in segments_by_parent.items():
+        items.sort(key=lambda item: (item[0], item[1]))
+        seen_hash: set[str] = set()
+        unique: list[int] = []
+        for rank, sid, score in items:
+            row = segment_rows[sid]
+            ch = str(row.get("content_hash") or sid)
+            if ch in seen_hash:
+                continue
+            seen_hash.add(ch)
+            unique.append(sid)
+            if len(unique) > config.max_segments_per_parent:
+                break
+        parent_unique_segments[parent] = unique
+        best_sid = items[0][1]
+        parent_best_segment_rank[parent] = segment_rank.get(best_sid, items[0][0])
+        parent_best_segment_score[parent] = segment_score.get(best_sid, items[0][2])
+
+    point_expansion = _expand_point_chunks(
+        session, point_hits, plan.visible_chunks, config.kp_expand_per_point
     )
+    pool_ids: set[int] = set(unit_score) | set(segments_by_parent)
+    for chunks in point_expansion.values():
+        pool_ids.update(chunks)
+    # 过滤到当前 scope 可见内容（双保险；召回阶段已按可见行索引过滤）
+    pool_ids &= plan.visible_chunks
+    if not pool_ids:
+        return [], [
+            {"kp_id": kp_id, "score": round(score, 6), "rank": rank}
+            for rank, (kp_id, score) in enumerate(point_hits, start=1)
+        ]
+
+    chunks = _fetch_chunks(session, sorted(pool_ids))
+    pool_ids &= set(chunks)
+    if not pool_ids:
+        return [], []
+
+    links = scope_mod.chunk_links(session, scope, sorted(pool_ids))
+    kp_links: dict[int, list[tuple[int, int, str]]] = {}
+    for chunk_id, kp_id, relation_type, _course_id, course_uuid, course_name in links:
+        kp_links.setdefault(int(chunk_id), []).append(
+            (int(kp_id), 0 if str(relation_type) == "core" else 1, str(course_uuid))
+        )
 
     candidates: list[Candidate] = []
-    for chunk_id in pool:
-        chunk = snapshots.get(chunk_id)
-        if chunk is None:
-            continue
-        chunk_set = set(chunk.terms)
-        matched = len(query_set.intersection(chunk_set))
-        significant_matched = len(significant_query.intersection(chunk_set))
-        coverage = char_coverage(query, chunk_set)
-        weighted, rare_matched, unseen_share = weighted_coverage(
-            query, chunk_set, stats.df, total_chunks
+    for chunk_id in sorted(pool_ids):
+        chunk = chunks[chunk_id]
+        linked = kp_links.get(chunk_id, [])
+        kp_ids_ordered = tuple(
+            dict.fromkeys(kp_id for kp_id, _rel, _uuid in sorted(linked, key=lambda x: (x[1], x[0])))
         )
-        raw = scores.get(chunk_id, 0.0)
-        # BM25 分量用饱和函数：raw 分越高越接近 1，但不以"本池最高分"归一化。
-        # 若用 `score/max_score`，第一名恒为 1.0、综合分恒 ≥0.5，
-        # 0.35 的阈值在数学上不可能拦住任何候选。
-        saturate = raw / (raw + 8.0) if raw > 0 else 0.0
-        combined = BM25_WEIGHT * saturate + OVERLAP_WEIGHT * weighted
-        candidates.append(
-            Candidate(
-                chunk_id=chunk.id,
-                kp_ids=chunk.kp_ids,
-                kp_id=chunk.core_kp_id,
-                title=chunk.title or f"知识内容 #{chunk.id}",
-                text=chunk.text,
-                score=round(combined, 6),
-                matched_terms=matched,
-                significant_matched=significant_matched,
-                coverage=round(coverage, 4),
-                weighted_coverage=weighted,
-                rare_matched=rare_matched,
-                required_coverage=required_coverage,
-                unseen_share=unseen_share,
-                content_type=chunk.content_type,
-                course_uuids=chunk.course_uuids,
-                course_titles=chunk.course_titles,
+        kp_id = kp_ids_ordered[0] if kp_ids_ordered else None
+        course_uuids = tuple(dict.fromkeys(uuid for _kp, _rel, uuid in linked if uuid))
+        # 课程名（按 uuid 顺序）
+        course_names: dict[str, str] = {}
+        for _cid, _kp, _rel, _course_id, course_uuid, course_name in links:
+            if int(_cid) == chunk_id and course_uuid:
+                course_names.setdefault(str(course_uuid), str(course_name or ""))
+        course_titles = tuple(course_names.get(uuid, "") for uuid in course_uuids)
+
+        sources: list[str] = []
+        channel_scores: dict[str, float] = {}
+        channel_ranks: dict[str, int] = {}
+        fused = 0.0
+        semantic = 0.0
+
+        # 知识点通道：领域加分（候选关联到 Top 知识点）
+        if point_hits:
+            matched_points = [
+                (point_rank[kp], kp) for kp in kp_ids_ordered if kp in point_rank
+            ]
+            if matched_points:
+                best_rank, best_kp = min(matched_points, key=lambda item: item[0])
+                fused += config.kp_weight * (1.0 / (k + best_rank))
+                channel_scores["knowledge_point"] = point_score[best_kp]
+                channel_ranks["knowledge_point"] = best_rank
+                sources.append("knowledge_point")
+                semantic = max(semantic, point_score[best_kp])
+        # 知识点通道主动召回的内容（即使单元/片段未命中）
+        kp_expanded = {
+            kp_id2: chunks_list
+            for kp_id2, chunks_list in point_expansion.items()
+            if chunk_id in chunks_list
+        }
+        if kp_expanded and "knowledge_point" not in sources:
+            best_kp = min(kp_expanded, key=lambda item: point_rank.get(item, 10**9))
+            rank = point_rank.get(best_kp, 0)
+            if rank:
+                fused += config.kp_weight * (1.0 / (k + rank))
+                channel_scores["knowledge_point"] = point_score.get(best_kp, 0.0)
+                channel_ranks["knowledge_point"] = rank
+                sources.append("knowledge_point")
+                semantic = max(semantic, point_score.get(best_kp, 0.0))
+
+        if chunk_id in unit_rank:
+            rank = unit_rank[chunk_id]
+            fused += config.unit_weight * (1.0 / (k + rank))
+            channel_scores["knowledge_unit"] = unit_score[chunk_id]
+            channel_ranks["knowledge_unit"] = rank
+            sources.append("knowledge_unit")
+            semantic = max(semantic, unit_score[chunk_id])
+
+        unique_segments: list[dict] = []
+        if chunk_id in parent_best_segment_rank:
+            best_rank = parent_best_segment_rank[chunk_id]
+            fused += config.segment_weight * (1.0 / (k + best_rank))
+            channel_scores["semantic_segment"] = parent_best_segment_score[chunk_id]
+            channel_ranks["semantic_segment"] = best_rank
+            sources.append("semantic_segment")
+            semantic = max(semantic, parent_best_segment_score[chunk_id])
+            for sid in parent_unique_segments.get(chunk_id, []):
+                row = segment_rows[sid]
+                unique_segments.append(
+                    {
+                        "segment_id": int(sid),
+                        "segment_index": int(row["segment_index"]),
+                        "content": row["content"],
+                        "context": row["context"],
+                        "heading_path": row["heading_path"],
+                        "score": segment_score.get(int(sid), 0.0),
+                        "rank": segment_rank.get(int(sid), 0),
+                    }
+                )
+            extra = len(unique_segments) - 1
+            if extra > 0:
+                fused += min(
+                    config.multi_segment_cap, config.multi_segment_bonus * extra
+                )
+
+        best_segment_id = unique_segments[0]["segment_id"] if unique_segments else None
+        best_segment_index = (
+            int(unique_segments[0]["segment_index"]) if unique_segments else None
+        )
+        best_segment_text = (
+            str(unique_segments[0]["content"]) if unique_segments else chunk.content
+        )
+        heading_paths = tuple(
+            dict.fromkeys(
+                str(seg.get("heading_path") or "")
+                for seg in unique_segments
+                if seg.get("heading_path")
             )
         )
-
-    if use_vector:
-        candidates = _vector_rerank(session, query, candidates)
-
-    candidates.sort(key=lambda c: c.score, reverse=True)
-    return candidates[:top_k]
+        candidates.append(
+            Candidate(
+                chunk_id=int(chunk_id),
+                kp_ids=kp_ids_ordered,
+                kp_id=kp_id,
+                title=chunk.title or f"知识内容 #{chunk_id}",
+                text=chunk.content,
+                score=round(fused, 6),
+                content_type=chunk.content_type,
+                course_uuids=course_uuids,
+                course_titles=course_titles,
+                best_segment_id=best_segment_id,
+                best_segment_index=best_segment_index,
+                best_segment_text=best_segment_text,
+                matched_segments=unique_segments,
+                heading_paths=heading_paths,
+                fused_score=round(fused, 6),
+                channel_scores=channel_scores,
+                channel_ranks=channel_ranks,
+                sources=tuple(sources),
+                semantic_score=round(semantic, 6),
+                parent_recovered=best_segment_id is not None,
+            )
+        )
+    candidates.sort(key=lambda row: (-row.fused_score, row.chunk_id))
+    point_summary = [
+        {
+            "kp_id": int(kp_id),
+            "score": round(float(score), 6),
+            "rank": rank,
+            "recalled_chunk_ids": point_expansion.get(kp_id, []),
+        }
+        for rank, (kp_id, score) in enumerate(point_hits, start=1)
+    ]
+    return candidates, point_summary
 
 
 # ---------------------------------------------------------------------------
-# 可选向量重排
+# 可选本地精排
 # ---------------------------------------------------------------------------
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
-    """余弦相似度（任一向量为零向量时返回 0）。"""
-    if not a or not b or len(a) != len(b):
-        return 0.0
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
+def _rerank_text(candidate: Candidate) -> str:
+    if candidate.best_segment_id is not None and candidate.best_segment_text:
+        text = f"{candidate.title}\n{candidate.best_segment_text}"
+    else:
+        text = f"{candidate.title}\n{candidate.text}"
+    return text[:2400]
 
 
-def _vector_rerank(
-    session: Session,
+def _apply_rerank(
     query: str,
     candidates: list[Candidate],
-) -> list[Candidate]:
-    """在 BM25 候选集上做余弦重排；未配置 embedding_model 时原样返回。
+    config: RetrievalConfig,
+    *,
+    enabled_override: Optional[bool] = None,
+) -> tuple[list[Candidate], bool, str, str, float]:
+    """返回 ``(排序后的候选, 是否使用, 模型名, 失败/降级原因, 耗时ms)``。"""
+    enabled = config.reranker_enabled if enabled_override is None else enabled_override
+    if not enabled or not settings.reranker_enabled:
+        return candidates, False, "", "disabled", 0.0
+    from app.services.knowledge import reranker
 
-    该函数保持同步：调用方在 ``search`` 内是同步上下文，
-    真正的嵌入请求通过 :func:`app.services.llm.gateway.embed_texts` 在异步环境中执行；
-    为不破坏同步签名，这里用一次性事件循环运行（FastAPI 线程池中有可用循环）。
-    """
-    from app.services.llm.gateway import NoProviderConfigured, embed_texts, resolve_provider
+    engine = reranker.get_reranker()
+    if not engine.files_present():
+        return candidates, False, "", "model_missing", 0.0
+    top_n = max(1, int(config.reranker_top_n))
+    head = candidates[:top_n]
+    tail = candidates[top_n:]
+    if not head:
+        return candidates, False, "", "no_candidates", 0.0
+    started = time.perf_counter()
+    scores = engine.score_pairs(query, [_rerank_text(row) for row in head])
+    elapsed = (time.perf_counter() - started) * 1000.0
+    if scores is None or len(scores) != len(head):
+        return candidates, False, "", engine.load_error or "inference_failed", elapsed
+    for row, score in zip(head, scores):
+        row.rerank_score = float(score)
+    head.sort(key=lambda row: (-(row.rerank_score or 0.0), -row.fused_score, row.chunk_id))
+    for row in head:
+        # 显示分使用 sigmoid(logit) 落在 (0,1)；原始 logit 保存在 rerank_score
+        row.score = round(1.0 / (1.0 + math.exp(-row.rerank_score)), 6)  # type: ignore[arg-type]
+    return head + tail, True, reranker.RERANKER_MODEL_NAME, "", elapsed
 
+
+# ---------------------------------------------------------------------------
+# 统一检索入口
+# ---------------------------------------------------------------------------
+
+
+def retrieve(
+    session: Session,
+    scope: RetrievalScope,
+    query: str,
+    *,
+    top_k: Optional[int] = None,
+    config: Optional[RetrievalConfig] = None,
+) -> RetrievalResponse:
+    """统一检索入口：一次查询编码 → 三路并行语义召回 → 融合 → 可选精排。"""
+    started = time.perf_counter()
+    cfg = config or RetrievalConfig.from_settings()
+    cleaned = (query or "").strip()
+    response = RetrievalResponse(query=cleaned, scope=scope, config=cfg.as_dict())
+    if not cleaned:
+        response.fallback_reason = "empty_query"
+        response.total_ms = (time.perf_counter() - started) * 1000.0
+        return response
+
+    # 1) 加载三份只读矩阵与当前 scope 的可见行计划（主线程，SQLite Session 不跨线程）
+    t_scope = time.perf_counter()
     try:
-        provider = resolve_provider(session)
-    except NoProviderConfigured:
-        return candidates
-    if not provider.embedding_model:
-        return candidates
+        stores = {
+            "knowledge_point": vector_index.load_point_store(session),
+            "knowledge_unit": vector_index.load_unit_store(session),
+            "semantic_segment": vector_index.load_segment_store(session),
+        }
+        plan = _get_scope_plan(
+            session,
+            scope,
+            stores["knowledge_unit"],
+            stores["semantic_segment"],
+            stores["knowledge_point"],
+        )
+    except Exception as exc:  # noqa: BLE001 - 检索失败明确降级，不影响业务
+        logger.warning("加载向量索引失败：%s", exc)
+        response.degraded = True
+        response.fallback_reason = f"index_error:{exc}"
+        response.total_ms = (time.perf_counter() - started) * 1000.0
+        return response
+    response.timings_ms["scope_plan_ms"] = (time.perf_counter() - t_scope) * 1000.0
 
-    texts = [query] + [candidate.text[:2000] for candidate in candidates]
-    vectors = run_async(embed_texts(provider, texts))
-    if not vectors or len(vectors) != len(texts):
-        return candidates
+    if all(store.size == 0 for store in stores.values()):
+        response.fallback_reason = "index_empty"
+        response.total_ms = (time.perf_counter() - started) * 1000.0
+        return response
 
-    query_vector, chunk_vectors = vectors[0], vectors[1:]
-    # 混合策略：BM25 综合分与余弦相似度各占一半权重，
-    # 保证纯词面命中仍然有分量（避免向量服务噪声导致召回漂移）。
-    for candidate, vector in zip(candidates, chunk_vectors):
-        semantic = max(0.0, _cosine(query_vector, vector))
-        candidate.score = round(0.5 * candidate.score + 0.5 * semantic, 6)
-    return candidates
+    # 2) 查询只编码一次
+    t_enc = time.perf_counter()
+    try:
+        query_vec = embedding.encode_one(cleaned)
+    except embedding.EmbeddingUnavailable as exc:
+        logger.warning("本地向量模型不可用：%s", exc)
+        response.degraded = True
+        response.fallback_reason = "embedding_unavailable"
+        response.timings_ms["query_encode_ms"] = (time.perf_counter() - t_enc) * 1000.0
+        response.total_ms = (time.perf_counter() - started) * 1000.0
+        return response
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("查询编码失败：%s", exc)
+        response.degraded = True
+        response.fallback_reason = f"encode_error:{exc}"
+        response.timings_ms["query_encode_ms"] = (time.perf_counter() - t_enc) * 1000.0
+        response.total_ms = (time.perf_counter() - started) * 1000.0
+        return response
+    response.timings_ms["query_encode_ms"] = (time.perf_counter() - t_enc) * 1000.0
+    norm = float(np.linalg.norm(query_vec))
+    if norm == 0.0:
+        response.fallback_reason = "empty_query_vector"
+        response.total_ms = (time.perf_counter() - started) * 1000.0
+        return response
+    query_vec = (query_vec / norm).astype(np.float32)
 
+    # 3) 三路并行召回（范围过滤在通道内按可见行生效）
+    t_recall = time.perf_counter()
+    outputs = _run_channels(stores, plan, query_vec, cfg)
+    response.timings_ms.update(outputs.timings_ms)
+    response.timings_ms["recall_total_ms"] = (time.perf_counter() - t_recall) * 1000.0
+    response.channels = {
+        "knowledge_point": len(outputs.points),
+        "knowledge_unit": len(outputs.units),
+        "semantic_segment": len(outputs.segments),
+    }
 
-# ---------------------------------------------------------------------------
-# 上下文与依据判定
-# ---------------------------------------------------------------------------
-
-
-def has_evidence(candidates: list[Candidate], min_score: float = DEFAULT_MIN_SCORE) -> bool:
-    """判断检索结果是否足以支撑回答（多信号判据）。
-
-    两套判据按"这次候选是不是向量融合出来的"自动切换：
-
-    - **向量融合候选**（``cosine_top1 > 0``）→ 交给
-      :func:`app.services.knowledge.evidence.decide`：强语义放行 / 中语义+词法佐证放行 /
-      未登录词过多或语义过弱则拒。阈值由 85 条探针标定；
-    - **纯词法降级候选** → 使用纯词法三条件。``rare_matched >= 1`` 会把
-      「滚动轴承的失效形式」误拒（6 个二元组全是高频词），所以在有向量时
-      必须换判据，而不是把纯词法条件留着当"次要条件"。
-
-    为什么不能用单一余弦阈值：实测库内/库外的 top1 分布有重叠。
-    """
-    if not candidates:
-        return False
-
-    from app.services.knowledge import evidence
-
-    signals = evidence.collect_signals(candidates)
-    if signals is not None and signals.vector_used:
-        passed, reason = evidence.decide(signals)
-        if not passed:
-            logger.debug("has_evidence 拒答：%s", reason)
-        return passed
-
-    best = max(candidates, key=lambda c: c.score)
-    return (
-        best.score >= min_score
-        and best.significant_matched > 0
-        and best.weighted_coverage >= max(MIN_COVERAGE, best.required_coverage)
-        # 至少命中一个"稀有词"（df ≤ 语料 2%），防止靠通用词凑数
-        and best.rare_matched >= 1
+    # 4) 多粒度加权 RRF 融合
+    t_fuse = time.perf_counter()
+    fused_candidates, point_summary = _fuse_candidates(
+        session, scope, plan, outputs, cfg
     )
+    response.point_hits = point_summary
+    response.timings_ms["fusion_ms"] = (time.perf_counter() - t_fuse) * 1000.0
+    fused_candidates = fused_candidates[: max(1, int(cfg.fused_pool))]
+
+    # 5) 本地 Cross-Encoder 精排（失败自动降级）
+    t_rerank = time.perf_counter()
+    if cfg.reranker_enabled and fused_candidates:
+        ordered, used, model_name, reason, rerank_wait_ms = _apply_rerank(
+            cleaned, fused_candidates, cfg
+        )
+        response.rerank_used = used
+        response.rerank_model = model_name
+        response.rerank_error = reason
+        if not used and reason not in ("disabled", "no_candidates"):
+            logger.info("精排未启用/不可用（%s），使用多粒度融合排序", reason)
+        # 精排耗时包含等待/推理；rerank_wait_ms 为精排模块内部等待+推理墙钟
+        response.timings_ms["rerank_ms"] = (
+            time.perf_counter() - t_rerank
+        ) * 1000.0
+        response.timings_ms["rerank_infer_ms"] = rerank_wait_ms
+    else:
+        ordered = fused_candidates
+        if not cfg.reranker_enabled:
+            response.rerank_error = "disabled"
+        response.timings_ms["rerank_ms"] = (time.perf_counter() - t_rerank) * 1000.0
+        response.timings_ms["rerank_infer_ms"] = 0.0
+
+    limit = max(1, int(top_k or cfg.final_top_k))
+    response.candidates = ordered[:limit]
+    response.total_ms = (time.perf_counter() - started) * 1000.0
+    response.timings_ms["total_ms"] = response.total_ms
+    return response
+
+
+# ---------------------------------------------------------------------------
+# 上下文构造与引用（父子恢复）
+# ---------------------------------------------------------------------------
 
 
 def build_context(
-    candidates: list[Candidate], max_chars: int = MAX_CONTEXT_CHARS
+    candidates: Iterable[Candidate], max_chars: int = MAX_CONTEXT_CHARS
 ) -> tuple[str, list[dict]]:
-    """把候选拼成带编号的上下文，并返回引用列表。
+    """把候选项拼成带编号的参考资料与引用列表。
 
-    返回 ``(context_text, citations)``，其中 citations 的每一项包含
-    ``chunk_id`` / ``kp_id`` / ``kp_ids`` / ``title`` / ``excerpt`` /
-    ``content_type`` / ``course_uuid`` / ``course_title`` / ``score``，
-    可直接存进资源表并回传前端。
-
-    知识内容没有书名/作者/来源字段：引用标题用内容标题，来源用课程名
-    （否则十几门课的相近章节混在一起，学生看不出答案来自哪门课）。
-    一段内容关联多个知识点时，``kp_ids`` 全部带上，``kp_id`` 保留主归属。
+    召回语义片段时同时恢复：
+    - 命中的最佳片段（``【命中片段】``）；
+    - 片段前后相邻片段摘要（``【相邻上下文】``，若有）；
+    - 所属父级规范知识内容（``【所属完整内容】``，在预算允许范围内）；
+    - 关联知识点 id 列表与来源课程。
+    返回 ``(context_text, citations)``；citations 字段保持原有前端/落库契约并
+    增加语义片段与语义来源字段。
     """
     lines: list[str] = []
     citations: list[dict] = []
     used = 0
     for number, candidate in enumerate(candidates, start=1):
-        excerpt = candidate.text.strip()
-        if used + len(excerpt) > max_chars:
-            excerpt = excerpt[: max(0, max_chars - used)]
-        if not excerpt:
+        remaining = max_chars - used
+        if remaining <= 0:
             break
-        used += len(excerpt)
-        label = (
+        source_title = (
             f"{candidate.course_title} · {candidate.title}"
             if candidate.course_title
             else candidate.title
         )
-        lines.append(f"[{number}] 《{label}》\n{excerpt}")
+        best_segment = (
+            candidate.matched_segments[0] if candidate.matched_segments else None
+        )
+        excerpt = (candidate.best_segment_text or candidate.text or "").strip()
+        parts: list[str] = []
+        if best_segment is not None and candidate.best_segment_id is not None:
+            parts.append(f"【命中片段】{best_segment['content'].strip()}")
+            context = best_segment.get("context") or {}
+            before = str(context.get("before") or "").strip()
+            after = str(context.get("after") or "").strip()
+            if before or after:
+                neighbor = []
+                if before:
+                    neighbor.append(f"前文：{before}")
+                if after:
+                    neighbor.append(f"后文：{after}")
+                parts.append("【相邻上下文】" + "；".join(neighbor))
+            parent_text = (candidate.text or "").strip()
+            if parent_text:
+                parts.append(f"【所属完整内容】{parent_text}")
+        else:
+            parts.append(excerpt)
+        block = f"[{number}] 《{source_title}》\n" + "\n".join(parts)
+        if len(block) > remaining:
+            block = block[:remaining]
+        if not block.strip():
+            break
+        used += len(block)
+        lines.append(block)
         citations.append(
             {
                 "index": number,
                 "chunk_id": candidate.chunk_id,
+                "segment_id": candidate.best_segment_id,
+                "segment_index": candidate.best_segment_index,
                 "kp_id": candidate.kp_id,
                 "kp_ids": list(candidate.kp_ids),
                 "title": candidate.title,
                 "excerpt": excerpt[:400],
                 "content_type": candidate.content_type,
-                # 跨课程检索时标明"这条内容属于哪门课"，单课检索时与请求课程一致
                 "course_uuid": candidate.course_uuid,
                 "course_title": candidate.course_title,
                 "score": round(candidate.score, 6),
+                "fused_score": round(candidate.fused_score, 6),
+                "rerank_score": (
+                    round(candidate.rerank_score, 4)
+                    if candidate.rerank_score is not None
+                    else None
+                ),
+                "sources": list(candidate.sources),
+                "heading_paths": list(candidate.heading_paths),
+                "parent_recovered": candidate.parent_recovered,
             }
         )
         if used >= max_chars:
@@ -633,7 +977,7 @@ def build_context(
 
 
 def index_status(chunks: Iterable[KnowledgeChunk]) -> dict:
-    """汇总索引状态（内容数、token 估算、类型分布）。"""
+    """知识内容统计（内容数、token 估算、类型分布）。"""
     rows = list(chunks)
     by_type: dict[str, int] = {}
     for row in rows:
@@ -647,18 +991,12 @@ def index_status(chunks: Iterable[KnowledgeChunk]) -> dict:
 
 __all__ = [
     "Candidate",
-    "DEFAULT_MIN_SCORE",
-    "DEFAULT_TOP_K",
-    "MIN_COVERAGE",
+    "MAX_CONTEXT_CHARS",
+    "RetrievalConfig",
+    "RetrievalResponse",
     "build_context",
+    "clear_plan_cache",
     "count_tokens_estimate",
-    "has_evidence",
-    "char_coverage",
-    "content_units",
     "index_status",
-    "is_numeric_query",
-    "STOP_BIGRAMS",
-    "is_significant",
-    "search",
-    "tokenize",
+    "retrieve",
 ]

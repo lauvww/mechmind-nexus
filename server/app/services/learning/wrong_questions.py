@@ -26,6 +26,8 @@ from app.models import (
     LearningResource,
     QuizAttempt,
     QuizItem,
+    User,
+    UserRole,
     WrongQuestion,
     utcnow,
 )
@@ -65,6 +67,11 @@ def record_attempt(session: Session, attempt: QuizAttempt) -> list[int]:
         seen_items.add(item_id)
         item = session.get(QuizItem, item_id)
         if item is None:
+            continue
+        # 只允许属于本次作答资源/课程有效测验的题目进入错题本，避免历史脏数据继续扩散。
+        if item.resource_id is None:
+            continue
+        if attempt.resource_id is not None and int(item.resource_id) != int(attempt.resource_id):
             continue
         fully_correct = _is_fully_correct(detail, item)
         row = session.exec(
@@ -438,12 +445,28 @@ def _history_for_item(
     return history
 
 
+
+
+def _ensure_item_readable(session: Session, viewer_id: int, item: QuizItem) -> LearningResource:
+    """错题详情/重练前的题目可见性校验：必须是已审核测验下的题目。"""
+    if item.resource_id is None:
+        raise HTTPException(status_code=404, detail="原题目已不存在")
+    resource = session.get(LearningResource, item.resource_id)
+    if resource is None or resource.resource_type != "quiz":
+        raise HTTPException(status_code=404, detail="原题目已不存在")
+    viewer = session.get(User, viewer_id)
+    if viewer is not None and viewer.role == UserRole.STUDENT and resource.status != "approved":
+        raise HTTPException(status_code=404, detail="原题目已不存在")
+    return resource
+
+
 def wrong_question_detail(session: Session, viewer_id: int, wrong_id: int) -> dict:
     row = get_wrong_question_or_404(session, wrong_id)
     _require_owner(row, viewer_id)
     item = session.get(QuizItem, row.quiz_item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="原题目已不存在")
+    _ensure_item_readable(session, viewer_id, item)
     points, courses_by_id, resources = _item_context(session, {row.quiz_item_id: item})
     all_courses = {c.course_uuid: c for c in session.exec(select(Course)).all()}
     course, point = _resolve_course_and_kp(item, points, courses_by_id, resources, all_courses)
@@ -544,11 +567,7 @@ def practice_wrong_question(
     item = session.get(QuizItem, row.quiz_item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="原题目已不存在")
-    if item.resource_id is None:
-        raise HTTPException(status_code=422, detail="题目未关联测验资源，无法重新练习")
-    resource = session.get(LearningResource, item.resource_id)
-    if resource is None or resource.resource_type != "quiz":
-        raise HTTPException(status_code=422, detail="题目所属测验资源不存在")
+    resource = _ensure_item_readable(session, user_id, item)
     from app.services.agents import assess as assess_agent
 
     result = assess_agent.run_assessment(

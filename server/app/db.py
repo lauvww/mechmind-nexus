@@ -71,33 +71,8 @@ def init_db(seed_admin: bool = True) -> None:
     早期版本默认 ``admin12345``，任何人都能直接登录，已移除。
     """
     SQLModel.metadata.create_all(engine)
-    # FTS5 是虚拟表，SQLModel 元数据不知道它；启动时只保证结构存在（幂等），
-    # 不回填。已有内容但索引为空时明确告警，提示先跑迁移/rebuild。
-    from app.services.knowledge import fts_index
-
-    with engine.begin() as conn:
-        fts_index.ensure_schema(conn)
-        chunk_count = int(
-            conn.exec_driver_sql(
-                "SELECT COUNT(*) FROM mm_knowledge_chunk "
-                "WHERE status='published' AND quality_status='approved'"
-            ).fetchone()[0]
-        )
-        search_count = int(
-            conn.exec_driver_sql("SELECT COUNT(*) FROM mm_chunk_search").fetchone()[0]
-        )
-        # external-content 表的 SELECT COUNT(*) 会回表读 content，不能代表倒排；
-        # 用 fts5vocab(instance) 统计真实索引 rowid。
-        fts_count = fts_index.fts_row_count(conn)
-    if chunk_count and not (chunk_count == search_count == fts_count):
-        logger.warning(
-            "FTS5 检索索引不完整（内容 %s 条，search %s 条，fts %s 条）；请先运行 "
-            "scripts/migrations/apply_light_migrations.py 或 "
-            "scripts/ops/cli.py fts rebuild",
-            chunk_count,
-            search_count,
-            fts_count,
-        )
+    # Knowledge Engine 2.0 的向量索引行随内容与业务写入维护，检索缓存统一失效；
+    # 不再有 FTS5 虚拟表或启动时回填逻辑。
     logger.info("SQLite 数据表已就绪：%s", settings.db_file)
 
     # 3D 资源目录：空表时按 assets3d/models 的结构播种（幂等）。

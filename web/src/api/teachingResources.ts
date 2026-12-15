@@ -105,14 +105,6 @@ export async function setNodeNotes(
   return data
 }
 
-/** 知识点关联虚拟实验查询。 */
-export async function getTeachingExperiments(kpId: number): Promise<TeachingExperimentItem[]> {
-  const { data } = await http.get<{ experiments: TeachingExperimentItem[] }>(
-    `${BASE}/knowledge-points/${kpId}/teaching-experiments`,
-  )
-  return data.experiments
-}
-
 export async function addTeachingExperiment(
   kpId: number,
   payload: { experiment_id: number; display_order?: number; learning_note?: string },

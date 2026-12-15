@@ -8,7 +8,6 @@ import RelatedExperimentSection from './RelatedExperimentSection.vue'
 const props = defineProps<{
   resources: TeachingResourceItem[]
   experiments?: TeachingExperimentItem[]
-  kpId?: number
 }>()
 
 const emit = defineEmits<{
@@ -39,7 +38,7 @@ const visibleResources = computed(() =>
         />
       </div>
     </template>
-    <RelatedExperimentSection :experiments="experiments" :kp-id="kpId" />
+    <RelatedExperimentSection :experiments="experiments" />
   </section>
 </template>
 

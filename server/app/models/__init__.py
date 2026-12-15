@@ -78,7 +78,12 @@ from app.models.teaching_resources import (
     KnowledgePointAsset3D,
 )
 from app.models.user import User, UserRole, utcnow
-from app.models.vector import ChunkVector, EmbeddingMeta
+from app.models.vector import (
+    ChunkVector,
+    EmbeddingMeta,
+    KnowledgePointVector,
+    SemanticSegment,
+)
 from app.models.wrong_question import WRONG_REVIEW_STATUSES, WrongQuestion
 
 __all__ = [
@@ -107,6 +112,8 @@ __all__ = [
     "content_hash",
     "ChunkVector",
     "EmbeddingMeta",
+    "KnowledgePointVector",
+    "SemanticSegment",
     # 画像
     "LearningProfile",
     "PROFILE_DIMENSIONS",

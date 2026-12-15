@@ -5,9 +5,9 @@
 1. **分块**：把一段原始正文按 Markdown 标题切成语义单元（:func:`split_text`）；
 2. **入库去重**：按 ``content_hash`` 合并完全重复的正文——同一段内容只存一份，
    换课程/知识点复用同一条记录，并补上新的知识点关联（:func:`import_text`）；
-3. **索引状态**：词法倒排在 SQLite FTS5（与正文同事务写入）；向量在
-   ``mm_chunk_vector``。两者都在 :class:`app.models.KnowledgeIndex` 里登记
-   构建结果，便于判断"当前有效索引是哪一版、是否构建失败"。
+3. **索引状态**：内容写入/更新后由 Knowledge Engine 标记关联向量 stale；
+   三粒度向量分别在 ``mm_knowledge_point_vector`` / ``mm_chunk_vector`` /
+   ``mm_semantic_segment``，由 ``scripts/ops/cli.py index-build`` 增量构建。
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from app.models import (
     content_hash as compute_content_hash,
 )
 from app.models.user import utcnow
-from app.services.knowledge import fts_index, retrieval
+from app.services.knowledge import retrieval, vector_index
 from app.services.knowledge.cache import invalidate_retrieval
 from app.services.knowledge import scope as scope_mod
 
@@ -38,7 +38,7 @@ TARGET_CHARS = 400
 OVERLAP_CHARS = 80
 # 过短分块阈值：低于这个长度的块（典型是"只有一行 Markdown 标题"）
 # 不会单独成块，而是并入相邻块。实测 18,126 块里有 335 个纯标题块，
-# 被 BM25 命中后作为引用返回，读者只看到一行标题、没有正文。
+# 被检索命中后作为引用返回，读者只看到一行标题、没有正文。
 MIN_CHUNK_CHARS = 80
 # 单份文本的分块上限。早期设为 500 是为了"防止恶意超长文档打爆索引"，
 # 但实测后果是**静默截断**：385,914 字的动力学教材只留下 180,822 字（丢 53%），
@@ -114,7 +114,7 @@ def _merge_short_chunks(
         pending = ""
     if pending:
         # 收尾：优先并入上一块，但不要因此超出常规块长的 1.5 倍，
-        # 否则尾块会把上一块撑成超长块，BM25 的长度归一化被扭曲。
+        # 否则尾块会把上一块撑成超长块，影响片段切分与语义编码。
         if merged and len(merged[-1]) + len(pending) + 1 <= target_chars:
             merged[-1] = merged[-1] + "\n" + pending
         else:
@@ -266,8 +266,6 @@ def insert_chunk_row(
         (digest,),
     ).fetchone()
     if row is not None:
-        # 复用旧内容时确保 FTS 行存在（历史库可能还没有回填）。
-        fts_index.ensure_chunk_conn(conn, int(row[0]), row[2] or "", row[1] or "")
         return int(row[0]), False
 
     resolved_type = content_type if content_type in ("text", "formula", "example", "reference") else "text"
@@ -290,8 +288,7 @@ def insert_chunk_row(
         ),
     )
     chunk_id = int(cur.lastrowid)
-    # 索引行与正文同一事务写入；提交由调用方统一负责。
-    fts_index.upsert_chunk_conn(conn, chunk_id, content, title or "")
+    # 向量索引由 Knowledge Engine 2.0 构建脚本/接口异步补齐；提交由调用方负责。
     return chunk_id, True
 
 
@@ -328,9 +325,10 @@ def create_chunk(
             relation_type=relation_type,
             order_index=order_index or int(existing.id or 0),
         )
-        # 历史库/旧数据可能没有 FTS 行；复用内容时补齐（同一事务）。
-        fts_index.ensure_chunk_session(
-            session, int(existing.id or 0), existing.content, existing.title
+        # 复用时只补了关联；关联变化影响关联知识点的聚合向量，标记其过期，
+        # 并标记该内容的向量行（构建时会按内容版本决定是否真正重编码）。
+        vector_index.mark_chunk_stale(
+            session, int(existing.id or 0), extra_kp_ids=[int(kp) for kp in kp_ids]
         )
         if commit:
             session.commit()
@@ -350,8 +348,6 @@ def create_chunk(
     )
     session.add(row)
     session.flush()
-    # FTS 索引行与正文同一事务；commit=False 时由调用方统一提交。
-    fts_index.upsert_chunk_session(session, int(row.id or 0), content, row.title)
     _link_chunk(
         session,
         chunk_id=int(row.id or 0),
@@ -359,6 +355,8 @@ def create_chunk(
         relation_type=relation_type,
         order_index=order_index or int(row.id or 0),
     )
+    # 新内容进入后，关联知识点的聚合语义依据变化，标记其向量过期
+    vector_index.mark_points_stale(session, kp_ids)
     if commit:
         session.commit()
         session.refresh(row)
@@ -457,12 +455,16 @@ def import_text(
 
 
 def delete_kp_links(session: Session, kp_id: int) -> int:
-    """解除某个知识点的全部内容关联（删除知识点前调用）。"""
+    """解除某个知识点的全部内容关联（删除知识点前调用），并标记相关向量过期。"""
     rows = session.exec(
         select(ChunkKnowledgePoint).where(ChunkKnowledgePoint.kp_id == kp_id)
     ).all()
     count = len(rows)
+    chunk_ids = sorted({int(row.chunk_id) for row in rows})
     session.exec(delete(ChunkKnowledgePoint).where(ChunkKnowledgePoint.kp_id == kp_id))  # type: ignore[attr-defined]
+    vector_index.mark_points_stale(session, [int(kp_id)])
+    for chunk_id in chunk_ids:
+        vector_index.mark_chunk_stale(session, chunk_id, extra_kp_ids=[int(kp_id)])
     return count
 
 

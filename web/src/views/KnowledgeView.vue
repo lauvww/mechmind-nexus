@@ -54,6 +54,8 @@ const filterKpId = ref<number | null>(null)
 const searching = ref(false)
 const hits = ref<SearchHit[]>([])
 const hasEvidence = ref<boolean | null>(null)
+const usableEvidence = ref(false)
+const evidenceStatus = ref('')
 /** 检索请求序号：快速连续搜索时，先发的慢请求不能覆盖后发的结果。 */
 let searchSeq = 0
 
@@ -212,6 +214,8 @@ async function search(): Promise<void> {
     if (request !== searchSeq) return
     hits.value = result.candidates
     hasEvidence.value = result.has_evidence
+    usableEvidence.value = Boolean(result.usable)
+    evidenceStatus.value = result.evidence_status ?? ''
   } finally {
     if (request === searchSeq) searching.value = false
   }
@@ -337,14 +341,16 @@ async function search(): Promise<void> {
 
       <el-alert
         v-if="hasEvidence !== null"
-        :type="hasEvidence ? 'success' : 'warning'"
+        :type="hasEvidence ? 'success' : usableEvidence ? 'info' : 'warning'"
         :closable="false"
         show-icon
         class="evidence"
         :title="
           hasEvidence
-            ? '已找到相关内容，可用于学习与练习'
-            : '暂未找到相关内容，建议补充课程内容'
+            ? '已找到相关内容，证据评估状态：' + (evidenceStatus || 'SUFFICIENT')
+            : usableEvidence
+              ? '已检索到相关内容，证据状态：' + (evidenceStatus || 'UNCERTAIN') + '（未经完整语义证据审核）'
+              : '暂未找到相关内容，建议补充课程内容'
         "
       />
 

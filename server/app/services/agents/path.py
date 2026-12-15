@@ -32,6 +32,8 @@ from app.models import (
     MasteryRecord,
 )
 from app.models.user import utcnow
+from app.services.knowledge import evidence as evidence_engine
+from app.services.knowledge import retrieval
 from app.services.llm import gateway
 from app.services.agents.runtime import (
     RunContext,
@@ -442,6 +444,26 @@ def run_path_generation(
             "retrieval",
             f"检索范围：本课程 {len(points)} 个知识点（含关联共 {related_count} 个）",
         )
+        # 学习路径相关知识检索：统一走 Knowledge Engine（for_points 范围），
+        # 为路径输出保留可追溯依据；证据整理不阻塞路径规划（不使用 LLM 判证据）。
+        path_query = (goal or "").strip() or " ".join(
+            point.title for point in points[:3]
+        )
+        path_retrieval = retrieval.retrieve(
+            session, plan_scope, path_query, top_k=5
+        )
+        path_evidence = evidence_engine.evaluate_evidence(
+            session,
+            path_query,
+            path_retrieval,
+            use_llm=False,
+            user_id=user_id,
+        )
+        ctx.trace.emit_sync(
+            "retrieval",
+            f"相关知识检索：候选 {len(path_retrieval.candidates)} 条，"
+            f"证据状态 {path_evidence.status}",
+        )
 
         mastery_lines = "\n".join(
             (
@@ -569,6 +591,20 @@ def run_path_generation(
             "rationale": path.rationale,
             "degraded": degraded,
             "steps": steps_payload,
+            "related_knowledge": {
+                "evidence_status": path_evidence.status,
+                "citations": path_evidence.citations,
+                "candidates": [
+                    {
+                        "chunk_id": row.chunk_id,
+                        "kp_ids": list(row.kp_ids),
+                        "title": row.title,
+                        "segment_id": row.best_segment_id,
+                        "score": row.score,
+                    }
+                    for row in path_retrieval.candidates
+                ],
+            },
             "completed_steps": sum(1 for row in step_rows if row.status == "completed"),
             "total_steps": len(step_rows),
         }

@@ -120,7 +120,6 @@ def test_env_fallback_used_when_no_db_provider(session: Session, monkeypatch: py
                 "llm_model_fast": "f",
                 "llm_model_standard": "s",
                 "llm_model_pro": "p",
-                "llm_embedding_model": "e",
                 "llm_trust_env_proxy": False,
             },
         )(),

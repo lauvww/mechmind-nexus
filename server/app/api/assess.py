@@ -91,6 +91,20 @@ def submit_attempt(
     statement = select(QuizItem).where(QuizItem.id.in_(item_ids))  # type: ignore[attr-defined]
     if body.resource_id is not None:
         statement = statement.where(QuizItem.resource_id == body.resource_id)
+    else:
+        # 未指定资源时，也只允许本课程内可用的测验资源下的题目：
+        # 学生只能作答已审核测验，不能借课程级提交读取其它课程/草稿题库的标准答案。
+        quiz_stmt = select(LearningResource.id).where(
+            LearningResource.course_uuid == course.course_uuid,
+            LearningResource.resource_type == "quiz",
+        )
+        if user.role == UserRole.STUDENT:
+            quiz_stmt = quiz_stmt.where(LearningResource.status == "approved")
+        allowed_quiz_ids = [int(row) for row in session.exec(quiz_stmt).all() if row is not None]
+        if allowed_quiz_ids:
+            statement = statement.where(QuizItem.resource_id.in_(allowed_quiz_ids))  # type: ignore[attr-defined]
+        else:
+            statement = statement.where(QuizItem.id == -1)
     found = list(session.exec(statement).all())
     found_ids = {int(item.id) for item in found if item.id is not None}
     missing = sorted(set(item_ids) - found_ids)

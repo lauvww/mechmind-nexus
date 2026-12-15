@@ -134,6 +134,10 @@ def validate_config_api(
     asset = session.get(Asset3D, payload.asset_id)
     if asset is None:
         return {"valid": False, "errors": ["关联三维资产不存在"], "warnings": [], "stats": {}}
+    from app.services.assets3d.teaching_resources import asset_visible_to
+
+    if not asset_visible_to(session, asset, user):
+        raise HTTPException(status_code=404, detail="三维资产不存在")
     report = validate_experiment_config(
         normalized,
         manifest=asset.manifest or {},
@@ -283,7 +287,10 @@ def get_experiment_api(
     user: User = Depends(get_current_user),
 ) -> dict:
     exp = catalog_service.get_experiment_or_404(session, experiment_id)
-    if exp.status != "published" and not catalog_service.can_manage_experiment(exp, user):
+    manager = catalog_service.can_manage_experiment(exp, user)
+    if exp.status != "published" and not manager:
+        raise HTTPException(status_code=404, detail="实验不存在或未发布")
+    if not manager and not catalog_service.experiment_consumable(session, exp, user):
         raise HTTPException(status_code=404, detail="实验不存在或未发布")
     payload = catalog_service.experiment_payload(
         session, exp, user, detail=True, include_manifest=True

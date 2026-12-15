@@ -132,7 +132,9 @@ def offering_analytics_overview(session: Session, offering: CourseOffering) -> d
     )
     active_tasks = [t for t in tasks if t.status != "draft"]
     published_tasks = [t for t in tasks if t.status == "published"]
-    assignment_task_ids = [int(t.id or 0) for t in tasks if t.task_type == "assignment"]
+    assignment_task_ids = [
+        int(t.id or 0) for t in tasks if t.task_type in ("assignment", "experiment")
+    ]
     pending_grading = 0
     if assignment_task_ids and member_ids:
         latest = _latest_submissions(session, assignment_task_ids, member_ids)
@@ -150,6 +152,7 @@ def offering_analytics_overview(session: Session, offering: CourseOffering) -> d
         "chapter_task_count": sum(1 for t in active_tasks if t.task_type == "chapter"),
         "quiz_task_count": sum(1 for t in active_tasks if t.task_type == "quiz"),
         "assignment_task_count": sum(1 for t in active_tasks if t.task_type == "assignment"),
+        "experiment_task_count": sum(1 for t in active_tasks if t.task_type == "experiment"),
     }
 
 

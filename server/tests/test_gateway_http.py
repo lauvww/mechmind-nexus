@@ -341,46 +341,6 @@ def test_real_http_connectivity_check(
     assert provider.last_check_at is not None
 
 
-def test_embedding_endpoint_returns_none_when_missing(
-    session: Session, mock_server: tuple[str, FastAPI]
-):
-    """对端没有 /embeddings（404）时，embed_texts 返回 None，由上层静默回退纯词法。
-
-    注意：这里断言的是"返回 None"而不是"抛异常"——该函数的设计契约就是
-    失败不抛错，避免一次嵌入故障打断整个检索。
-    """
-    base_url, _ = mock_server
-    provider = gateway.ProviderConfig(
-        name="x", base_url=base_url, api_key="k", embedding_model="mock-embed"
-    )
-
-    assert run_async(gateway.embed_texts(provider, ["机械臂"])) is None
-
-
-def test_embedding_success_path(session: Session, mock_server: tuple[str, FastAPI]):
-    """对端提供 /embeddings 时应解析成向量列表（按 index 排序）。"""
-    base_url, application = mock_server
-
-    # 动态给 mock 应用补一个 embeddings 端点
-    from fastapi import FastAPI
-
-    assert isinstance(application, FastAPI)
-
-    @application.post("/v1/embeddings")
-    async def embeddings(payload: dict):  # noqa: ANN202
-        items = [
-            {"index": index, "embedding": [float(index), 1.0]}
-            for index in reversed(range(len(payload.get("input", []))))
-        ]
-        return {"data": items, "model": "mock-embed"}
-
-    provider = gateway.ProviderConfig(
-        name="x", base_url=base_url, api_key="k", embedding_model="mock-embed"
-    )
-    vectors = run_async(gateway.embed_texts(provider, ["第一段", "第二段"]))
-    assert vectors == [[0.0, 1.0], [1.0, 1.0]]
-
-
 def test_end_to_end_resource_generation_with_real_llm_protocol(
     client, teacher_headers, corpus, session: Session, mock_server
 ):

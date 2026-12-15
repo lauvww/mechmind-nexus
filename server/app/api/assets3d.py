@@ -26,7 +26,7 @@ from app.core.patch import apply_patch
 from app.core.security import get_current_user, get_optional_user
 from app.core.time import iso_utc
 from app.db import get_session
-from app.models import Asset3D, AssetCategory, Course, CourseStatus, KnowledgePoint, KnowledgePointAsset3D, MediaFile, User
+from app.models import Asset3D, AssetCategory, Course, CourseStatus, KnowledgePointAsset3D, MediaFile, User
 from app.models.user import UserRole, utcnow
 from app.services.assets3d import teaching_resources as teaching_service
 
@@ -65,7 +65,6 @@ class Asset3DCreate(BaseModel):
     """创建 3D 资源。"""
 
     course_uuid: Optional[str] = None
-    kp_id: Optional[int] = None
     category_id: Optional[int] = None
     name: str = Field(min_length=1, max_length=255)
     glb_path: str = Field(default="", max_length=1000)
@@ -82,7 +81,6 @@ class Asset3DUpdate(BaseModel):
     manifest: Optional[dict] = None
     hotspots: Optional[list] = None
     status: Optional[str] = Field(default=None, pattern="^(draft|published|archived)$")
-    kp_id: Optional[int] = None
     category_id: Optional[int] = None
 
 
@@ -100,18 +98,16 @@ def payload(
     asset: Asset3D,
     user: Optional[User] = None,
     *,
-    kp_id: Optional[int] = None,
     teaching_warnings: Optional[list[dict]] = None,
 ) -> dict:
     """3D 资源的对外结构。``can_edit`` 由服务端算，前端不自行推断权限。
 
-    ``kp_id`` 仅为旧客户端兼容字段：真实关系在 ``mm_knowledge_point_asset3d``，
-    这里返回该资产当前的主关联知识点（没有则为 null）。
+    知识点关系只存在于 ``mm_knowledge_point_asset3d`` 多对多表，不再通过资产
+    对象暴露旧的单一 ``kp_id`` 字段。
     """
     data = {
         "id": asset.id,
         "course_uuid": asset.course_uuid,
-        "kp_id": kp_id,
         "category_id": asset.category_id,
         "owner_id": asset.owner_id,
         "can_edit": can_manage(asset, user),
@@ -184,17 +180,6 @@ def _validate_category(session: Session, category_id: Optional[int]) -> None:
         return
     if session.get(AssetCategory, category_id) is None:
         raise HTTPException(status_code=404, detail="目录不存在")
-
-
-def _validate_kp(session: Session, kp_id: Optional[int], course_uuid: Optional[str]) -> None:
-    """校验知识点存在（并可选校验课程一致）。"""
-    if kp_id is None:
-        return
-    point = session.get(KnowledgePoint, kp_id)
-    if point is None:
-        raise HTTPException(status_code=404, detail="知识点不存在")
-    if course_uuid and session.get(Course, point.course_id).course_uuid != course_uuid:
-        raise HTTPException(status_code=422, detail="知识点不属于该课程")
 
 
 @router.get("/assets3d/categories", summary="3D 资源目录树")
@@ -301,10 +286,9 @@ def list_assets(
     # 课程草稿/归档里的 published 资产不能因为资产自身 status 而绕过课程可见性。
     courses = _courses_by_uuid(session)
     rows = [row for row in rows if _asset_visible(row, user, courses)]
-    kp_map = teaching_service.primary_kp_map(session, [int(row.id or 0) for row in rows])
     return {
         "count": len(rows),
-        "assets": [payload(row, user, kp_id=kp_map.get(int(row.id or 0))) for row in rows],
+        "assets": [payload(row, user) for row in rows],
     }
 
 
@@ -321,7 +305,6 @@ def create_asset(
     else:
         if user.role == UserRole.STUDENT:
             raise HTTPException(status_code=403, detail="只有教师或管理员可以创建 3D 资源")
-    _validate_kp(session, body.kp_id, body.course_uuid)
     _validate_category(session, body.category_id)
     _validate_glb(session, body.glb_path, user)
 
@@ -338,13 +321,9 @@ def create_asset(
         updated_at=utcnow(),
     )
     session.add(asset)
-    session.flush()
-    if body.kp_id is not None:
-        # 旧字段兼容：写入多对多关联表（主关联），不在资产表保留单归属
-        teaching_service.set_legacy_asset_kp(session, asset, body.kp_id, user, commit=False)
     session.commit()
     session.refresh(asset)
-    return payload(asset, user, kp_id=teaching_service.asset_primary_kp_id(session, int(asset.id or 0)))
+    return payload(asset, user)
 
 
 @router.get("/assets3d/{asset_id}", summary="3D 资源详情")
@@ -359,11 +338,7 @@ def get_asset(
         raise HTTPException(status_code=404, detail="3D 资源不存在")
     if not teaching_service.asset_visible_to(session, asset, user):
         raise HTTPException(status_code=404, detail="3D 资源不存在")
-    return payload(
-        asset,
-        user,
-        kp_id=teaching_service.asset_primary_kp_id(session, int(asset.id or 0)),
-    )
+    return payload(asset, user)
 
 
 @router.patch("/assets3d/{asset_id}", summary="更新 3D 资源")
@@ -386,13 +361,8 @@ def update_asset(
         raise HTTPException(status_code=403, detail="只能修改自己上传的模型")
 
     data = body.model_dump(exclude_unset=True)
-    # 旧字段 kp_id 只做关联表兼容，不是 Asset3D 表字段；category_id 可空列。
-    legacy_kp_present = "kp_id" in data
-    legacy_kp = data.pop("kp_id", None)
     old_glb_path = asset.glb_path
     old_manifest = asset.manifest or {}
-    if legacy_kp_present and legacy_kp is not None:
-        _validate_kp(session, legacy_kp, asset.course_uuid)
     if "category_id" in data:
         _validate_category(session, data["category_id"])
     if data.get("glb_path"):
@@ -409,18 +379,11 @@ def update_asset(
         warnings = teaching_service.prune_invalid_teaching_refs(
             session, int(asset.id or 0), old_nodes - new_nodes
         )
-    if legacy_kp_present:
-        teaching_service.set_legacy_asset_kp(session, asset, legacy_kp, user, commit=False)
     session.commit()
     session.refresh(asset)
     if old_glb_path and old_glb_path != asset.glb_path:
         _delete_media_if_unused(session, old_glb_path)
-    return payload(
-        asset,
-        user,
-        kp_id=teaching_service.asset_primary_kp_id(session, int(asset.id or 0)),
-        teaching_warnings=warnings,
-    )
+    return payload(asset, user, teaching_warnings=warnings)
 
 
 @router.delete("/assets3d/{asset_id}", summary="删除 3D 资源")

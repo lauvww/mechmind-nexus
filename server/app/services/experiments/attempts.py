@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.core.time import iso_utc
@@ -37,7 +38,6 @@ MAX_FIELD_BYTES = 80_000
 MAX_OBSERVATION_BYTES = 120_000
 MAX_OBSERVATIONS = 50
 MAX_SAMPLE_POINTS = 800
-ANSWER_FIELDS = ("parameter_values", "prediction_answers", "analysis_answers")
 
 
 # ---------------------------------------------------------------------------
@@ -96,15 +96,6 @@ def _check_geometry_params(config: dict, parameter_values: dict) -> None:
             status_code=422,
             detail="当前连杆长度和曲柄长度组合无法形成有效的完整运动周期（需连杆长度 > 曲柄长度）",
         )
-
-
-def _optional_kp_ids(attempt: ExperimentAttempt, config: dict) -> list[int]:
-    return []
-
-
-# ---------------------------------------------------------------------------
-# 自动评分（仅确定性比对，不做 LLM 评分；文字题留待教师）
-# ---------------------------------------------------------------------------
 
 
 def auto_grade(config: dict, prediction: dict, analysis: dict) -> dict:
@@ -359,8 +350,9 @@ def _validate_task_link(
     # 复用现有教学任务开始逻辑（校验成员、时间窗口并登记 in_progress）
     from app.services.teaching import task as task_service
 
-    task_service.start_task(session, user, task)
+    task_service.start_task(session, user, task, commit=False)
     if task.max_attempts and task.max_attempts > 0:
+        # 计数包含进行中记录：防止截止前批量创建 in_progress、截止后逐个提交绕过次数上限。
         count = int(
             session.exec(
                 select(func.count())
@@ -368,7 +360,6 @@ def _validate_task_link(
                 .where(
                     ExperimentAttempt.user_id == user.id,
                     ExperimentAttempt.teaching_task_id == task.id,
-                    ExperimentAttempt.status == "submitted",
                 )
             ).one()
         )
@@ -387,6 +378,11 @@ def create_attempt(
     exp = get_experiment_or_404(session, experiment_id)
     if exp.status != "published":
         if not can_manage_experiment(exp, user):
+            raise HTTPException(status_code=404, detail="实验不存在或未发布")
+    if not can_manage_experiment(exp, user):
+        from app.services.experiments.catalog import experiment_consumable
+
+        if not experiment_consumable(session, exp, user):
             raise HTTPException(status_code=404, detail="实验不存在或未发布")
     config = exp.config_json or {}
     _check_geometry_params(config, {})
@@ -524,6 +520,46 @@ def submit_attempt(
     require_attempt_owner(attempt, user)
     if attempt.status == "submitted":
         raise HTTPException(status_code=409, detail="实验记录已提交，请新建一次实验记录")
+    # 提交时重新校验任务状态/截止/成员关系/次数，不能只在创建 attempt 时校验一次。
+    task = None
+    if attempt.teaching_task_id:
+        task = session.get(TeachingTask, attempt.teaching_task_id)
+        if task is None or task.task_type != "experiment":
+            raise HTTPException(status_code=422, detail="关联的教学任务不存在或不是实验任务")
+        offering = session.get(CourseOffering, task.offering_id)
+        if offering is None:
+            raise HTTPException(status_code=404, detail="教学班不存在")
+        from app.services.teaching.offering import active_membership
+
+        if active_membership(session, int(offering.id or 0), int(user.id or 0)) is None:
+            raise HTTPException(status_code=403, detail="你未加入该教学班")
+        if task.experiment_id != attempt.experiment_id:
+            raise HTTPException(status_code=422, detail="关联的教学任务与本次实验不一致")
+        if task.status != "published":
+            raise HTTPException(status_code=409, detail="教学任务未发布或已关闭")
+        now_check = utcnow()
+        if task.start_at is not None and now_check < task.start_at:
+            raise HTTPException(status_code=422, detail="教学任务尚未开始")
+        if task.due_at is not None and now_check > task.due_at:
+            raise HTTPException(status_code=409, detail="教学任务已截止")
+        if task.max_attempts and task.max_attempts > 0:
+            submitted_count = int(
+                session.exec(
+                    select(func.count())
+                    .select_from(ExperimentAttempt)
+                    .where(
+                        ExperimentAttempt.user_id == user.id,
+                        ExperimentAttempt.teaching_task_id == task.id,
+                        ExperimentAttempt.status == "submitted",
+                        ExperimentAttempt.id != attempt.id,
+                    )
+                ).one()
+            )
+            if submitted_count >= task.max_attempts:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"已达到该任务允许的实验提交次数（{task.max_attempts} 次）",
+                )
     payload = data or {}
     _apply_progress(
         attempt,
@@ -546,12 +582,13 @@ def submit_attempt(
     attempt.updated_at = attempt.submitted_at
     session.add(attempt)
     session.flush()
-    if attempt.teaching_task_id:
-        task = session.get(TeachingTask, attempt.teaching_task_id)
-        if task is None or task.task_type != "experiment":
-            raise HTTPException(status_code=422, detail="关联的教学任务不存在或不是实验任务")
+    if task is not None:
         _attach_task_submission(session, attempt, task, config)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="提交冲突或已达到最大提交次数，请刷新后重试") from None
     session.refresh(attempt)
     return attempt
 

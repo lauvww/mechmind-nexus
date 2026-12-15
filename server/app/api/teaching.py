@@ -263,7 +263,10 @@ def offering_submissions_api(
     task_id: Optional[int] = Query(default=None),
     student_id: Optional[int] = Query(default=None),
     grading_status: Optional[str] = Query(default=None, pattern="^(pending|graded|ai_suggested)$"),
-    task_type: Optional[str] = Query(default=None, pattern="^(chapter|quiz|assignment|experiment)$"),
+    task_type: Optional[str] = Query(
+        default=None,
+        pattern="^(chapter|quiz|assignment|experiment)(,(chapter|quiz|assignment|experiment))*$",
+    ),
     session: Session = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:

@@ -180,6 +180,32 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
                 </div>
               </template>
 
+              <!-- 实验任务记录：供教师批改时查看真实实验数据 -->
+              <template v-if="submission.task.task_type === 'experiment' && submission.experiment_attempt">
+                <div class="sub-title">实验记录</div>
+                <div class="score-line">
+                  {{ submission.experiment_attempt.experiment_title || '虚拟实验' }}
+                  · 版本 v{{ submission.experiment_attempt.experiment_version }}
+                  · 自动评分 {{ submission.experiment_attempt.score ?? '—' }}
+                </div>
+                <div class="mm-muted small">
+                  参数：
+                  <code>{{ JSON.stringify(submission.experiment_attempt.parameter_values || {}) }}</code>
+                </div>
+                <div v-if="submission.experiment_attempt.prediction_answers" class="mm-muted small">
+                  预测：{{ JSON.stringify(submission.experiment_attempt.prediction_answers) }}
+                </div>
+                <div v-if="submission.experiment_attempt.observation_data" class="mm-muted small">
+                  观察：{{ JSON.stringify(submission.experiment_attempt.observation_data) }}
+                </div>
+                <div v-if="submission.experiment_attempt.analysis_answers" class="mm-muted small">
+                  分析：{{ JSON.stringify(submission.experiment_attempt.analysis_answers) }}
+                </div>
+                <p v-if="submission.experiment_attempt.teacher_feedback" class="grade-feedback">
+                  {{ submission.experiment_attempt.teacher_feedback }}
+                </p>
+              </template>
+
               <!-- 测验任务自动批改结果 -->
               <template v-if="submission.task.task_type === 'quiz' && submission.attempt">
                 <div class="sub-title">自动批改结果</div>
@@ -255,7 +281,11 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
           </el-col>
 
           <el-col :xs="24" :lg="10">
-            <el-card v-if="submission.task.task_type === 'assignment'" shadow="never" class="block">
+            <el-card
+              v-if="submission.task.task_type === 'assignment' || submission.task.task_type === 'experiment'"
+              shadow="never"
+              class="block"
+            >
               <template #header>
                 <div class="card-head">
                   <span>教师最终成绩确认</span>
