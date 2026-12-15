@@ -52,6 +52,7 @@ pub async fn get_user_public(pool: &sqlx::SqlitePool, id: i64) -> ApiResult<User
 pub async fn ensure_seed_admin(
     pool: &sqlx::SqlitePool,
     email: &str,
+    username: &str,
     password: &str,
 ) -> ApiResult<Option<i64>> {
     if email.trim().is_empty() || password.is_empty() {
@@ -66,13 +67,15 @@ pub async fn ensure_seed_admin(
     if existing.is_some() {
         return Ok(None);
     }
+    let username = username.trim();
+    let username = if username.is_empty() { "管理员" } else { username };
     let hash = hash_password(password)?;
     let now = crate::db::now_iso();
     let res = sqlx::query(
         "INSERT INTO users(email, username, password_hash, role, is_active, token_version, avatar, bio, created_at, updated_at) VALUES (?, ?, ?, 'admin', 1, 0, '', '', ?, ?)",
     )
     .bind(email.trim().to_lowercase())
-    .bind("管理员")
+    .bind(username)
     .bind(hash)
     .bind(&now)
     .bind(&now)

@@ -12,6 +12,7 @@ pub struct Config {
     pub jwt_secret: String,
     pub access_token_minutes: i64,
     pub admin_email: String,
+    pub admin_username: String,
     pub admin_password: String,
     pub embedding_threads: usize,
     pub embedding_model_dir: PathBuf,
@@ -94,6 +95,7 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(7 * 24 * 60),
             admin_email: env_or("MECHMIND_ADMIN_EMAIL", ""),
+            admin_username: env_or("MECHMIND_ADMIN_USERNAME", "管理员"),
             admin_password: env_or("MECHMIND_ADMIN_PASSWORD", ""),
             embedding_threads: env_usize("MECHMIND_EMBEDDING_THREADS", 1),
             embedding_model_dir,

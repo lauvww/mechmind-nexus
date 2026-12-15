@@ -107,7 +107,7 @@ git clone https://github.com/lauvww/mechmind-nexus.git
 cd mechmind-nexus
 
 cp .env.example .env
-# 编辑 .env：至少填写 MECHMIND_JWT_SECRET、MECHMIND_ADMIN_EMAIL、MECHMIND_ADMIN_PASSWORD
+# 编辑 .env：至少填写 MECHMIND_JWT_SECRET、MECHMIND_ADMIN_EMAIL、MECHMIND_ADMIN_USERNAME、MECHMIND_ADMIN_PASSWORD
 
 cargo build --release
 

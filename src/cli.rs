@@ -44,6 +44,7 @@ pub async fn run() -> ApiResult<()> {
             let id = crate::auth::users::ensure_seed_admin(
                 &pool,
                 &config.admin_email,
+                &config.admin_username,
                 &config.admin_password,
             )
             .await?;
