@@ -88,6 +88,63 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
         || status.is_server_error()
 }
 
+/// Parse an SSE chat completion stream into the concatenated content,
+/// reasoning and usage (used when a gateway forces SSE for non-stream calls).
+fn parse_sse_complete(body: &str) -> ApiResult<(String, String, LlmUsage)> {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut usage = LlmUsage::default();
+    for line in body.lines() {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(error) = value.get("error") {
+            return Err(ApiError::service_unavailable(format!(
+                "LLM 返回错误：{error}"
+            )));
+        }
+        if let Some(u) = value.get("usage") {
+            if let Some(v) = u.get("prompt_tokens").and_then(|v| v.as_i64()) {
+                usage.prompt_tokens = v;
+            }
+            if let Some(v) = u.get("completion_tokens").and_then(|v| v.as_i64()) {
+                usage.completion_tokens = v;
+            }
+        }
+        if let Some(delta) = value.pointer("/choices/0/delta") {
+            if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                content.push_str(text);
+            }
+            let r = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            reasoning.push_str(r);
+        }
+        if let Some(message) = value.pointer("/choices/0/message") {
+            if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
+                content.push_str(text);
+            }
+            let r = message
+                .get("reasoning_content")
+                .or_else(|| message.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            reasoning.push_str(r);
+        }
+    }
+    Ok((content, reasoning, usage))
+}
+
 impl LlmClient {
     pub fn new(config: Arc<Config>) -> Self {
         let http = reqwest::Client::builder()
@@ -279,50 +336,58 @@ impl LlmClient {
         let (provider, resp) = self
             .send_chat_failover(pool, messages, false, max_tokens, false)
             .await?;
+        // Some OpenAI-compatible gateways always answer with SSE even when
+        // `stream: false`; accept both JSON and SSE bodies for non-stream calls.
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if content_type.contains("text/event-stream") {
-            return Err(ApiError::service_unavailable(
-                "LLM 协议错误：非流式请求返回了 SSE 响应",
-            ));
-        }
-        let payload: Value = resp
-            .json()
+        let body = resp
+            .text()
             .await
-            .map_err(|e| ApiError::service_unavailable(format!("LLM 响应不是合法 JSON：{e}")))?;
-        if let Some(error) = payload.get("error") {
-            return Err(ApiError::service_unavailable(format!(
-                "LLM 返回错误：{}",
-                error
-            )));
-        }
-        let choice = payload
-            .pointer("/choices/0/message")
-            .ok_or_else(|| ApiError::service_unavailable("LLM 响应缺少 choices[0].message"))?;
-        let content = choice
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let reasoning = choice
-            .get("reasoning_content")
-            .or_else(|| choice.get("reasoning"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let usage = LlmUsage {
-            prompt_tokens: payload
-                .pointer("/usage/prompt_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
-            completion_tokens: payload
-                .pointer("/usage/completion_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
+            .map_err(|e| ApiError::service_unavailable(format!("读取 LLM 响应失败：{e}")))?;
+        let trimmed = body.trim_start();
+        let (content, reasoning, usage) = if content_type.contains("text/event-stream")
+            || trimmed.starts_with("data:")
+        {
+            parse_sse_complete(&body)?
+        } else {
+            let payload: Value = serde_json::from_str(&body).map_err(|e| {
+                ApiError::service_unavailable(format!("LLM 响应不是合法 JSON：{e}"))
+            })?;
+            if let Some(error) = payload.get("error") {
+                return Err(ApiError::service_unavailable(format!(
+                    "LLM 返回错误：{}",
+                    error
+                )));
+            }
+            let choice = payload
+                .pointer("/choices/0/message")
+                .ok_or_else(|| ApiError::service_unavailable("LLM 响应缺少 choices[0].message"))?;
+            let content = choice
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let reasoning = choice
+                .get("reasoning_content")
+                .or_else(|| choice.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let usage = LlmUsage {
+                prompt_tokens: payload
+                    .pointer("/usage/prompt_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                completion_tokens: payload
+                    .pointer("/usage/completion_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+            };
+            (content, reasoning, usage)
         };
         if content.trim().is_empty() {
             return Err(ApiError::service_unavailable("LLM 返回空内容"));
@@ -876,12 +941,24 @@ async fn test_provider(
                 "测试失败：HTTP {status}"
             )));
         }
-        let payload: Value = resp
-            .json()
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let body = resp
+            .text()
             .await
             .map_err(|e| ApiError::service_unavailable(format!("响应无效：{e}")))?;
-        if payload.get("error").is_some() {
-            return Err(ApiError::service_unavailable("供应商返回错误"));
+        if content_type.contains("text/event-stream") || body.trim_start().starts_with("data:") {
+            let _ = parse_sse_complete(&body)?;
+        } else {
+            let payload: Value = serde_json::from_str(&body)
+                .map_err(|e| ApiError::service_unavailable(format!("响应无效：{e}")))?;
+            if payload.get("error").is_some() {
+                return Err(ApiError::service_unavailable("供应商返回错误"));
+            }
         }
         Ok::<(), ApiError>(())
     }
