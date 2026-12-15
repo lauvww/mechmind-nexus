@@ -131,15 +131,27 @@ export MECHMIND_ORT_LIB=/path/to/libonnxruntime.so.1
 
 ## 部署
 
+本地开发统一用 `scripts/mechmind.sh`：
+
+```bash
+scripts/mechmind.sh build            # 构建前端与 debug 二进制
+scripts/mechmind.sh build --release  # 构建前端与 release 二进制
+scripts/mechmind.sh start            # 后台启动，PID 与日志在 .run/
+scripts/mechmind.sh status
+scripts/mechmind.sh logs
+scripts/mechmind.sh stop
+scripts/mechmind.sh restart --build
+```
+
 生产环境使用 Linux 原生运行包 + systemd：
 
 ```bash
 # 在构建机准备 ONNX Runtime 1.31.0 后打包
-scripts/build-release.sh --version 0.1.0 \
+scripts/mechmind.sh release --version 0.1.0 \
   --onnxruntime-dir /path/to/onnxruntime-linux-x64-1.31.0/lib
 
 # 在服务器安装
-sudo scripts/install.sh dist/mechmind-nexus /opt/mechmind-nexus
+sudo scripts/mechmind.sh install dist/mechmind-nexus /opt/mechmind-nexus
 sudo nano /etc/mechmind/mechmind.env
 sudo systemctl start mechmind-backend
 ```
@@ -170,7 +182,7 @@ mechmind-nexus/
 │   ├── experiments/     # 7 个内置实验定义
 │   └── seed.json        # 资产导入种子
 ├── models/              # 本地推理模型（不提交）
-├── scripts/             # 构建、安装、systemd 与环境文件
+├── scripts/mechmind.sh  # 统一脚本：构建 / 打包 / 安装 / 本地启停 / systemd 单元 / 环境模板
 ├── data/                # schema.sql；本地数据库与上传目录不提交
 ├── Cargo.toml
 └── README.md
@@ -178,21 +190,15 @@ mechmind-nexus/
 
 ## 配置
 
-本地开发使用项目根 `.env`；生产由 systemd `EnvironmentFile=/etc/mechmind/mechmind.env` 注入。
+所有环境变量只在 `.env.example` 中维护（本地 `.env` 从它复制；生产环境文件 `/etc/mechmind/mechmind.env` 由 `scripts/mechmind.sh env` 生成，变量与 `.env.example` 一致）。说明见文件内注释。
 
-| 变量 | 说明 |
-|---|---|
-| `MECHMIND_JWT_SECRET` | 必填，至少 32 字符 |
-| `MECHMIND_DB_PATH` / `MECHMIND_UPLOAD_DIR` | 数据库路径与附件上传目录 |
-| `MECHMIND_MODELS_DIR` | 本地模型根目录，默认 `models/` |
-| `MECHMIND_EMBEDDING_MODEL_DIR` | Granite 模型目录 |
-| `MECHMIND_RERANKER_ENABLED` / `_MODEL_DIR` | 可选 Cross-Encoder 精排 |
-| `MECHMIND_RETRIEVAL_KP_TOP_K` / `UNIT_TOP_K` / `SEGMENT_TOP_K` | 三路召回数量（默认 5 / 20 / 30） |
-| `MECHMIND_EVIDENCE_LLM_ENABLED` | 是否启用可选 LLM 证据语义评估 |
-| `MECHMIND_LLM_KEY_<NAME>` | 供应商 API Key，数据库只保存变量名 |
-| `MECHMIND_ADMIN_EMAIL` / `MECHMIND_ADMIN_PASSWORD` | `admin-init` 创建首个管理员 |
+```bash
+# 本地
+cp .env.example .env
 
-完整变量见 `.env.example` 与 `scripts/mechmind.env.example`。
+# 生产（安装脚本首次安装时也会生成）
+scripts/mechmind.sh env > /tmp/mechmind.env
+```
 
 ## 三维资产与虚拟实验
 
