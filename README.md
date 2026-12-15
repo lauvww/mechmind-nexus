@@ -84,6 +84,7 @@ flowchart LR
 - Node.js 20+（构建前端时）
 - ONNX Runtime 1.31.0（运行时动态库）
 - Granite 向量模型；可选 Cross-Encoder 精排模型
+- `assets3d/models` 下的 GLB 三维模型（体积较大，不随 Git 仓库发布）
 
 模型文件较大，不放入 Git 仓库，需要放到 `models/`：
 
@@ -195,7 +196,7 @@ mechmind-nexus/
 
 ## 三维资产与虚拟实验
 
-- 三维资产只接受 GLB，服务端不做 CAD 转换。
+- 三维资产只接受 GLB，服务端不做 CAD 转换；GLB 文件体积较大，不随 Git 仓库发布，克隆后需放入 `assets3d/models/` 或使用发布包。
 - 每个模型配一份 `assets3d/manifests/<模型名>.json`，描述节点、运动、爆炸、装配步骤、约束图与可调几何。
 - 参数化图元（曲柄滑块、平行四边形）由前端按几何参数生成；四杆 GLB 支持按杆长沿轴向缩放并重新对齐铰点，约束图与曲线同步更新。
 - 齿轮系的齿形已烘焙在 GLB 中，不提供齿数/模数的假参数。
