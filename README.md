@@ -16,7 +16,7 @@
 
 ## 简介
 
-机理智枢把机械类专业教材整理成可检索的规范知识内容，再围绕课程提供学习首页、章节学习、学习路径、练习测评、学习资源，以及统一的三维教学中心（模型探索、运动演示与机械工程虚拟实验）。
+机理智枢把机械类专业教材整理成可检索的规范知识内容，再围绕课程提供学习首页、章节学习、学习路径、练习测评、学习资源、学习助手，以及三维教学中心（模型探索、虚拟实验、实验记录与教师管理）。
 
 平台采用**单进程原生部署**：Rust 后端同时提供 API 与前端静态文件，SQLite 保存业务数据与三粒度向量索引，进程内加载 Granite 向量模型和可选 Cross-Encoder，不依赖 Docker、Python、Node.js 或外部向量数据库。
 
@@ -33,12 +33,13 @@
 |---|---|
 | 课程学习 | 13 门课程、165 个章级知识点、30,431 条有效知识内容 |
 | 章节学习 | 章节目录、正文分段、公式与表格渲染、学习进度、上一章/下一章 |
-| 学习助手 | 全库课程答疑、流式输出、引用展示、后台更新六维学习画像 |
+| 学习助手 | 全库课程答疑、流式输出、思考过程折叠、可点击引用（只来自本次返回引文）、后台更新六维学习画像 |
 | 学习资源 | 讲义、思维导图、测验、拓展阅读、动画脚本，全部带引用 |
 | 学习路径 | 按画像与掌握度排序，生成可执行的章节学习路径 |
 | 练习测评 | 客观题判定、主观题评分、掌握度 EMA 更新、错题本 |
 | 教学工作台 | 学期、行政班、教学班、教学任务、作业/实验提交、批改与班级分析 |
 | 三维教学中心 | 模型探索（27 个机械教学资产：装配、爆炸、运动、剖切、基准面、零件树、教学观察）、虚拟实验目录、我的实验记录，以及教师模型/实验管理 |
+| 界面系统 | 统一 `--mm-*` 语义设计变量、四类布局（学习/工程工作区/教学管理/系统管理）、统一上下文往返与 ECharts 图表层 |
 | 虚拟实验 | 7 个内置实验：参数实时调节、浏览器端真实求解、完整周期曲线、预测→操作→观察→分析→提交、自动评分 |
 | 课程资料 | 课程内检索，命中片段直接渲染 Markdown 与公式 |
 
@@ -47,7 +48,7 @@
 | 层 | 技术 |
 |---|---|
 | 后端 | Rust、Axum、Tokio、SQLx、SQLite、ort |
-| 前端 | Vue 3、TypeScript、Vite、Element Plus、Three.js、Pinia |
+| 前端 | Vue 3、TypeScript、Vite、Element Plus、Three.js、Pinia、ECharts |
 | 检索 | Granite Embedding 97M Multilingual R2（384 维 ONNX）、加权 RRF、可选 Cross-Encoder |
 | 部署 | Linux 原生二进制、systemd、ONNX Runtime 1.31.0 |
 
@@ -126,7 +127,7 @@ cd web && npm ci && npm run build && cd ..
 ./target/release/mechmind-backend serve
 ```
 
-访问 `http://127.0.0.1:8000`。
+访问 `http://127.0.0.1:8000`。账号可用 `./target/release/mechmind-backend user-create <email> <username> <password> [teacher|student|admin]` 创建；`admin-init` 用于初始化首个管理员。
 
 ## 部署
 
@@ -176,7 +177,11 @@ mechmind-nexus/
 │   ├── files/           # 上传、下载、附件权限
 │   └── infra/           # LLM Gateway、SSE、运行记录
 ├── web/                 # Vue 3 前端
-│   └── src/views/teaching-center/  # 三维教学中心：模型探索、虚拟实验目录、我的实验与教师管理
+│   ├── src/styles/      # tokens.css 语义变量与 Element Plus 主题同步
+│   ├── src/layouts/     # 学习布局、阅读布局、工程工作区布局、管理布局
+│   ├── src/components/  # UI 基础件、ECharts 封装、三维查看器、教学资源组件
+│   ├── src/utils/       # navigationContext、routeAccess、revisionSave、assistantText 等
+│   └── src/views/       # 学习、studio（三维教学）、teach（教学/资源管理）、system（系统管理）
 ├── assets3d/
 │   ├── models/          # GLB 三维模型
 │   ├── manifests/       # 每个模型一份 manifest
@@ -189,38 +194,32 @@ mechmind-nexus/
 └── README.md
 ```
 
-## 三维教学中心
+## 前端路由与界面体系
 
-三维模型与虚拟实验统一在「三维教学中心」中完成，模型和实验仍是两个独立业务实体，通过模型关联、知识点关联与实验配置互相链接：
+前端采用克制的工业软件风格：所有页面只使用 `web/src/styles/tokens.css` 的 `--mm-*` 语义变量，Element Plus 通过 `element-theme.css` 同步主题。页面按职责归入四个一级导航组：
 
-- **模型探索** `/teaching-center/models`（打开模型后为 `/teaching-center/models/:assetId`）：左侧模型分类、搜索与模型列表；中间复用通用三维查看器；右侧展示模型信息、结构观察能力、运动演示说明、教学观察重点结构、相关知识点与相关虚拟实验。模型列表只取摘要，打开模型时才加载完整 Manifest、教学关联与关联实验。
-- **虚拟实验** `/teaching-center/experiments`：保留课程/知识点/类型/难度/关键词筛选与实验详情，实验卡片展示关联模型；可「查看模型」或「进入实验」，筛选条件同步到 URL。
-- **我的实验** `/teaching-center/history`：进行中、已提交与历史实验记录，支持继续实验与查看报告。
-- **实验运行工作区** `/teaching-center/experiments/:experimentId/run`：独立三栏工作区，不套用教学中心导航；从模型、实验目录、我的实验、教学任务或课程章节进入时保留返回上下文（`from`、`assetId`、`courseUuid`、`kpId`、`taskId`、`attemptId`、`preview`）。
-- **教师管理**：模型资源管理 `/teaching-center/manage/models` 与实验配置管理 `/teaching-center/manage/experiments`，保留现有权限检查与独立编辑流程；学生不显示管理入口，后端仍按角色和资源权限拒绝越权请求。
-- **章节联动**：章节学习页的三维教学资源进入模型探索时自动选中对应模型并保留返回章节上下文；知识点关联实验直接进入工作区并可返回原章节。
-
-### 路由与页面职责
-
-| 路由 | 页面 | 说明 |
+| 路由组 | 页面 | 说明 |
 |---|---|---|
-| `/teaching-center/models` | 模型探索 | 未选择具体模型时的入口 |
-| `/teaching-center/models/:assetId` | 模型探索 | 按 `assetId` 打开模型详情、教学观察与关联实验 |
-| `/teaching-center/experiments` | 虚拟实验目录 | 筛选条件写入 URL，返回目录时恢复筛选与滚动位置 |
-| `/teaching-center/experiments/:experimentId/run` | 实验工作区 | 独立三栏布局，保留 `taskId`、`attemptId`、`preview` 等上下文 |
-| `/teaching-center/history` | 我的实验 | 进行中、已提交与历史记录 |
-| `/teaching-center/manage/models` | 模型资源管理 | 仅教师/管理员；复用 GLB 上传、Manifest 编辑、教学关联 |
-| `/teaching-center/manage/experiments` | 实验配置管理 | 仅教师/管理员；复用实验创建、校验、预览与发布 |
+| `/learn/*` | 课程目录、课程学习、章节阅读、学习资源、学习路径、练习测评、学习助手、我的任务、错题本 | 学生学习工作区；阅读布局在宽屏显示目录 + 正文 + 助教三列，1024–1279px 先收起目录，窄屏改抽屉；学情画像按需打开，不常驻挤压正文 |
+| `/studio/*` | `/studio/models`、`/studio/models/:assetId`、`/studio/experiments`、`/studio/experiments/:experimentId/run`、`/studio/history` | 三维教学中心：模型探索、虚拟实验目录、独立实验工作区与我的实验记录。模型列表只取摘要，打开模型才加载完整 Manifest、教学关联与相关实验；实验工作区采用左参数、中画布与播放条、底部曲线停靠区、右实验记录 |
+| `/teach/*` | 教学工作台、教学班（`tab=overview/students/tasks/grading/analytics/teachers`）、教学任务、批改评分、课程维护/资料、模型管理/编辑、实验管理/编辑 | 教师与管理员；模型编辑和实验配置使用独立路由页面（`/teach/models/new`、`/teach/models/:assetId/edit`、`/teach/experiments/new`、`/teach/experiments/:experimentId/edit`），不在大弹窗中编辑；学生不显示入口且路由守卫与后端权限双重拦截 |
+| `/system/*` | 行政班与学期、系统设置、运行记录 | 仅管理员；管理 LLM 供应商（密钥只存环境变量引用）、用量、角色与运行记录 |
 
-旧页面路由已全部删除，不保留别名或重定向，访问未知路径由 404 页面处理。
+登录后学生默认进入 `/learn/courses`，教师/管理员进入 `/teach`；旧路由 `/courses`、`/teaching-center/*`、`/teaching/*`、`/my-tasks`、`/admin`、`/runs` 等不保留别名或重定向，统一由 404 页面处理。前端 History 模式下后端对页面路径回退到 `web/dist/index.html`，缺失的 JS/CSS/字体等静态资源返回真实 404，不会被误当成 HTML。
+
+### 三维教学中心
+
+- **模型探索** `/studio/models` 与 `/studio/models/:assetId`：左侧停靠模型目录/分类搜索/零件页签，中间深色三维画布，右侧展示结构摘要、运动与装配说明、教学观察重点（支持高亮/清除/恢复）、相关章节与虚拟实验；切换模型会清理旧三维对象。
+- **虚拟实验目录** `/studio/experiments`：按课程/知识点/类型/难度/关键词筛选已发布实验并保留返回上下文；每张卡片展示关联模型，可查看模型或进入实验。
+- **实验运行工作区** `/studio/experiments/:experimentId/run`：参数实时调节与需要显式/防抖应用的几何尺寸分离，显示当前输入与上一组已应用几何的差异；几何非法时保留上一个有效模型与对应曲线；曲线停靠区可收合、调高，真实采样点可点击定位输入转角；实验记录保存按修订队列串行化，旧请求完成不会覆盖较新状态；存在未保存修改时离开会提示保存并离开或留在当前页；教师预览不创建学生记录。
+- **我的实验** `/studio/history`：进行中、已提交与历史记录，查看评分、教师最终成绩、参数快照、观察记录与结果曲线。
+- **章节联动**：章节页三维教学资源卡片与相关实验进入新路由并保留 `from=chapter&courseUuid=...&kpId=...`，返回时恢复原章节与阅读滚动位置；模型↔实验、实验目录↔模型同样通过统一上下文返回。
 
 ### 数据关系与后端接口
 
-- 模型与实验仍使用独立业务表，不因前端整合而合并：`knowledge_points` 通过 `asset_teaching_links` 关联 `assets`（GLB + Manifest），通过 `experiment_knowledge_points` 关联 `experiments`，每个实验再通过 `experiments.asset_id` 复用已有模型资产。
-- `GET /assets3d?summary=true` 返回模型列表摘要（不含完整 Manifest），模型探索打开具体模型时再调用 `GET /assets3d/{asset_id}` 获取完整配置。
-- `GET /assets3d/{asset_id}/teaching-links` 返回模型关联的知识点、`focus_nodes`、`node_notes` 与教学说明，用于模型详情与教学观察。
-- `GET /experiments/catalog?asset_id=<id>` 支持按关联模型筛选已发布实验；其他筛选参数 `course_uuid`、`knowledge_point_id`、`experiment_type`、`difficulty`、`keyword` 保持不变。
-- 模型访问继续由 `asset_visible_to()` 校验，实验访问继续由 `experiment_consumable()` 校验；两套权限相互独立，前端隐藏入口不能替代后端授权。
+- 模型与实验保持独立业务表与权限：`knowledge_points` 通过 `asset_teaching_links` 关联 `assets`（GLB + Manifest），通过 `experiment_knowledge_points` 关联 `experiments`，每个实验通过 `experiments.asset_id` 复用已有模型资产。
+- 前端重写不新增或修改业务接口；仅沿用现有 `GET /assets3d?summary=true`（模型摘要）、`GET /assets3d/{asset_id}`、`GET /assets3d/{asset_id}/teaching-links` 与 `GET /experiments/catalog?asset_id=` 等能力，模型列表不会请求完整 Manifest。
+- 模型访问由 `asset_visible_to()` 校验，实验访问由 `experiment_consumable()` 校验；前端隐藏入口和路由守卫不能替代后端授权。
 
 ## 配置
 
@@ -244,7 +243,7 @@ scripts/mechmind.sh env > /tmp/mechmind.env
 
 ## 已知边界
 
-- 全新数据库 schema，不导入历史用户、令牌、业务记录或向量。
+- 数据库使用 Rust 后端独立 schema（`data/schema.sql`），接口与令牌由当前后端统一管理；账号可用 `mechmind-backend user-create <email> <username> <password> [teacher|student|admin]` 创建或更新，登录校验兼容已导入账号的 bcrypt 哈希，新写入密码使用 Argon2id。
 - 服务为单进程；模型每个进程加载一份，不建议多 worker 重复加载。
 - 数据库为 SQLite，适合单机部署与中小规模并发。
 - 三维资产与虚拟实验的几何求解在浏览器端完成，服务端不逐帧仿真、不执行用户脚本。

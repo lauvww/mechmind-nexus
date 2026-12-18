@@ -13,7 +13,15 @@
  */
 import type { Citation } from '@/api/types'
 
-defineProps<{ citations: Citation[] }>()
+withDefaults(
+  defineProps<{
+    citations: Citation[]
+    /** 由对话传入的稳定锚点前缀（不含编号）。 */
+    idPrefix?: string
+    activeIndex?: number | null
+  }>(),
+  { idPrefix: undefined, activeIndex: null },
+)
 
 const CONTENT_TYPE: Record<string, string> = {
   formula: '公式',
@@ -30,7 +38,13 @@ const CONTENT_TYPE: Record<string, string> = {
       <span class="mm-muted title-hint">点击展开</span>
     </summary>
     <div class="citation-body">
-      <div v-for="item in citations" :key="item.chunk_id" class="citation">
+      <div
+        v-for="item in citations"
+        :id="idPrefix ? `${idPrefix}-${item.index}` : undefined"
+        :key="`${item.chunk_id}-${item.index}`"
+        class="citation"
+        :class="{ 'is-active': activeIndex === item.index }"
+      >
         <div class="citation-head">
           <span class="index">[{{ item.index }}]</span>
           <span class="doc">{{ item.title }}</span>
@@ -53,7 +67,7 @@ const CONTENT_TYPE: Record<string, string> = {
   margin-top: 10px;
   border: 1px solid var(--mm-border);
   border-radius: 8px;
-  background: #fff;
+  background: var(--mm-surface);
 }
 
 .citation-title {
@@ -118,7 +132,7 @@ details[open] .title-hint {
   border-radius: 8px;
   padding: 8px 10px;
   margin-top: 8px;
-  background: #fcfcfd;
+  background: var(--mm-fill-color-lighter);
 }
 
 .citation-head {
@@ -130,12 +144,17 @@ details[open] .title-hint {
 }
 
 .index {
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--mm-font-mono);
   color: var(--mm-primary);
   font-weight: 600;
 }
 
 .doc {
   font-weight: 500;
+}
+
+.citation.is-active {
+  border-color: var(--mm-primary);
+  background: var(--mm-primary-soft);
 }
 </style>

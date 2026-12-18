@@ -1,38 +1,38 @@
 <script setup lang="ts">
 /**
- * 学习助手对话区（可复用）。
- *
- * 两处使用：侧边栏的「学习助手」整页（左画像右对话），以及章节学习页右侧的
- * AI 助教抽屉（边看知识点边提问）。检索范围始终是**全部已发布课程**；
- * 传进来的课程/章节只作为检索加权与提问建议，不缩小范围。
+ * 学习助手对话区（全局助手与章节助教共用）。
+ * 检索范围始终是全部已发布课程；课程/章节只作提问语境与检索加权。
+ * 保留真实引用、思考折叠与停止操作；停止只中断当前接收，不伪造服务端状态。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { SseRequestError } from '@/api/http'
 import MarkdownView from '@/components/MarkdownView.vue'
+import CitationList from '@/components/CitationList.vue'
+import type { Citation } from '@/api/types'
+import { readableAssistantError, stripMetaNotice, summarizeCitations } from '@/utils/assistantText'
 
 interface Turn {
   question: string
   answer: string
-  /** 推理模型的思考过程（流式到达，结束后可折叠） */
   reasoning: string
+  citations: Citation[]
+  citationMap: Record<string, number>
+  evidenceStatus: string
   /** 网络/鉴权/服务端错误（与"没有答案"无关，是故障） */
   error: string
   degraded: boolean
   streaming: boolean
+  stopped: boolean
 }
 
 const props = withDefaults(
   defineProps<{
-    /** 检索加权上下文：只影响排序，不影响检索范围 */
     courseUuid?: string
     kpId?: number | null
     courseName?: string
     chapterLabel?: string
-    /** 抽屉里的紧凑布局 */
     compact?: boolean
-    /** 历史条数上限（抽屉里少加载一些） */
     historyLimit?: number
   }>(),
   { historyLimit: 30 },
@@ -41,12 +41,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   (
     event: 'profile-updated',
-    payload: {
-      dimensions: Record<string, string | string[]>
-      confidence: Record<string, number>
-    },
+    payload: { dimensions: Record<string, string | string[]>; confidence: Record<string, number> },
   ): void
-  /** 服务端说画像抽取还没落库：由外层决定是否轮询刷新 */
   (event: 'profile-pending'): void
 }>()
 
@@ -54,16 +50,15 @@ const question = ref('')
 const turns = ref<Turn[]>([])
 const asking = ref(false)
 const scrollRef = ref<HTMLDivElement | null>(null)
+const inputRef = ref<{ focus?: () => void; blur?: () => void; textarea?: HTMLTextAreaElement } | null>(null)
 const composing = ref(false)
+const atBottom = ref(true)
+const highlightedCitation = ref<string | null>(null)
 
 let abortController: AbortController | null = null
 let componentUnmounted = false
+let highlightTimer: number | undefined
 
-/**
- * 只终止“离开浏览器”的请求。
- * 路由切换、换章节、关抽屉、退出登录都只卸载组件，不应取消已经发出的回答：
- * 后端继续流式生成并落库，回来时从历史里读到完整答案。
- */
 function abortOnUnload(): void {
   abortController?.abort()
 }
@@ -76,6 +71,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   componentUnmounted = true
   window.removeEventListener('beforeunload', abortOnUnload)
+  if (highlightTimer) window.clearTimeout(highlightTimer)
 })
 
 async function loadHistory(): Promise<void> {
@@ -84,22 +80,22 @@ async function loadHistory(): Promise<void> {
     const restored = history
       .slice()
       .reverse()
-      .filter(
-        (run) =>
-          Boolean(run.question) &&
-          // 历史里的 running/空回答（例如中途关闭页面）不生成空气泡
-          (Boolean(run.answer) || run.status === 'failed'),
-      )
-      .map((run) => ({
-        question: run.question,
-        answer: run.answer || '',
-        reasoning: run.reasoning || '',
-        error: run.status === 'failed' ? '该次回答执行失败' : '',
-        degraded: run.status === 'degraded',
-        streaming: false,
-      }))
-    // 历史请求与用户提问是并发的：慢的历史回来后不能把刚发出的提问冲掉，
-    // 否则气泡直接消失（抽屉刚打开就提问时必现）。已有轮次时只把历史插到前面。
+      .filter((run) => Boolean(run.question) && (Boolean(run.answer) || run.status === 'failed'))
+      .map((run) => {
+        const { citations, map } = summarizeCitations(run.citations)
+        return {
+          question: run.question,
+          answer: run.answer || '',
+          reasoning: run.reasoning || '',
+          citations,
+          citationMap: map,
+          evidenceStatus: '',
+          error: run.status === 'failed' ? '该次回答未能完成，请重新提问。' : '',
+          degraded: run.status === 'degraded',
+          streaming: false,
+          stopped: run.status === 'cancelled',
+        } satisfies Turn
+      })
     turns.value = turns.value.length ? [...restored, ...turns.value] : restored
     await scrollToBottom(true)
   } catch {
@@ -107,80 +103,66 @@ async function loadHistory(): Promise<void> {
   }
 }
 
-function readableError(text: string): string {
-  if (/LLM|模型|供应商|检索|索引|超时|timeout|network|fetch/i.test(text)) {
-    return '服务暂时不可用，请稍后再试。'
-  }
-  return text
-}
-
-/** 展示层不出现引用编号：证据留在后端，学生只读自然语言。 */
 function displayAnswer(text: string): string {
-  const cleaned = text
-    .replace(/\[\s*\d+(?:\s*[,，\-–]\s*\d+)*\s*\]/g, '')
-    .replace(/[ \t]+([。，；：！？、])/g, '$1')
-    .replace(/[ \t]{2,}/g, ' ')
-  return stripMetaNotice(cleaned)
+  return stripMetaNotice(text)
 }
 
-/**
- * 去掉模型偶尔写在正文开头的“资料范围说明”。
- * 这是展示层的兜底，根因在提示词：系统不再要求模型声明通用/课程资料。
- */
-function stripMetaNotice(text: string): string {
-  const lines = text.replace(/^\uFEFF/, '').split('\n')
-  let removed = false
-  while (lines.length) {
-    const raw = lines[0].trim()
-    if (!raw) {
-      lines.shift()
-      continue
-    }
-    const plain = raw.replace(/^>\s*/, '').replace(/[*_`]/g, '')
-    const isMeta =
-      /^(说明|注)[:：]/.test(plain) &&
-      /(通用|非本课程|课程资料|引用编号|资料范围|来源)/.test(plain)
-    if (!isMeta) break
-    lines.shift()
-    removed = true
-  }
-  return removed ? lines.join('\n').replace(/^\s+/, '') : text
+function updateAtBottom(): void {
+  const el = scrollRef.value
+  if (!el) return
+  atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
 }
 
 async function scrollToBottom(force = false): Promise<void> {
   await nextTick()
   const el = scrollRef.value
   if (!el) return
-  // 用户向上翻看历史时不强行拉回底部
-  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120
-  if (force || nearBottom) el.scrollTop = el.scrollHeight
+  if (!force && !atBottom.value) return
+  el.scrollTop = el.scrollHeight
+  atBottom.value = true
 }
 
 async function scrollThinking(): Promise<void> {
+  if (!atBottom.value) return
   await nextTick()
   const bodies = scrollRef.value?.querySelectorAll<HTMLElement>('.thinking-body')
   const el = bodies?.[bodies.length - 1]
   if (el) el.scrollTop = el.scrollHeight
 }
 
+function jumpToLatest(): void {
+  atBottom.value = true
+  void scrollToBottom(true)
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Enter' || event.shiftKey) return
+  if (event.isComposing || composing.value) return
+  event.preventDefault()
+  void ask()
+}
+
 async function ask(): Promise<void> {
-  if (composing.value) return
+  if (composing.value || asking.value) return
   const text = question.value.trim()
-  if (!text || asking.value) return
+  if (!text) return
   asking.value = true
   question.value = ''
 
-  // 必须是 reactive：直接改 push 进 ref 数组的原始对象不会触发视图更新，
-  // 曾导致所有 delta 在 done 后一次性显示。
   const turn = reactive<Turn>({
     question: text,
     answer: '',
     reasoning: '',
+    citations: [],
+    citationMap: {},
+    evidenceStatus: '',
     error: '',
     degraded: false,
     streaming: true,
+    stopped: false,
   })
   turns.value.push(turn)
+  atBottom.value = true
   await scrollToBottom(true)
 
   try {
@@ -192,51 +174,125 @@ async function ask(): Promise<void> {
       text,
       (event) => {
         if (event.event === 'reasoning') {
-          turn.reasoning += (event.data as { text: string }).text
+          turn.reasoning += (event.data as { text?: string }).text ?? ''
           void scrollThinking()
         } else if (event.event === 'delta') {
-          turn.answer += (event.data as { text: string }).text
+          turn.answer += (event.data as { text?: string }).text ?? ''
+          void scrollToBottom()
         } else if (event.event === 'citations') {
-          // 引用由服务端在本次证据集合内校验；前端不展示内部证据编号。
+          const payload = event.data as { citations?: unknown; evidence_status?: string }
+          const summarized = summarizeCitations(payload.citations)
+          turn.citations = summarized.citations
+          turn.citationMap = summarized.map
+          if (payload.evidence_status) turn.evidenceStatus = payload.evidence_status
         } else if (event.event === 'done') {
-          const done = event.data as { answer?: string; error?: string }
+          const done = event.data as {
+            answer?: string
+            reasoning?: string
+            citations?: unknown
+            evidence_status?: string
+          }
           if (done.answer && !turn.answer) turn.answer = done.answer
+          if (done.reasoning && !turn.reasoning) turn.reasoning = done.reasoning
+          if (done.citations) {
+            const summarized = summarizeCitations(done.citations)
+            turn.citations = summarized.citations
+            turn.citationMap = summarized.map
+          }
+          if (done.evidence_status) turn.evidenceStatus = done.evidence_status
           turn.streaming = false
         } else if (event.event === 'error') {
-          turn.error = readableError((event.data as { message: string }).message)
+          turn.error = readableAssistantError((event.data as { message?: string }).message ?? '回答未能完成，请稍后重试。')
           turn.streaming = false
         }
         void scrollToBottom()
       },
       abortController.signal,
-      courseUuid
-        ? {
-            course_uuid: courseUuid,
-            kp_id: kpId > 0 ? kpId : undefined,
-          }
-        : undefined,
+      courseUuid ? { course_uuid: courseUuid, kp_id: kpId > 0 ? kpId : undefined } : undefined,
     )
   } catch (error) {
     if (componentUnmounted) return
-    if (error instanceof SseRequestError) {
-      turn.error =
-        error.status === 401
-          ? '登录状态已失效，请重新登录后再提问'
-          : `提问失败：${readableError(error.detail)}`
-    } else if (error instanceof DOMException && error.name === 'AbortError') {
-      turn.error = '请求已取消'
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      turn.stopped = true
+      turn.error = ''
+    } else if (error instanceof SseRequestError) {
+      if (error.status === 401) {
+        turn.error = '登录状态已失效，请重新登录后再提问。'
+      } else if (error.status === 429) {
+        turn.error = '提问过于频繁，请稍后再试。'
+      } else {
+        turn.error = readableAssistantError(error.detail) || '回答未能完成，请稍后重试。'
+      }
     } else {
       const message = error instanceof Error ? error.message : String(error)
-      turn.error = `提问失败：${readableError(message.slice(0, 200))}`
+      turn.error = message && !/abort/i.test(message) ? readableAssistantError(message.slice(0, 200)) : ''
+      if (!turn.error) turn.stopped = true
     }
-    if (turn.error) ElMessage.error(turn.error)
   } finally {
-    if (componentUnmounted) return
-    turn.streaming = false
-    asking.value = false
-    // 收尾时思考块会折叠、内容高度变化，必须强制回到最新一条
-    await scrollToBottom(true)
+    if (!componentUnmounted) {
+      turn.streaming = false
+      asking.value = false
+      abortController = null
+      // 收尾只在用户仍停留底部时跟随，不强制把正在回看的用户拉回底部。
+      await scrollToBottom(false)
+    }
   }
+}
+
+function stop(): void {
+  if (!abortController) return
+  abortController.abort()
+  abortController = null
+  const latest = turns.value[turns.value.length - 1]
+  if (latest) latest.stopped = true
+  asking.value = false
+}
+
+function evidenceNotice(turn: Turn): { text: string; tone: 'info' | 'warning' } | null {
+  if (turn.degraded) return { text: '当前显示课程原文摘录，未做改写。', tone: 'info' }
+  if (turn.evidenceStatus === 'CONFLICT') {
+    return { text: '课程资料中存在不同表述，请结合参考内容判断。', tone: 'warning' }
+  }
+  if (turn.evidenceStatus === 'INPUT_INSUFFICIENT') {
+    return { text: '问题条件不完整，补充条件后可以得到更准确的回答。', tone: 'info' }
+  }
+  if (turn.evidenceStatus === 'INSUFFICIENT') {
+    return { text: '课程资料中没有找到直接依据，以下为通用知识讲解。', tone: 'info' }
+  }
+  if (turn.evidenceStatus === 'UNCERTAIN') {
+    return { text: '本次未能核对课程依据，请结合教材确认关键结论。', tone: 'info' }
+  }
+  return null
+}
+
+function focusCitation(turnIndex: number, turn: Turn, position: number): void {
+  const citation = turn.citations[position]
+  if (!citation) return
+  const key = `${turnIndex}-${citation.index}`
+  highlightedCitation.value = key
+  if (highlightTimer) window.clearTimeout(highlightTimer)
+  highlightTimer = window.setTimeout(() => {
+    highlightedCitation.value = null
+  }, 1800)
+  const target = document.getElementById(`cite-${turnIndex}-${citation.index}`)
+  if (!target) return
+  const details = target.closest('details')
+  if (details) details.open = true
+  target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+}
+
+function citationActiveFor(turnIndex: number): number | null {
+  const key = highlightedCitation.value
+  if (!key) return null
+  const [turnPart, indexPart] = key.split('-')
+  if (Number(turnPart) !== turnIndex) return null
+  return Number(indexPart)
+}
+
+/** 点击示例只填入输入区，由用户确认发送。 */
+function useSample(sample: string): void {
+  question.value = sample
+  void nextTick(() => inputRef.value?.focus?.())
 }
 
 const samples = [
@@ -246,249 +302,283 @@ const samples = [
   '滑动轴承的最小油膜厚度怎么确定？',
 ]
 
-/** 带上下文时，把针对当前章节的提问放在最前面。 */
 const visibleSamples = computed(() => {
   if (!props.courseUuid) return samples
   const target = props.chapterLabel
     ? `《${props.courseName ?? ''}》${props.chapterLabel}`
     : `《${props.courseName ?? ''}》`
-  return [`请讲解${target}的重点内容与常见考点`, ...samples]
+  return [`讲解${target}的重点内容`, ...samples]
 })
 </script>
 
 <template>
   <div class="assistant-chat" :class="{ compact }">
-    <div ref="scrollRef" class="thread">
-      <div v-if="!turns.length" class="welcome">
-        <div class="welcome-avatar">AI</div>
-        <p>你好，我是你的学习助手。</p>
-        <p class="mm-muted">我可以回答所有课程资料里的问题，也会记住你的学习情况。</p>
-        <div class="samples">
-          <el-button
-            v-for="(sample, index) in visibleSamples"
-            :key="index"
-            text
-            size="small"
-            @click="question = sample"
-          >
-            {{ sample }}
-          </el-button>
-        </div>
-      </div>
-
-      <div v-for="(turn, index) in turns" :key="index" class="turn">
-        <!-- 用户：右侧绿色气泡 -->
-        <div class="msg user">
-          <div class="bubble user-bubble">{{ turn.question }}</div>
-          <div class="avatar user-avatar">我</div>
+    <div ref="scrollRef" class="thread" @scroll.passive="updateAtBottom">
+      <div class="thread-inner">
+        <div v-if="!turns.length" class="welcome">
+          <div class="welcome-mark" aria-hidden="true">
+            <el-icon :size="22"><ChatDotRound /></el-icon>
+          </div>
+          <h2 class="welcome-title">学习助手</h2>
+          <p class="welcome-desc">可以回答全部已发布课程的内容，也会记住你的学习情况。</p>
+          <div class="samples" aria-label="示例问题">
+            <button
+              v-for="(sample, index) in visibleSamples"
+              :key="index"
+              type="button"
+              class="sample-item"
+              @click="useSample(sample)"
+            >
+              {{ sample }}
+            </button>
+          </div>
         </div>
 
-        <!-- 模型：左侧白色气泡 -->
-        <div class="msg assistant">
-          <div class="avatar ai-avatar">AI</div>
-          <div class="bubble ai-bubble">
-            <details v-if="turn.reasoning" class="thinking" :open="turn.streaming">
-              <summary>{{ turn.streaming ? '正在思考…' : '已深度思考' }}</summary>
-              <div class="thinking-body">{{ displayAnswer(turn.reasoning) }}</div>
-            </details>
+        <div v-for="(turn, index) in turns" :key="index" class="turn">
+          <div class="msg user">
+            <div class="user-bubble">{{ turn.question }}</div>
+          </div>
 
-            <div v-if="turn.error" class="notice error">
-              <strong>回答未能完成</strong>
-              <span>{{ turn.error }}</span>
-            </div>
+          <div class="msg assistant">
+            <div class="ai-mark" aria-hidden="true">AI</div>
+            <div class="ai-bubble">
+              <details v-if="turn.reasoning" class="thinking" :open="turn.streaming">
+                <summary>{{ turn.streaming ? '正在思考…' : '已深度思考' }}</summary>
+                <div class="thinking-body">{{ displayAnswer(turn.reasoning) }}</div>
+              </details>
 
-            <template v-else>
-              <div v-if="turn.degraded" class="notice info">当前显示课程原文摘录，未做改写</div>
-              <MarkdownView v-if="turn.answer" :content="displayAnswer(turn.answer)" />
-              <div v-if="turn.streaming" class="typing" :class="{ 'has-text': turn.answer }">
-                <span v-if="!turn.answer && !turn.reasoning">正在思考</span>
-                <span class="dots"><i /><i /><i /></span>
+              <div v-if="turn.error" class="notice error" role="alert">
+                <strong>回答未能完成</strong>
+                <span>{{ turn.error }}</span>
               </div>
-            </template>
+
+              <template v-if="!turn.error">
+                <div v-if="evidenceNotice(turn)" class="notice" :class="evidenceNotice(turn)!.tone" role="status">
+                  {{ evidenceNotice(turn)!.text }}
+                </div>
+                <MarkdownView
+                  v-if="turn.answer"
+                  :content="displayAnswer(turn.answer)"
+                  :citation-map="turn.citationMap"
+                  @citation-click="(position: number) => focusCitation(index, turn, position)"
+                />
+                <div v-if="turn.stopped" class="notice neutral" role="status">
+                  {{ turn.answer ? '已停止生成。以上是已收到的内容。' : '已停止等待本次回答。' }}
+                </div>
+                <div v-else-if="turn.streaming" class="typing" :class="{ 'has-text': turn.answer }">
+                  <span v-if="!turn.answer && !turn.reasoning">正在整理回答…</span>
+                  <span v-else-if="turn.answer">正在继续生成…</span>
+                  <span class="dots" aria-hidden="true"><i /><i /><i /></span>
+                </div>
+              </template>
+
+              <CitationList
+                v-if="turn.citations.length"
+                :citations="turn.citations"
+                :id-prefix="`cite-${index}`"
+                :active-index="citationActiveFor(index)"
+              />
+            </div>
           </div>
         </div>
       </div>
     </div>
 
-    <div class="composer">
-      <el-input
-        v-model="question"
-        type="textarea"
-        :autosize="{ minRows: 1, maxRows: 4 }"
-        resize="none"
-        placeholder="输入问题，Enter 发送，Shift+Enter 换行"
-        maxlength="2000"
-        :disabled="asking"
-        @keydown.enter.exact.prevent="ask"
-        @compositionstart="composing = true"
-        @compositionend="composing = false"
-      />
-      <el-button type="primary" :loading="asking" class="send" @click="ask">发送</el-button>
+    <button
+      v-if="!atBottom && turns.length"
+      type="button"
+      class="jump-latest"
+      @click="jumpToLatest"
+    >
+      回到最新 ↓
+    </button>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <el-input
+          ref="inputRef"
+          v-model="question"
+          type="textarea"
+          :autosize="{ minRows: 1, maxRows: 4 }"
+          resize="none"
+          placeholder="输入问题，Enter 发送，Shift+Enter 换行"
+          maxlength="2000"
+          @keydown="onKeydown"
+          @compositionstart="composing = true"
+          @compositionend="composing = false"
+        />
+        <el-button
+          v-if="asking"
+          class="stop-btn"
+          @click="stop"
+        >
+          <el-icon><VideoPause /></el-icon> 停止
+        </el-button>
+        <el-button v-else type="primary" class="send" :disabled="!question.trim()" @click="ask">
+          发送
+        </el-button>
+      </div>
+      <p class="composer-hint">回答依据会以引用形式标出；请结合课程资料核对重要结论。</p>
     </div>
   </div>
 </template>
 
 <style scoped>
 .assistant-chat {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: #f2f2f2;
+  background: var(--mm-bg);
 }
 
 .thread {
   flex: 1;
   overflow-y: auto;
-  padding: 18px 20px 8px;
+  padding: 20px 20px 8px;
+  scroll-behavior: smooth;
+}
+
+.thread-inner {
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
 }
 
 .welcome {
-  max-width: 520px;
-  margin: 10vh auto 0;
+  max-width: 560px;
+  margin: 7vh auto 0;
   text-align: center;
-  color: #4b5159;
-  font-size: 14px;
-  line-height: 1.9;
 }
 
-.welcome-avatar {
+.welcome-mark {
   width: 46px;
   height: 46px;
   margin: 0 auto 12px;
   border-radius: 10px;
-  background: #d8e6ff;
-  color: #2f6bff;
-  font-weight: 700;
+  background: var(--mm-primary-soft);
+  color: var(--mm-primary);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
-.welcome p {
-  margin: 4px 0;
+.welcome-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.welcome-desc {
+  margin: 0 0 16px;
+  color: var(--mm-text-secondary);
+  font-size: 13px;
+  line-height: 1.65;
 }
 
 .samples {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 2px;
-  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  text-align: left;
+}
+
+.sample-item {
+  border: 1px solid var(--mm-border);
+  border-radius: 8px;
+  background: var(--mm-surface);
+  padding: 9px 11px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--mm-text-secondary);
+  cursor: pointer;
+  text-align: left;
+  transition:
+    border-color var(--mm-duration-fast) var(--mm-ease-standard),
+    background-color var(--mm-duration-fast) var(--mm-ease-standard);
+}
+
+.sample-item:hover,
+.sample-item:focus-visible {
+  border-color: var(--mm-selected-border);
+  background: var(--mm-primary-soft);
+  color: var(--mm-primary-active);
 }
 
 .turn + .turn {
-  margin-top: 18px;
+  margin-top: 22px;
 }
 
 .msg {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  margin-bottom: 10px;
+  gap: 10px;
+  margin-bottom: 12px;
 }
 
 .msg.user {
   justify-content: flex-end;
 }
 
-.avatar {
+.user-bubble {
+  max-width: min(78%, 680px);
+  padding: 9px 13px;
+  border-radius: 10px 10px 3px 10px;
+  background: var(--mm-primary-soft);
+  border: 1px solid var(--mm-selected-border);
+  color: var(--mm-text);
+  font-size: 14px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ai-mark {
   flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  color: var(--mm-primary);
+  font-size: 11px;
+  font-weight: 700;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 12px;
-  font-weight: 600;
-  user-select: none;
-}
-
-.user-avatar {
-  background: #7fd35a;
-  color: #fff;
-}
-
-.ai-avatar {
-  background: #d8e6ff;
-  color: #2f6bff;
-}
-
-.bubble {
-  position: relative;
-  max-width: min(76%, 820px);
-  padding: 9px 12px;
-  border-radius: 6px;
-  font-size: 14px;
-  line-height: 1.68;
-  word-break: break-word;
-  overflow-wrap: anywhere;
-}
-
-.user-bubble {
-  background: #95ec69;
-  color: #111;
 }
 
 .ai-bubble {
-  background: #fff;
-  color: #1f2329;
-  min-width: 48px;
+  flex: 1;
+  min-width: 0;
+  max-width: 820px;
+  padding: 12px 14px;
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: 4px 10px 10px 10px;
+  color: var(--mm-text);
+  font-size: 14px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
 }
 
-.user-bubble::after {
-  content: '';
-  position: absolute;
-  top: 11px;
-  right: -5px;
-  border-width: 5px 0 5px 6px;
-  border-style: solid;
-  border-color: transparent transparent transparent #95ec69;
-}
-
-.ai-bubble::after {
-  content: '';
-  position: absolute;
-  top: 11px;
-  left: -5px;
-  border-width: 5px 6px 5px 0;
-  border-style: solid;
-  border-color: transparent #fff transparent transparent;
-}
-
-.ai-bubble :deep(p) {
-  margin: 0 0 8px;
-}
-
-.ai-bubble :deep(p:last-child) {
-  margin-bottom: 0;
-}
-
-.ai-bubble :deep(ul),
-.ai-bubble :deep(ol) {
-  margin: 4px 0 8px;
-  padding-left: 22px;
-}
-
-.ai-bubble :deep(pre) {
-  overflow-x: auto;
-  background: #f6f8fa;
-  padding: 8px 10px;
-  border-radius: 4px;
+.ai-bubble :deep(.mm-markdown) {
+  font-size: 14px;
+  line-height: 1.75;
 }
 
 .thinking {
-  margin-bottom: 8px;
-  border-left: 2px solid #e2e8f0;
-  padding-left: 8px;
+  margin-bottom: 10px;
+  padding: 4px 0 4px 10px;
+  border-left: 2px solid var(--mm-border);
 }
 
 .thinking summary {
   cursor: pointer;
   font-size: 12px;
-  color: #8a8f99;
+  color: var(--mm-text-muted);
   user-select: none;
 }
 
@@ -498,16 +588,19 @@ const visibleSamples = computed(() => {
   margin-top: 6px;
   font-size: 12.5px;
   line-height: 1.7;
-  color: #6b7280;
+  color: var(--mm-text-muted);
   white-space: pre-wrap;
 }
 
 .notice {
-  border-radius: 4px;
+  border-radius: 6px;
   padding: 8px 10px;
-  font-size: 13px;
-  line-height: 1.7;
-  margin-bottom: 6px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  margin-bottom: 8px;
+  border: 1px solid var(--notice-border);
+  background: var(--notice-bg);
+  color: var(--notice-text);
 }
 
 .notice strong {
@@ -516,25 +609,36 @@ const visibleSamples = computed(() => {
 }
 
 .notice.info {
-  background: #eef4ff;
-  color: #2b4d8f;
+  --notice-bg: var(--mm-info-bg);
+  --notice-border: var(--mm-info-border);
+  --notice-text: var(--mm-info);
+}
+
+.notice.warning {
+  --notice-bg: var(--mm-warning-bg);
+  --notice-border: var(--mm-warning-border);
+  --notice-text: var(--mm-warning);
 }
 
 .notice.error {
-  background: #fdeeee;
-  color: #a12727;
+  --notice-bg: var(--mm-danger-bg);
+  --notice-border: var(--mm-danger-border);
+  --notice-text: var(--mm-danger);
+}
+
+.notice.neutral {
+  --notice-bg: var(--mm-surface-subtle);
+  --notice-border: var(--mm-border);
+  --notice-text: var(--mm-text-secondary);
 }
 
 .typing {
   display: flex;
   align-items: center;
   gap: 6px;
-  color: #8a8f99;
-  font-size: 13px;
-}
-
-.typing.has-text {
-  margin-top: 4px;
+  margin-top: 6px;
+  color: var(--mm-text-muted);
+  font-size: 12.5px;
 }
 
 .dots {
@@ -543,11 +647,11 @@ const visibleSamples = computed(() => {
 }
 
 .dots i {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
   border-radius: 50%;
-  background: #b6bcc6;
-  animation: blink 1.2s infinite ease-in-out;
+  background: var(--mm-text-muted);
+  animation: mm-blink 1.2s infinite ease-in-out;
 }
 
 .dots i:nth-child(2) {
@@ -558,60 +662,131 @@ const visibleSamples = computed(() => {
   animation-delay: 0.4s;
 }
 
-@keyframes blink {
-  0%, 80%, 100% { opacity: 0.25; }
-  40% { opacity: 1; }
+@keyframes mm-blink {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dots i {
+    animation: none;
+  }
+  .thread {
+    scroll-behavior: auto;
+  }
+}
+
+.jump-latest {
+  position: absolute;
+  left: 50%;
+  bottom: 116px;
+  transform: translateX(-50%);
+  z-index: 4;
+  border: 1px solid var(--mm-border);
+  background: var(--mm-surface);
+  color: var(--mm-primary);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--mm-shadow-popover);
+}
+
+.composer-wrap {
+  flex: none;
+  padding: 10px 20px 12px;
+  background: var(--mm-surface);
+  border-top: 1px solid var(--mm-border);
 }
 
 .composer {
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 10px 20px 14px;
-  background: #fff;
-  border-top: 1px solid #e4e4e4;
 }
 
 .composer :deep(.el-textarea__inner) {
   font-size: 14px;
   line-height: 1.6;
+  min-height: 38px;
 }
 
-.send {
+.composer-hint {
+  max-width: 880px;
+  margin: 5px auto 0;
+  font-size: 11.5px;
+  color: var(--mm-text-muted);
+}
+
+.send,
+.stop-btn {
   flex: none;
+  min-width: 68px;
 }
 
-/* 抽屉里宽度只有 400 出头：气泡占满、内边距收紧，避免气泡窄到只剩两三个字 */
+.stop-btn {
+  border-color: var(--mm-control-border);
+}
+
 .compact .thread {
   padding: 12px 12px 6px;
 }
 
 .compact .welcome {
-  margin-top: 6vh;
-  font-size: 13px;
+  margin-top: 4vh;
 }
 
-.compact .welcome-avatar {
-  width: 40px;
-  height: 40px;
+.compact .samples {
+  grid-template-columns: 1fr;
 }
 
-.compact .bubble {
-  max-width: calc(100% - 40px);
+.compact .ai-bubble {
+  padding: 10px 11px;
   font-size: 13.5px;
 }
 
-.compact .avatar {
-  width: 28px;
-  height: 28px;
-  font-size: 11px;
+.compact .ai-mark {
+  width: 26px;
+  height: 26px;
+  font-size: 10px;
 }
 
-.compact .composer {
-  padding: 8px 12px 12px;
+.compact .user-bubble {
+  max-width: 86%;
+  font-size: 13.5px;
 }
 
-.compact .turn + .turn {
-  margin-top: 14px;
+.compact .composer-wrap {
+  padding: 8px 10px 10px;
+}
+
+.compact .composer-hint {
+  display: none;
+}
+
+.compact .jump-latest {
+  bottom: 92px;
+}
+
+@media (max-width: 600px) {
+  .samples {
+    grid-template-columns: 1fr;
+  }
+  .thread {
+    padding: 14px 12px 6px;
+  }
+  .composer-wrap {
+    padding: 8px 10px 10px;
+  }
 }
 </style>

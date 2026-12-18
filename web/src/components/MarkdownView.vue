@@ -17,9 +17,12 @@ const props = withDefaults(
     content?: string | null
     /** 紧凑排版：用于聊天气泡、引用摘录、卡片内嵌。 */
     compact?: boolean
+    /** 本次真实 citations 的编号映射：证据编号数字 -> 引用数组位置。 */
+    citationMap?: Record<string, number>
   }>(),
-  { content: '', compact: false },
+  { content: '', compact: false, citationMap: undefined },
 )
+const emit = defineEmits<{ (e: 'citation-click', position: number): void }>()
 
 const html = computed(() => renderMarkdown(props.content))
 const root = ref<HTMLElement | null>(null)
@@ -42,15 +45,84 @@ function renderEmbeddedMath(): void {
   })
 }
 
-onMounted(() => nextTick(renderEmbeddedMath))
+/** 把已通过服务端校验的引用标记映射成可点击短序号；未知标记保持原文。 */
+function enhanceCitationMarkers(): void {
+  if (!root.value || !props.citationMap) return
+  const map = props.citationMap
+  const walker = document.createTreeWalker(root.value, NodeFilter.SHOW_TEXT)
+  const nodes: Text[] = []
+  let current = walker.nextNode() as Text | null
+  while (current) {
+    const parent = current.parentElement
+    if (
+      parent &&
+      !parent.closest('pre, code, .katex, button, .citation-ref') &&
+      /\[(?:[Ee])?\d+\]/.test(current.nodeValue ?? '')
+    ) {
+      nodes.push(current)
+    }
+    current = walker.nextNode() as Text | null
+  }
+  for (const node of nodes) {
+    const text = node.nodeValue ?? ''
+    const fragment = document.createDocumentFragment()
+    const regex = /\[(?:[Ee])?(\d+)\]/g
+    let last = 0
+    let match: RegExpExecArray | null
+    while ((match = regex.exec(text))) {
+      if (match.index > last) {
+        fragment.appendChild(document.createTextNode(text.slice(last, match.index)))
+      }
+      const position = map[String(Number(match[1]))]
+      if (position === undefined) {
+        fragment.appendChild(document.createTextNode(match[0]))
+      } else {
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'citation-ref'
+        button.dataset.citePosition = String(position)
+        button.title = '查看对应参考内容'
+        button.setAttribute('aria-label', `查看第 ${position + 1} 条参考内容`)
+        button.textContent = `[${position + 1}]`
+        fragment.appendChild(button)
+      }
+      last = match.index + match[0].length
+    }
+    if (last < text.length) fragment.appendChild(document.createTextNode(text.slice(last)))
+    node.parentNode?.replaceChild(fragment, node)
+  }
+}
+
+async function refreshRendered(): Promise<void> {
+  await nextTick()
+  if (!root.value) return
+  // citationMap 后到达（流式结束时）时，用同一份已净化 HTML 重新渲染后再标记。
+  if (root.value.innerHTML !== html.value) root.value.innerHTML = html.value
+  renderEmbeddedMath()
+  enhanceCitationMarkers()
+}
+
+function onClick(event: MouseEvent): void {
+  const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('.citation-ref')
+  if (!target) return
+  const position = Number(target.dataset.citePosition)
+  if (Number.isInteger(position) && position >= 0) emit('citation-click', position)
+}
+
+onMounted(() => void refreshRendered())
 watch(
   () => props.content,
-  () => nextTick(renderEmbeddedMath),
+  () => void refreshRendered(),
+)
+watch(
+  () => props.citationMap,
+  () => void refreshRendered(),
+  { deep: true },
 )
 </script>
 
 <template>
-  <div ref="root" class="mm-markdown" :class="{ 'is-compact': compact }" v-html="html" />
+  <div ref="root" class="mm-markdown" :class="{ 'is-compact': compact }" v-html="html" @click="onClick" />
 </template>
 
 <style scoped>
@@ -120,8 +192,8 @@ watch(
   margin: 0.7em 0;
   padding: 6px 12px;
   border-left: 3px solid var(--mm-primary);
-  background: #f8fafc;
-  color: #374151;
+  background: var(--mm-surface-subtle);
+  color: var(--mm-text);
 }
 
 .mm-markdown :deep(blockquote > :first-child) {
@@ -135,8 +207,8 @@ watch(
 .mm-markdown :deep(code) {
   font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   font-size: 12.5px;
-  background: #f3f4f6;
-  color: #b91c1c;
+  background: var(--mm-surface-subtle);
+  color: var(--mm-danger);
   padding: 1px 5px;
   border-radius: 4px;
 }
@@ -144,7 +216,7 @@ watch(
 .mm-markdown :deep(pre) {
   margin: 0.8em 0;
   padding: 12px 14px;
-  background: #f6f8fa;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   overflow-x: auto;
@@ -179,7 +251,7 @@ watch(
 }
 
 .mm-markdown :deep(th) {
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   font-weight: 600;
   white-space: nowrap;
 }
@@ -206,9 +278,9 @@ watch(
   align-items: center;
   gap: 4px;
   font-size: 12px;
-  color: #475569;
-  background: #f1f5f9;
-  border: 1px dashed #cbd5e1;
+  color: var(--mm-text-secondary);
+  background: var(--mm-surface-subtle);
+  border: 1px dashed var(--mm-control-border);
   border-radius: 5px;
   padding: 1px 8px;
   margin: 2px 0;
@@ -224,7 +296,7 @@ watch(
   /* KaTeX 的字形比中文小一号，放大到 1.3em 才和正文视觉等大 */
   font-size: 1.3em;
   line-height: 1.25;
-  color: #111827;
+  color: var(--mm-text);
 }
 
 .mm-markdown :deep(.katex-display) {
@@ -236,7 +308,7 @@ watch(
 }
 
 .mm-markdown :deep(.katex-error) {
-  color: #b91c1c;
+  color: var(--mm-danger);
   font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   font-size: 12.5px;
 }
@@ -256,5 +328,30 @@ watch(
 
 .mm-markdown.is-compact :deep(h3) {
   font-size: 15px;
+}
+
+.mm-markdown :deep(.citation-ref) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 1px;
+  padding: 0 3px;
+  border: 1px solid var(--mm-selected-border);
+  border-radius: 4px;
+  background: var(--mm-primary-soft);
+  color: var(--mm-primary-active);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+  font-family: var(--mm-font-mono);
+}
+
+.mm-markdown :deep(.citation-ref:hover),
+.mm-markdown :deep(.citation-ref:focus-visible) {
+  background: var(--mm-primary);
+  border-color: var(--mm-primary);
+  color: var(--mm-surface);
 }
 </style>

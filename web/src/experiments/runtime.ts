@@ -440,10 +440,21 @@ export class ExperimentRuntime {
     if (this.motionSystem !== 'kinematics') return
     this.pause()
     const target = deg + 360 * Math.round((this.angleDeg - deg) / 360)
-    if (!this.viewer.solveExperimentAngle(target)) {
-      this.error = this.viewer.experimentKinematicsInfo().error || '机构求解失败'
-      this.emitState()
-      return
+    const delta = target - this.angleDeg
+    // 约束求解器按当前位姿热启动；拖动转角或点击曲线跨越较大角度时，
+    // 分成小步沿连续分支推进，避免一次跳到远离初值的角度而误判无解。
+    const steps = Math.max(1, Math.ceil(Math.abs(delta) / 10))
+    let reached = this.angleDeg
+    for (let index = 1; index <= steps; index += 1) {
+      const next = this.angleDeg + (delta * index) / steps
+      if (!this.viewer.solveExperimentAngle(next)) {
+        this.angleDeg = reached
+        this.error = this.viewer.experimentKinematicsInfo().error || '机构求解失败'
+        this.emitLive()
+        this.emitState()
+        return
+      }
+      reached = next
     }
     this.angleDeg = target
     this.error = ''

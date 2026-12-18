@@ -9,6 +9,7 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { useAuthStore } from '@/stores/auth'
@@ -23,7 +24,7 @@ const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
 
 function backToCourse(): void {
-  router.push({ name: 'course-detail', params: { courseUuid: courseUuid.value } })
+  router.push({ name: 'teach-course', params: { courseUuid: courseUuid.value } })
 }
 /** 课程资料维护与后端 ensure_can_edit 对齐：仅课程负责人或管理员。 */
 const canEdit = computed(() => auth.canEditCourse(store.current?.course ?? null))
@@ -224,17 +225,17 @@ async function search(): Promise<void> {
 
 <template>
   <div class="mm-page">
-    <div class="mm-page-title">
-      <div>
-        <h2>知识内容</h2>
-        <div class="mm-muted sub">维护规范知识内容；一段内容可关联多个知识点</div>
-      </div>
-      <div class="actions">
+    <PageHeader
+      eyebrow="教学管理 · 课程资料"
+      title="知识内容"
+      subtitle="维护规范知识内容；一段内容可关联多个知识点，章节与知识点索引由「更新索引」同步。"
+    >
+      <template #actions>
         <el-button text @click="backToCourse">← 返回课程</el-button>
         <el-button :loading="reindexing" :disabled="!canEdit" @click="reindex">更新索引</el-button>
         <el-button type="primary" :disabled="!canEdit" @click="openDialog">导入内容</el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <div class="stat-row">
       <div class="stat">
@@ -316,7 +317,7 @@ async function search(): Promise<void> {
           <el-button size="small" @click="refresh">重试</el-button>
         </template>
       </el-alert>
-      <el-empty
+      <el-empty :image-size="48"
         v-else-if="!loading && !chunks.length"
         description="还没有知识内容，先导入一段试试"
       />
@@ -474,7 +475,7 @@ async function search(): Promise<void> {
 }
 
 .stat {
-  background: #fff;
+  background: var(--mm-surface);
   border: 1px solid var(--mm-border);
   border-radius: var(--mm-radius);
   padding: 14px 16px;
@@ -538,7 +539,7 @@ async function search(): Promise<void> {
 
 .hit-body {
   margin-top: 6px;
-  border-left: 3px solid #dbeafe;
+  border-left: 3px solid var(--mm-info-border);
   padding-left: 10px;
   max-height: 260px;
   overflow: auto;
@@ -548,7 +549,7 @@ async function search(): Promise<void> {
   margin-top: 4px;
   border: 1px solid var(--mm-border);
   border-radius: 6px;
-  background: #fcfcfd;
+  background: var(--mm-surface);
   padding: 8px 10px;
   max-height: 320px;
   overflow: auto;

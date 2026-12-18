@@ -1,34 +1,14 @@
 <script setup lang="ts">
-/**
- * 课程学习首页（个性化课程学习中心）。
- *
- * 这一页是**学生视角**：课程介绍、学习功能入口、我的学习情况、智能学习建议、
- * 课程章节目录。教师/管理员也看同一套学习视图，维护能力已迁移到
- * `/courses/:courseUuid/manage`（CourseManageView），这里只留一个入口按钮。
- *
- * 目录卡片刻意不显示知识点编码、知识内容条数、数据库 id 与编辑删除按钮——
- * 那些是维护视图的信息，不是学习信息。进度与掌握度分开统计：进度来自
- * `chapter_progress` 的真实章节记录，掌握度来自 `mastery_records` 的测评 EMA，
- * 没有记录时显示空态而不是 0%。
- */
+/** 课程学习首页：课程信息、继续学习、章节目录与真实学习建议。 */
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import * as learningApi from '@/api/learning'
 import { useAuthStore } from '@/stores/auth'
-import type {
-  ChapterCard,
-  ChapterState,
-  ContinueKind,
-  LearningOverview,
-} from '@/api/types'
-import {
-  CHAPTER_STATE_LABEL,
-  CHAPTER_STATE_TONE,
-  chapterStateLabel,
-  chapterStateTone,
-  masteryPercent,
-  masteryTone,
-} from '@/utils/learning'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import StatusBadge from '@/components/ui/StatusBadge.vue'
+import ErrorState from '@/components/ui/ErrorState.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import type { ChapterCard, ContinueKind, LearningOverview } from '@/api/types'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -39,19 +19,33 @@ const detail = ref<LearningOverview | null>(null)
 const loading = ref(false)
 const loadError = ref('')
 
-/** 维护入口：仅课程负责人或管理员（与后端 ensure_can_edit 一致）。 */
-const canManage = computed(() => auth.canEditCourse(detail.value?.course ?? null))
-
 const keyword = ref('')
-const stateFilter = ref<'all' | ChapterState>('all')
+const stateFilter = ref<'all' | 'not_started' | 'in_progress' | 'completed'>('all')
+
+const canManage = computed(() => auth.canEditCourse(detail.value?.course ?? null))
+const summary = computed(() => detail.value?.summary ?? null)
 
 const CONTINUE_LABEL: Record<ContinueKind, string> = {
   resume: '继续学习',
-  path: '按学习路径',
-  weak: '补薄弱',
+  path: '按学习路径继续',
+  weak: '复习薄弱章节',
   first: '开始学习',
-  all_done: '巩固复习',
+  all_done: '复习本章',
 }
+
+const chapters = computed<ChapterCard[]>(() => {
+  const rows = detail.value?.chapters ?? []
+  const text = keyword.value.trim()
+  return rows.filter((row) => {
+    if (stateFilter.value !== 'all' && row.status !== stateFilter.value) return false
+    if (!text) return true
+    return row.title.includes(text) || String(row.chapter_no).includes(text)
+  })
+})
+
+const continueTarget = computed(() => detail.value?.suggestions.continue ?? null)
+const hasReview = computed(() => Boolean(detail.value?.suggestions.review?.length))
+const prerequisites = computed(() => detail.value?.suggestions.prerequisites ?? [])
 
 onMounted(load)
 
@@ -61,662 +55,625 @@ async function load(): Promise<void> {
   try {
     detail.value = await learningApi.getLearningOverview(courseUuid.value)
   } catch (error) {
-    loadError.value = error instanceof Error ? error.message : '加载失败'
-    detail.value = null
+    loadError.value = (error as Error).message || '课程学习内容暂时无法加载。'
   } finally {
     loading.value = false
   }
 }
 
-const summary = computed(() => detail.value?.summary ?? null)
+function stateLabel(status: ChapterCard['status']): string {
+  if (status === 'completed') return '已完成'
+  if (status === 'in_progress') return '学习中'
+  return '未开始'
+}
 
-/** 章节目录：本地搜索 + 状态筛选（章节量不大，不必每次敲键都请求后端）。 */
-const chapters = computed<ChapterCard[]>(() => {
-  const rows = detail.value?.chapters ?? []
-  const text = keyword.value.trim()
-  return rows.filter((row) => {
-    if (stateFilter.value !== 'all' && row.status !== stateFilter.value) return false
-    if (!text) return true
-    return (
-      row.title.includes(text) ||
-      row.title.includes(text) ||
-      String(row.chapter_no).includes(text)
-    )
-  })
-})
+function stateTone(status: ChapterCard['status']): 'success' | 'primary' | 'neutral' {
+  if (status === 'completed') return 'success'
+  if (status === 'in_progress') return 'primary'
+  return 'neutral'
+}
 
-function openChapter(chapter: { kp_id: number }): void {
-  router.push({
-    name: 'chapter-learn',
-    params: { courseUuid: courseUuid.value, knowledgePointId: String(chapter.kp_id) },
+function masteryText(value: number | null): string {
+  if (value === null || value === undefined) return '尚未测评'
+  return `${Math.round(value * 100)}%`
+}
+
+function masteryTone(value: number | null): 'danger' | 'warning' | 'success' | 'neutral' {
+  if (value === null || value === undefined) return 'neutral'
+  if (value < 0.6) return 'danger'
+  if (value < 0.8) return 'warning'
+  return 'success'
+}
+
+function openChapter(kpId: number): void {
+  void router.push({
+    name: 'learn-chapter',
+    params: { courseUuid: courseUuid.value, kpId: String(kpId) },
   })
 }
 
 function startLearning(): void {
-  const target = detail.value?.suggestions.continue
-  if (target) openChapter(target)
+  if (continueTarget.value) openChapter(continueTarget.value.kp_id)
+  else if (chapters.value.length) openChapter(chapters.value[0].kp_id)
 }
 
-function askAssistant(): void {
-  router.push({
-    name: 'assistant',
-    query: { course_uuid: courseUuid.value },
-  })
+function goRoute(name: string): void {
+  void router.push({ name, params: { courseUuid: courseUuid.value } })
 }
 
-function openResources(): void {
-  router.push({ name: 'resources', params: { courseUuid: courseUuid.value } })
-}
-
-function openPaths(): void {
-  router.push({ name: 'paths', params: { courseUuid: courseUuid.value } })
-}
-
-function openAssess(): void {
-  router.push({ name: 'assess', params: { courseUuid: courseUuid.value } })
-}
-
-function openManage(): void {
-  router.push({ name: 'course-manage', params: { courseUuid: courseUuid.value } })
+function goManage(): void {
+  void router.push({ name: 'teach-course', params: { courseUuid: courseUuid.value } })
 }
 </script>
 
 <template>
-  <div class="mm-page">
-    <el-skeleton v-if="loading && !detail" :rows="6" animated />
+  <div class="mm-page course-home">
+    <ErrorState
+      v-if="loadError && !detail"
+      title="课程学习内容暂时无法加载"
+      :message="loadError"
+      @retry="load"
+    />
 
-    <el-alert
-      v-else-if="loadError"
-      type="error"
-      show-icon
-      :closable="false"
-      title="课程学习内容加载失败"
-      :description="loadError"
-    >
-      <el-button size="small" @click="load">重试</el-button>
-    </el-alert>
+    <div v-else-if="loading && !detail" class="course-skeleton">
+      <el-skeleton :rows="3" animated />
+      <el-skeleton :rows="5" animated style="margin-top: 16px" />
+    </div>
 
     <template v-else-if="detail">
-      <!-- 课程头部：左侧课程信息 + 进度，右侧空白区直接变成入口卡片 -->
-      <section class="course-head">
-        <div class="head-info">
-          <div class="intro-tags">
-            <el-tag v-if="detail.course.category" size="small" effect="plain">
-              {{ detail.course.category }}
-            </el-tag>
-          </div>
-          <h2 class="intro-title">{{ detail.course.name }}</h2>
-          <p class="intro-desc">{{ detail.course.description || '这门课还没有简介。' }}</p>
-          <div class="head-bottom">
-            <div class="intro-actions">
-              <el-button type="primary" size="small" :disabled="!detail.chapters.length" @click="startLearning">
-                {{ detail.suggestions.continue ? CONTINUE_LABEL[detail.suggestions.continue.kind] : '开始学习' }}
-              </el-button>
-              <el-button size="small" @click="askAssistant">询问 AI 助教</el-button>
-              <el-button v-if="canManage" text size="small" @click="openManage">课程维护</el-button>
-            </div>
-          </div>
-        </div>
+      <nav class="course-subnav" aria-label="课程内导航">
+        <RouterLink :to="{ name: 'learn-course', params: { courseUuid } }" class="subnav-item" active-class="active">
+          概览
+        </RouterLink>
+        <RouterLink :to="{ name: 'learn-resources', params: { courseUuid } }" class="subnav-item" active-class="active">
+          学习资源
+        </RouterLink>
+        <RouterLink :to="{ name: 'learn-path', params: { courseUuid } }" class="subnav-item" active-class="active">
+          学习路径
+        </RouterLink>
+        <RouterLink :to="{ name: 'learn-practice', params: { courseUuid } }" class="subnav-item" active-class="active">
+          练习测评
+        </RouterLink>
+        <el-button v-if="canManage" link type="primary" size="small" class="subnav-manage" @click="goManage">
+          课程维护
+        </el-button>
+      </nav>
 
-        <div v-if="summary" class="head-progress">
-          <el-progress type="dashboard" :percentage="summary.progress_percent" :width="100" />
-          <div class="intro-progress-text">
-            已完成 {{ summary.completed }} / {{ summary.total_chapters }} 章
-          </div>
-        </div>
-
-        <div class="head-entries">
-          <div class="entry-card" role="button" tabindex="0" @click="openResources" @keydown.enter="openResources">
-            <el-icon><Reading /></el-icon>
-            <div>
-              <div class="entry-title">学习资源</div>
-              <div class="mm-muted entry-desc">讲义、导图、拓展阅读</div>
-            </div>
-          </div>
-          <div class="entry-card" role="button" tabindex="0" @click="openPaths" @keydown.enter="openPaths">
-            <el-icon><Guide /></el-icon>
-            <div>
-              <div class="entry-title">学习路径</div>
-              <div class="mm-muted entry-desc">按你的情况安排顺序</div>
-            </div>
-          </div>
-          <div class="entry-card" role="button" tabindex="0" @click="openAssess" @keydown.enter="openAssess">
-            <el-icon><EditPen /></el-icon>
-            <div>
-              <div class="entry-title">练习测评</div>
-              <div class="mm-muted entry-desc">练习、批改与薄弱点</div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 课程章节目录 -->
-      <section class="panel">
-        <div class="section-head">
-          <h3>课程章节目录</h3>
-          <div class="filters">
-            <el-input
-              v-model="keyword"
-              placeholder="搜索章节"
-              clearable
+      <section class="course-hero">
+        <div class="hero-main">
+          <div class="hero-tags">
+            <span v-if="detail.course.category" class="hero-category">{{ detail.course.category }}</span>
+            <StatusBadge
+              :label="detail.course.status === 'published' ? '已发布' : detail.course.status === 'archived' ? '已归档' : '草稿'"
+              :tone="detail.course.status === 'published' ? 'success' : 'warning'"
               size="small"
-              style="width: 180px"
             />
-            <el-select v-model="stateFilter" size="small" style="width: 120px">
-              <el-option label="全部章节" value="all" />
-              <el-option label="待学习" value="not_started" />
-              <el-option label="学习中" value="in_progress" />
-              <el-option label="已完成" value="completed" />
-            </el-select>
           </div>
-        </div>
-
-        <el-empty
-          v-if="!chapters.length"
-          :description="detail.chapters.length ? '没有符合条件的章节' : '这门课还没有章节'"
-          :image-size="60"
-        />
-
-        <div v-else class="chapter-grid">
-          <article
-            v-for="chapter in chapters"
-            :key="chapter.kp_id"
-            class="chapter-card"
-            :class="`state-${chapter.status}`"
-            role="button"
-            tabindex="0"
-            :aria-label="`学习章节：${chapter.title}`"
-            @click="openChapter(chapter)"
-            @keydown.enter="openChapter(chapter)"
-            @keydown.space.prevent="openChapter(chapter)"
-          >
-            <div class="chapter-card-head">
-              <span class="chapter-no">
-                <template v-if="chapter.group_label">{{ chapter.group_label }} · </template>第 {{ chapter.chapter_no }} 章
-              </span>
-              <el-tag size="small" :type="CHAPTER_STATE_TONE[chapter.status]" effect="plain">
-                {{ CHAPTER_STATE_LABEL[chapter.status] }}
-              </el-tag>
-            </div>
-            <h4 class="chapter-title">{{ chapter.title }}</h4>
-            <div class="chapter-card-foot">
-              <span v-if="chapter.mastery !== null" class="mm-muted">
-                掌握度 {{ masteryPercent(chapter.mastery) }}%
-              </span>
-              <span v-else class="mm-muted">未测评</span>
-              <span class="chapter-go">进入学习 →</span>
-            </div>
-          </article>
-        </div>
-      </section>
-
-      <div class="insight-grid">
-      <!-- 我的课程学习情况 -->
-      <section v-if="summary" class="panel">
-        <div class="section-head">
-          <h3>我的课程学习情况</h3>
-          <span class="mm-muted">进度按章节记录计算，与知识掌握度分开统计</span>
-        </div>
-        <div class="stat-row">
-          <div class="stat">
-            <div class="stat-value success">{{ summary.completed }}</div>
-            <div class="mm-muted">已完成章节</div>
-          </div>
-          <div class="stat">
-            <div class="stat-value warning">{{ summary.in_progress }}</div>
-            <div class="mm-muted">学习中章节</div>
-          </div>
-          <div class="stat">
-            <div class="stat-value">{{ summary.not_started }}</div>
-            <div class="mm-muted">待学习章节</div>
-          </div>
-          <div class="stat">
-            <div class="stat-value">{{ summary.progress_percent }}%</div>
-            <div class="mm-muted">课程进度</div>
-          </div>
-        </div>
-
-        <div class="mastery">
-          <div class="mastery-head">
-            <span class="mastery-title">知识掌握情况</span>
-            <span v-if="summary.has_mastery_records" class="mm-muted">
-              掌握良好 {{ summary.mastered }} · 待加强 {{ summary.weak }}
+          <PageHeader :title="detail.course.name" :subtitle="detail.course.description || '这门课还没有简介。'" />
+          <div class="hero-actions">
+            <el-button type="primary" :disabled="!detail.chapters.length" @click="startLearning">
+              {{ continueTarget ? CONTINUE_LABEL[continueTarget.kind] : '开始学习' }}
+            </el-button>
+            <span v-if="continueTarget" class="hero-hint">
+              {{ continueTarget.reason }}
             </span>
-            <span v-else class="mm-muted">完成练习测评后这里会显示真实掌握度</span>
           </div>
-          <p v-if="!detail.mastery.length" class="empty-line">暂无掌握度记录</p>
-          <div v-else class="mastery-list">
-            <div v-for="row in detail.mastery" :key="row.kp_id" class="mastery-row">
-              <div class="mastery-row-head">
-                <span class="mastery-name">{{ row.kp_title }}</span>
-                <el-tag v-if="row.weak" size="small" type="danger" effect="plain">薄弱</el-tag>
-                <span class="mm-muted">{{ masteryPercent(row.mastery) }}%</span>
-              </div>
-              <el-progress
-                :percentage="masteryPercent(row.mastery) ?? 0"
-                :status="masteryTone(row.mastery)"
-                :stroke-width="8"
-              />
-              <div class="mm-muted mastery-meta">作答 {{ row.attempts }} 次</div>
+        </div>
+
+        <div v-if="summary" class="hero-progress">
+          <div class="progress-top">
+            <span class="progress-label">课程完成进度</span>
+            <span class="progress-value mm-num">{{ summary.completed }} / {{ summary.total_chapters }} 章</span>
+          </div>
+          <div
+            class="progress-track"
+            role="progressbar"
+            :aria-valuenow="summary.progress_percent"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            :aria-label="`课程完成进度 ${summary.progress_percent}%`"
+          >
+            <div class="progress-fill" :style="{ width: `${summary.progress_percent}%` }" />
+          </div>
+          <div class="progress-meta">
+            <span>进行中 {{ summary.in_progress }} 章</span>
+            <span v-if="summary.has_mastery_records">已掌握 {{ summary.mastered }} · 薄弱 {{ summary.weak }}</span>
+            <span v-else>完成练习后可查看掌握情况</span>
+          </div>
+        </div>
+      </section>
+
+      <div class="course-body">
+        <section class="chapter-area" aria-label="章节目录">
+          <div class="chapter-toolbar">
+            <div>
+              <h2 class="mm-section-title">章节目录</h2>
+              <p class="mm-muted chapter-sub">保持教材原有章节顺序与分组；完成状态来自真实学习记录。</p>
+            </div>
+            <div class="chapter-filters">
+              <el-input v-model="keyword" placeholder="搜索章节" clearable style="width: 180px">
+                <template #prefix><el-icon><Search /></el-icon></template>
+              </el-input>
+              <el-select v-model="stateFilter" style="width: 130px">
+                <el-option label="全部章节" value="all" />
+                <el-option label="未开始" value="not_started" />
+                <el-option label="学习中" value="in_progress" />
+                <el-option label="已完成" value="completed" />
+              </el-select>
             </div>
           </div>
-        </div>
-      </section>
 
-      <!-- 智能学习建议 -->
-      <section class="panel">
-        <div class="section-head">
-          <h3>智能学习建议</h3>
-        </div>
-        <div class="advice">
-          <div v-if="detail.suggestions.continue" class="advice-card primary">
-            <div class="advice-label">{{ CONTINUE_LABEL[detail.suggestions.continue.kind] }}</div>
-            <div class="advice-title">{{ detail.suggestions.continue.title }}</div>
-            <div class="mm-muted advice-reason">{{ detail.suggestions.continue.reason }}</div>
-            <el-button size="small" type="primary" @click="startLearning">进入这一章</el-button>
-          </div>
-
-          <div class="advice-card">
-            <div class="advice-label">建议复习</div>
-            <template v-if="detail.suggestions.review.length">
-              <div
-                v-for="row in detail.suggestions.review"
-                :key="row.kp_id"
-                class="advice-item"
-                @click="openChapter(row)"
-              >
-                <span class="advice-item-title">{{ row.title }}</span>
-                <span class="mm-muted">掌握度 {{ masteryPercent(row.mastery) }}%</span>
+          <EmptyState
+            v-if="!detail.chapters.length"
+            title="这门课还没有章节"
+            description="课程内容发布后会显示在这里。"
+            tone="empty"
+          />
+          <EmptyState
+            v-else-if="!chapters.length"
+            title="没有符合条件的章节"
+            description="尝试更换搜索词或清除状态筛选。"
+            tone="filter"
+          >
+            <el-button @click="keyword = ''; stateFilter = 'all'">清空筛选</el-button>
+          </EmptyState>
+          <div v-else class="chapter-list">
+            <article
+              v-for="row in chapters"
+              :key="row.kp_id"
+              class="chapter-row"
+              :class="{ current: continueTarget?.kp_id === row.kp_id }"
+            >
+              <div class="chapter-no mm-num">{{ String(row.chapter_no).padStart(2, '0') }}</div>
+              <div class="chapter-main">
+                <div class="chapter-title-row">
+                  <button type="button" class="chapter-title" @click="openChapter(row.kp_id)">
+                    {{ row.title }}
+                  </button>
+                  <span v-if="row.group_label" class="chapter-group">{{ row.group_label }}</span>
+                </div>
+                <div class="chapter-meta">
+                  <StatusBadge :label="stateLabel(row.status)" :tone="stateTone(row.status)" size="small" />
+                  <StatusBadge :label="row.mastery === null ? '尚未测评' : `掌握度 ${masteryText(row.mastery)}`" :tone="masteryTone(row.mastery)" size="small" />
+                  <span v-if="continueTarget?.kp_id === row.kp_id" class="current-hint">继续学习</span>
+                </div>
               </div>
-            </template>
-            <p v-else class="empty-line">暂无薄弱章节，保持练习即可</p>
+              <el-button size="small" :type="continueTarget?.kp_id === row.kp_id ? 'primary' : ''" @click="openChapter(row.kp_id)">
+                {{ row.status === 'completed' ? '复习' : row.status === 'in_progress' ? '继续' : '进入' }}
+              </el-button>
+            </article>
           </div>
+        </section>
 
-          <div class="advice-card">
-            <div class="advice-label">前置知识提醒</div>
-            <template v-if="detail.suggestions.prerequisites.length">
-              <div v-for="row in detail.suggestions.prerequisites" :key="row.kp_id" class="advice-item static">
-                <span class="advice-item-title">{{ row.title }}</span>
-                <el-tag size="small" :type="chapterStateTone(row.status)" effect="plain">
-                  {{ chapterStateLabel(row.status) }}
-                </el-tag>
-                <span v-if="row.course_name !== detail.course.name" class="mm-muted">来自《{{ row.course_name }}》</span>
-              </div>
+        <aside class="course-aside" aria-label="学习建议">
+          <section class="aside-block">
+            <h3>学习建议</h3>
+            <template v-if="continueTarget">
+              <div class="suggest-title">{{ continueTarget.title }}</div>
+              <p class="suggest-reason">{{ continueTarget.reason }}</p>
+              <el-button type="primary" plain size="small" @click="startLearning">前往本章</el-button>
             </template>
-            <p v-else class="empty-line">暂无前置知识提醒</p>
-          </div>
-        </div>
-      </section>
+            <p v-else class="aside-muted">完成一次章节学习或测评后，这里会给出下一步建议。</p>
+          </section>
+
+          <section v-if="hasReview" class="aside-block">
+            <h3>建议复习</h3>
+            <ul class="aside-list">
+              <li v-for="item in detail.suggestions.review" :key="item.kp_id">
+                <button type="button" class="aside-link" @click="openChapter(item.kp_id)">
+                  {{ item.title }}
+                </button>
+                <span class="mm-muted">掌握度 {{ Math.round(item.mastery * 100) }}% · {{ item.attempts }} 次测评</span>
+              </li>
+            </ul>
+          </section>
+
+          <section v-if="prerequisites.length" class="aside-block">
+            <h3>先修提醒</h3>
+            <ul class="aside-list">
+              <li v-for="item in prerequisites" :key="`${item.course_name}-${item.kp_id}`">
+                <span class="aside-course">{{ item.course_name }}</span>
+                <span>{{ item.title }}</span>
+                <StatusBadge
+                  :label="item.status === 'completed' ? '已完成' : item.status === 'in_progress' ? '学习中' : '未开始'"
+                  :tone="item.status === 'completed' ? 'success' : 'neutral'"
+                  size="small"
+                />
+              </li>
+            </ul>
+          </section>
+        </aside>
       </div>
     </template>
   </div>
 </template>
 
 <style scoped>
-.course-head {
-  display: grid;
-  grid-template-columns: minmax(280px, 0.9fr) auto 1.1fr;
-  gap: 14px;
-  background: #fff;
-  border: 1px solid var(--mm-border);
-  border-radius: var(--mm-radius);
-  padding: 12px 14px;
-  margin-bottom: 12px;
-}
-
-.head-info {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.head-bottom {
-  margin-top: auto;
+.course-subnav {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--mm-border);
+  overflow-x: auto;
 }
 
-.head-progress {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 6px;
-  align-self: start;
-  padding-top: 6px;
-}
-
-.intro-tags {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.intro-title {
-  margin: 4px 0 3px;
-  font-size: 18px;
-  line-height: 1.25;
-}
-
-.intro-desc {
-  margin: 0 0 8px;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--mm-text);
-}
-
-.intro-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.intro-progress-text {
-  font-size: 12px;
-  color: var(--mm-muted);
-  line-height: 1.4;
-}
-
-.head-entries {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  align-items: stretch;
-}
-
-.entry-card {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  background: #fcfcfd;
-  border: 1px solid var(--mm-border);
-  border-radius: 10px;
-  padding: 8px 10px;
-  cursor: pointer;
-  transition: 0.15s;
-  min-width: 0;
-}
-
-.entry-card:hover {
-  border-color: var(--mm-primary);
-  background: #f5f9ff;
-}
-
-.entry-card .el-icon {
-  font-size: 17px;
-  color: var(--mm-primary);
-}
-
-.entry-title {
-  font-weight: 600;
-  font-size: 12.5px;
-}
-
-.entry-desc {
-  font-size: 11px;
-  margin-top: 2px;
-  line-height: 1.4;
-}
-
-.panel {
-  background: #fff;
-  border: 1px solid var(--mm-border);
-  border-radius: var(--mm-radius);
-  padding: 12px 14px;
-  margin-bottom: 12px;
-}
-
-.section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-}
-
-.section-head h3 {
-  margin: 0;
-  font-size: 16px;
-}
-
-.filters {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.stat-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 18px;
-}
-
-.stat {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-}
-
-.stat-value {
-  font-size: 17px;
-  font-weight: 600;
-  color: var(--mm-primary);
-}
-
-.stat-value.success {
-  color: #16a34a;
-}
-
-.stat-value.warning {
-  color: #d97706;
-}
-
-.insight-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
-  gap: 12px;
-  align-items: start;
-}
-
-.empty-line {
-  margin: 4px 0 0;
-  font-size: 12px;
-  color: var(--mm-muted);
-}
-
-.mastery {
-  margin-top: 10px;
-  border-top: 1px dashed var(--mm-border);
-  padding-top: 10px;
-}
-
-.mastery-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
-
-.mastery-title {
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.mastery-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 8px;
-}
-
-.mastery-row-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.subnav-item {
+  position: relative;
+  padding: 9px 14px;
   font-size: 13px;
-  margin-bottom: 4px;
-}
-
-.mastery-name {
   font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--mm-text-secondary);
   white-space: nowrap;
 }
 
-.mastery-meta {
-  font-size: 11px;
-  margin-top: 2px;
+.subnav-item:hover {
+  color: var(--mm-text);
 }
 
-.advice {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+.subnav-item.active {
+  color: var(--mm-primary);
+  font-weight: 600;
+}
+
+.subnav-item.active::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: -1px;
+  height: 2px;
+  background: var(--mm-primary);
+}
+
+.subnav-manage {
+  margin-left: auto;
+}
+
+.course-hero {
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 180px;
+  max-height: 240px;
+  padding: 20px 24px;
+  margin-bottom: 24px;
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+  overflow: auto;
+}
+
+.hero-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.hero-tags {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.hero-category {
+  font-size: 12px;
+  color: var(--mm-text-secondary);
+  background: var(--mm-surface-subtle);
+  border-radius: 4px;
+  padding: 1px 7px;
+}
+
+.hero-main :deep(.page-header) {
+  margin-bottom: 12px;
+}
+
+.hero-main :deep(.page-header-title) {
+  font-size: 22px;
+}
+
+.hero-main :deep(.page-header-subtitle) {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 13px;
+}
+
+.hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hero-hint {
+  font-size: 12.5px;
+  color: var(--mm-text-muted);
+}
+
+.hero-progress {
+  width: 280px;
+  flex: none;
+  align-self: center;
+  padding: 14px 16px;
+  border-left: 1px solid var(--mm-border);
+}
+
+.progress-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
   gap: 8px;
+  margin-bottom: 8px;
+}
+
+.progress-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mm-text);
+}
+
+.progress-value {
+  font-size: 13px;
+  color: var(--mm-text-secondary);
+}
+
+.progress-track {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--mm-surface-subtle);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--mm-primary);
+  border-radius: 4px;
+  transition: width var(--mm-duration-base) var(--mm-ease-standard);
+}
+
+.progress-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--mm-text-muted);
+}
+
+.course-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 292px;
+  gap: 24px;
   align-items: start;
 }
 
-.advice-card {
-  border: 1px solid var(--mm-border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  background: #fcfcfd;
+.chapter-area {
+  min-width: 0;
+}
+
+.chapter-toolbar {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
 }
 
-.advice-card.primary {
-  border-color: #bfdbfe;
-  background: #f5f9ff;
-}
-
-.advice-label {
+.chapter-sub {
+  margin: 4px 0 0;
   font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.5px;
-  color: var(--mm-primary);
 }
 
-.advice-title {
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.advice-reason {
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.advice-card .el-button {
-  align-self: flex-start;
-}
-
-.advice-item {
+.chapter-filters {
   display: flex;
-  align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 13px;
-  padding: 6px 0;
-  border-bottom: 1px dashed var(--mm-border);
-  cursor: pointer;
 }
 
-.advice-item:last-child {
+.chapter-list {
+  display: flex;
+  flex-direction: column;
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+  overflow: hidden;
+}
+
+.chapter-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 76px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--mm-border);
+  background: var(--mm-surface);
+}
+
+.chapter-row:last-child {
   border-bottom: none;
 }
 
-.advice-item.static {
-  cursor: default;
+.chapter-row:hover {
+  background: var(--mm-hover-bg);
 }
 
-.advice-item-title {
-  font-weight: 500;
-}
-
-.chapter-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 10px;
-}
-
-.chapter-card {
-  border: 1px solid var(--mm-border);
-  border-left-width: 4px;
-  border-radius: 10px;
-  padding: 10px 12px;
-  background: #fff;
-  cursor: pointer;
-  transition: 0.15s;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.chapter-card:hover {
-  border-color: var(--mm-primary);
-  box-shadow: 0 6px 18px rgba(31, 111, 235, 0.08);
-}
-
-.chapter-card.state-completed {
-  border-left-color: #16a34a;
-}
-
-.chapter-card.state-in_progress {
-  border-left-color: #d97706;
-}
-
-.chapter-card.state-not_started {
-  border-left-color: #cbd5e1;
-}
-
-.chapter-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+.chapter-row.current {
+  background: var(--mm-primary-soft);
+  box-shadow: inset 3px 0 0 var(--mm-primary);
 }
 
 .chapter-no {
-  font-size: 12px;
-  color: var(--mm-muted);
+  flex: none;
+  width: 40px;
+  color: var(--mm-text-muted);
+  font-family: var(--mm-font-mono);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.chapter-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.chapter-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .chapter-title {
-  margin: 0;
-  font-size: 15px;
-  line-height: 1.45;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--mm-text);
+  text-align: left;
+  cursor: pointer;
 }
 
-.chapter-card-foot {
-  margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px dashed var(--mm-border);
+.chapter-title:hover {
+  color: var(--mm-primary);
+  text-decoration: underline;
+}
+
+.chapter-group {
+  font-size: 11.5px;
+  color: var(--mm-text-muted);
+}
+
+.chapter-meta {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 5px;
 }
 
-.chapter-go {
+.current-hint {
+  font-size: 12px;
+  color: var(--mm-primary);
+  font-weight: 600;
+}
+
+.course-aside {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.aside-block {
+  padding: 14px 16px;
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+}
+
+.aside-block h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.suggest-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mm-text);
+}
+
+.suggest-reason {
+  margin: 4px 0 10px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--mm-text-secondary);
+}
+
+.aside-muted {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--mm-text-muted);
+}
+
+.aside-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.aside-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  color: var(--mm-text);
+  line-height: 1.5;
+}
+
+.aside-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  color: var(--mm-text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.aside-link:hover {
   color: var(--mm-primary);
 }
 
-@media (max-width: 900px) {
-  .course-head {
+.aside-course {
+  font-size: 11.5px;
+  color: var(--mm-text-muted);
+}
+
+.course-skeleton {
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+  padding: 20px;
+}
+
+@media (max-width: 1080px) {
+  .course-body {
     grid-template-columns: 1fr;
   }
+  .course-aside {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+}
 
-  .head-entries {
-    grid-template-columns: 1fr;
+@media (max-width: 760px) {
+  .course-hero {
+    flex-direction: column;
+    max-height: none;
+    padding: 16px;
+  }
+  .hero-progress {
+    width: 100%;
+    border-left: none;
+    border-top: 1px solid var(--mm-border);
+    padding: 12px 0 0;
+  }
+  .chapter-row {
+    flex-wrap: wrap;
+    padding: 12px;
+  }
+  .chapter-row > .el-button {
+    margin-left: 54px;
   }
 }
 </style>

@@ -79,7 +79,7 @@ watch(
 <style scoped>
 .summary {
   border-left: 4px solid var(--mm-primary);
-  background: linear-gradient(90deg, #f0f6ff 0%, #fafcff 100%);
+  background: var(--mm-surface-subtle);
   border-radius: 0 8px 8px 0;
   padding: 12px 14px;
   margin-bottom: 14px;
@@ -105,7 +105,7 @@ watch(
 .section-index {
   font-family: 'JetBrains Mono', monospace;
   font-size: 11px;
-  color: #fff;
+  color: var(--mm-surface);
   background: var(--mm-primary);
   border-radius: 4px;
   padding: 1px 6px;

@@ -1,15 +1,15 @@
 <script setup lang="ts">
-/**
- * 练习测评：选测验 → 作答 → 提交批改 → 查看掌握度与薄弱点。
- *
- * 学生看不到答案（后端不下发），提交后才拿到逐题解析。
- */
+/** 自主练习测评：选择测验 → 作答 → 提交批改 → 查看解析与掌握度变化。 */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as mech from '@/api/mechmind'
 import { useCourseStore } from '@/stores/course'
 import QuizQuestionInput from '@/components/QuizQuestionInput.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import ErrorState from '@/components/ui/ErrorState.vue'
+import StatusBadge from '@/components/ui/StatusBadge.vue'
 import type { MasteryRow, QuizItemView, Resource } from '@/api/types'
 
 const route = useRoute()
@@ -17,21 +17,11 @@ const router = useRouter()
 const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
 
-function backToCourse(): void {
-  router.push({ name: 'course-detail', params: { courseUuid: courseUuid.value } })
-}
-
-/**
- * 章节筛选：从章节学习页带 `?kp_id=` 进来时，只列出本章的测验，
- * 不混入其他课程/章节的题目（后端按 kp_id 精确过滤）。
- */
 const kpFilter = computed<number | null>(() => {
   const raw = route.query.kp_id
   const value = Number(raw)
   return raw !== undefined && Number.isFinite(value) && value > 0 ? value : null
 })
-
-/** 章节筛选时的标题提示（课程名 + 章节名从课程详情里取，不发额外请求）。 */
 const kpFilterTitle = computed(() => {
   if (kpFilter.value === null) return ''
   const point = store.current?.knowledge_points.find((row) => row.id === kpFilter.value)
@@ -45,7 +35,8 @@ const items = ref<QuizItemView[]>([])
 const answers = reactive<Record<number, string>>({})
 const loading = ref(false)
 const submitting = ref(false)
-
+const quizLoading = ref(false)
+const loadError = ref('')
 const attempts = ref<Array<Record<string, any>>>([])
 const attemptDialog = ref(false)
 const attemptDetail = ref<Record<string, any> | null>(null)
@@ -56,7 +47,7 @@ const result = ref<{
   total: number
   correct: number
   details: Array<Record<string, any>>
-  mastery: Array<{ kp_id: number; before: number; after: number; attempts: number }>
+  mastery: Array<{ kp_id: number; before: number; after: number; attempts: number; kp_title?: string }>
   weak_knowledge_points: Array<{ kp_id: number; title: string }>
   degraded: boolean
 } | null>(null)
@@ -66,13 +57,11 @@ onMounted(async () => {
   await refresh()
 })
 
-const loadError = ref('')
-
 async function refresh(): Promise<void> {
   loading.value = true
   loadError.value = ''
   try {
-    const [list, rows] = await Promise.all([
+    const [list, rows, history] = await Promise.all([
       mech.listResources({
         course_uuid: courseUuid.value,
         resource_type: 'quiz',
@@ -80,39 +69,58 @@ async function refresh(): Promise<void> {
         kp_id: kpFilter.value ?? undefined,
       }),
       mech.getMastery(courseUuid.value),
+      mech.listAttempts(courseUuid.value).catch(() => []),
     ])
-    // 学生只能取到 approved；教师能看到 draft，但只有 approved 适合作答
     quizzes.value = list.filter((row) => row.status === 'approved')
     mastery.value = rows
-    attempts.value = await mech.listAttempts(courseUuid.value)
-    // 从章节学习页带 kp_id 进来：直接打开本章第一份测验，省一步点击。
-    // 自动开测失败只退化为“不自动打开”，不把整个测验列表拖进 catch。
+    attempts.value = history
     if (kpFilter.value !== null && quizzes.value.length && !selected.value) {
-      try {
-        await choose(quizzes.value[0])
-      } catch {
+      await choose(quizzes.value[0]).catch(() => {
         selected.value = null
-      }
+      })
     }
   } catch (error) {
-    loadError.value = error instanceof Error ? error.message : '加载失败'
+    loadError.value = (error as Error).message || '练习内容暂时无法加载。'
   } finally {
     loading.value = false
   }
 }
 
 async function choose(quiz: Resource): Promise<void> {
+  quizLoading.value = true
   selected.value = quiz
   result.value = null
-  Object.keys(answers).forEach((key) => delete answers[Number(key)])
-  items.value = await mech.quizItems(quiz.id)
+  for (const key of Object.keys(answers)) delete answers[Number(key)]
+  try {
+    items.value = await mech.quizItems(quiz.id)
+  } catch (error) {
+    items.value = []
+    ElMessage.error((error as Error).message || '题目加载失败，请稍后重试。')
+    throw error
+  } finally {
+    quizLoading.value = false
+  }
+}
+
+const answeredCount = computed(
+  () => items.value.filter((item) => Boolean((answers[item.id] ?? '').trim())).length,
+)
+
+function scrollToQuestion(id: number): void {
+  const el = document.getElementById(`assess-q-${id}`)
+  el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 async function submit(): Promise<void> {
   if (!selected.value) return
+  if (!items.value.length) {
+    ElMessage.warning('当前测验还没有题目。')
+    return
+  }
   const missing = items.value.filter((item) => !(answers[item.id] ?? '').trim())
   if (missing.length) {
-    ElMessage.warning(`还有 ${missing.length} 题未作答`)
+    ElMessage.warning(`还有 ${missing.length} 题未作答，已定位到第一道未答题。`)
+    scrollToQuestion(missing[0].id)
     return
   }
   submitting.value = true
@@ -126,13 +134,16 @@ async function submit(): Promise<void> {
       resource_id: selected.value.id,
       answers: payload,
     })
-    ElMessage.success('已批改')
     await refresh()
   } catch {
-    // 422/403 的具体原因已由 http 拦截器统一提示，这里只结束 loading。
+    // 具体原因已由 http 拦截器提示；保留作答
   } finally {
     submitting.value = false
   }
+}
+
+function detailFor(itemId: number): Record<string, any> | undefined {
+  return result.value?.details.find((row) => row.quiz_item_id === itemId)
 }
 
 async function openAttempt(row: Record<string, any>): Promise<void> {
@@ -140,205 +151,271 @@ async function openAttempt(row: Record<string, any>): Promise<void> {
   attemptDialog.value = true
 }
 
-function detailFor(itemId: number): Record<string, any> | undefined {
-  return result.value?.details.find((row) => row.quiz_item_id === itemId)
-}
-
-/** 取消章节筛选：路由变化会重建本页并重新加载，不在这里重复 refresh。 */
 function clearKpFilter(): void {
   selected.value = null
-  void router.replace({ name: 'assess', params: { courseUuid: courseUuid.value } })
+  void router.replace({ name: 'learn-practice', params: { courseUuid: courseUuid.value } })
+}
+
+function goBack(): void {
+  void router.push({ name: 'learn-course', params: { courseUuid: courseUuid.value } })
+}
+
+function pct(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—'
+  return `${Math.round(Number(value) * 100)}%`
+}
+
+function formatAttemptDate(value: unknown): string {
+  if (!value) return '时间未知'
+  const date = new Date(String(value))
+  if (Number.isNaN(date.getTime())) return String(value)
+  return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 const scoreText = computed(() => {
   if (!result.value) return ''
-  const total = result.value.total || 1
-  return `${result.value.correct} / ${total}`
+  return `${result.value.correct} / ${result.value.total}`
 })
+
+const weakCount = computed(() => mastery.value.filter((row) => row.weak).length)
 </script>
 
 <template>
-  <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
-        <h2>练习测评</h2>
-        <span class="mm-muted sub-inline">提交后自动批改，并根据答题情况更新知识点掌握度</span>
-        <el-button text size="small" class="back-link" @click="backToCourse">← 返回课程</el-button>
-      </div>
+  <div class="mm-page assess-page">
+    <PageHeader
+      eyebrow="练习测评"
+      title="自由练习"
+      subtitle="提交后自动批改并更新知识点掌握度；作答结果与教师最终成绩分开保存。"
+    >
+      <template #actions>
+        <el-button @click="goBack">← 返回课程</el-button>
+      </template>
+    </PageHeader>
+
+    <div v-if="kpFilter !== null && store.current?.course.name" class="kp-banner" role="status">
+      <span>当前只显示《{{ store.current?.course.name }}》「{{ kpFilterTitle }}」的测验。</span>
+      <el-button link type="primary" size="small" @click="clearKpFilter">查看本课程全部测验</el-button>
     </div>
 
-    <el-alert
-      v-if="kpFilter !== null && store.current?.course.name"
-      class="kp-filter"
-      type="info"
-      :closable="false"
-      show-icon
+    <ErrorState v-if="loadError && !quizzes.length" title="练习内容暂时无法加载" :message="loadError" @retry="refresh" />
+
+    <div v-else-if="loading && !quizzes.length" class="assess-skeleton">
+      <el-skeleton :rows="6" animated />
+    </div>
+
+    <EmptyState
+      v-else-if="!quizzes.length"
+      title="当前没有可作答的测验"
+      description="老师发布测验后会出现在这里；你也可以先回到章节学习或资源页。"
+      tone="empty"
     >
-      <template #title>
-        <span>
-          正在练习《{{ store.current?.course.name ?? '' }}》的「{{ kpFilterTitle }}」，只显示本章测验
-        </span>
-      </template>
-      <el-button size="small" text @click="clearKpFilter">查看本课程全部测验</el-button>
-    </el-alert>
+      <el-button type="primary" @click="goBack">返回课程学习</el-button>
+    </EmptyState>
 
-    <div class="layout">
-      <div class="left">
-        <el-card shadow="never" class="block">
-          <template #header><span>可用测验</span></template>
-          <el-skeleton v-if="loading" :rows="3" animated />
-          <el-alert
-            v-else-if="loadError"
-            type="error"
-            show-icon
-            :closable="false"
-            title="加载失败"
-            :description="loadError"
-          />
-          <div v-else-if="!quizzes.length" class="mm-muted empty">
-            还没有可作答的测验，请稍后再来看看。
-          </div>
-          <div
-            v-for="quiz in quizzes"
-            :key="quiz.id"
-            class="quiz-item"
-            :class="{ active: selected?.id === quiz.id }"
-            @click="choose(quiz)"
+    <div v-else class="assess-layout">
+      <main class="question-main">
+        <section class="quiz-switcher">
+          <label class="switcher-label" for="quiz-select">选择测验</label>
+          <el-select
+            id="quiz-select"
+            :model-value="selected?.id"
+            placeholder="选择一个测验"
+            style="min-width: 260px; flex: 1"
+            @update:model-value="(id: number) => { const q = quizzes.find((row) => row.id === id); if (q) void choose(q) }"
           >
-            <div class="quiz-title">{{ quiz.title }}</div>
-            <div class="mm-muted quiz-meta">
-              {{ (quiz.content?.questions ?? []).length }} 题
-              <span v-if="quiz.degraded">· 基础练习</span>
-            </div>
-          </div>
-        </el-card>
-
-        <el-card shadow="never" class="block">
-          <template #header><span>历史作答</span></template>
-          <el-empty v-if="!attempts.length" description="还没有作答记录" :image-size="60" />
-          <el-table v-else :data="attempts" size="small">
-            <el-table-column prop="id" label="#" width="60" />
-            <el-table-column label="得分" width="90">
-              <template #default="{ row }">{{ (row.score * 100).toFixed(0) }}%</template>
-            </el-table-column>
-            <el-table-column prop="correct" label="答对" width="70" />
-            <el-table-column label="操作" width="80">
-              <template #default="{ row }">
-                <el-button text size="small" @click="openAttempt(row)">详情</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-card>
-
-        <el-card shadow="never" class="block">
-          <template #header><span>掌握度</span></template>
-          <el-empty v-if="!mastery.length" description="还没有测评记录" :image-size="60" />
-          <div v-for="row in mastery" :key="row.kp_id" class="mastery-row">
-            <div class="mastery-head">
-              <span>{{ row.kp_code }} {{ row.kp_title }}</span>
-              <el-tag v-if="row.weak" size="small" type="danger" effect="plain">薄弱</el-tag>
-            </div>
-            <el-progress
-              :percentage="Math.round(row.mastery * 100)"
-              :status="row.mastery >= 0.6 ? 'success' : 'warning'"
-              :stroke-width="8"
+            <el-option
+              v-for="quiz in quizzes"
+              :key="quiz.id"
+              :label="`${quiz.title}（${(quiz.content?.questions ?? []).length} 题）`"
+              :value="quiz.id"
             />
-            <div class="mm-muted mastery-meta">作答 {{ row.attempts }} 次 · 最近 {{ (row.last_score * 100).toFixed(0) }}%</div>
-          </div>
-        </el-card>
-      </div>
+          </el-select>
+          <el-tag v-if="selected?.degraded" size="small" type="warning" effect="plain">基础练习</el-tag>
+        </section>
 
-      <div class="right">
-        <el-empty v-if="!selected" description="从左侧选择一个测验开始" />
-        <template v-else>
-          <el-card shadow="never" class="block">
-            <template #header>
-              <div class="quiz-header">
-                <span>{{ selected.title }}</span>
-                <el-tag v-if="selected.degraded" size="small" type="warning" effect="plain">
-                  基础练习
-                </el-tag>
+        <template v-if="selected">
+          <section class="quiz-sheet" v-loading="quizLoading">
+            <header class="quiz-sheet-head">
+              <div>
+                <h2>{{ selected.title }}</h2>
+                <p class="mm-muted">共 {{ items.length }} 题，已作答 {{ answeredCount }} 题</p>
               </div>
-            </template>
-
-            <template v-for="(item, index) in items" :key="item.id">
-              <QuizQuestionInput
-                :item="item"
-                :index="index"
-                :model-value="answers[item.id] ?? ''"
-                @update:model-value="answers[item.id] = $event"
-              />
-
-              <div v-if="detailFor(item.id)" class="feedback">
-                <el-tag size="small" :type="detailFor(item.id)!.correct ? 'success' : 'danger'" effect="plain">
-                  {{ detailFor(item.id)!.correct ? '正确' : '错误' }} · 得分
-                  {{ (detailFor(item.id)!.score * 100).toFixed(0) }}%
-                </el-tag>
-                <div v-if="detailFor(item.id)!.explanation" class="mm-muted feedback-text">
-                  解析：{{ detailFor(item.id)!.explanation }}
-                </div>
-                <div v-if="detailFor(item.id)!.feedback" class="mm-muted feedback-text">
-                  {{ detailFor(item.id)!.feedback }}
-                </div>
+              <div class="quiz-progress" role="status">
+                作答进度 <b class="mm-num">{{ answeredCount }} / {{ items.length }}</b>
               </div>
-            </template>
+            </header>
 
-            <div class="submit-row">
-              <el-button type="primary" :loading="submitting" @click="submit">提交作答</el-button>
-              <span v-if="result" class="result-summary">
-                得分 {{ scoreText }}（{{ (result.score * 100).toFixed(0) }}%）
-                <el-tag v-if="result.degraded" size="small" type="warning" effect="plain" class="ml8">
-                  部分题目为参考评分
-                </el-tag>
-              </span>
+            <div v-if="!quizLoading && !items.length" class="inline-empty">这份测验还没有题目。</div>
+
+            <div v-else class="question-list">
+              <article
+                v-for="(item, index) in items"
+                :id="`assess-q-${item.id}`"
+                :key="item.id"
+                class="question-block"
+              >
+                <QuizQuestionInput
+                  :item="item"
+                  :index="index"
+                  :model-value="answers[item.id] ?? ''"
+                  @update:model-value="answers[item.id] = $event"
+                />
+                <div v-if="detailFor(item.id)" class="feedback" role="status">
+                  <div class="feedback-head">
+                    <StatusBadge
+                      :label="detailFor(item.id)!.correct ? '正确' : '错误'"
+                      :tone="detailFor(item.id)!.correct ? 'success' : 'danger'"
+                      size="small"
+                    />
+                    <span class="mm-muted">得分 {{ pct(detailFor(item.id)!.score) }}</span>
+                  </div>
+                  <div v-if="detailFor(item.id)!.explanation" class="feedback-text">
+                    解析：{{ detailFor(item.id)!.explanation }}
+                  </div>
+                  <div v-if="detailFor(item.id)!.feedback" class="feedback-text">
+                    {{ detailFor(item.id)!.feedback }}
+                  </div>
+                </div>
+              </article>
             </div>
-          </el-card>
 
-          <el-card v-if="result" shadow="never" class="block">
-            <template #header><span>掌握度变化</span></template>
-            <el-table :data="result.mastery" size="small">
-              <el-table-column prop="kp_title" label="知识点" min-width="160" />
-              <el-table-column label="作答前" width="100">
-                <template #default="{ row }">{{ (row.before * 100).toFixed(0) }}%</template>
-              </el-table-column>
-              <el-table-column label="作答后" width="100">
-                <template #default="{ row }">{{ (row.after * 100).toFixed(0) }}%</template>
-              </el-table-column>
-              <el-table-column prop="attempts" label="累计次数" width="100" />
-            </el-table>
-            <div v-if="result.weak_knowledge_points.length" class="weak">
-              <span class="mm-muted">薄弱知识点：</span>
+            <footer class="submit-bar">
+              <div v-if="result" class="result-summary" role="status">
+                本次得分 <b class="mm-num">{{ scoreText }}</b>（{{ pct(result.score) }}）
+                <StatusBadge v-if="result.degraded" label="部分参考评分" tone="warning" size="small" />
+              </div>
+              <div v-else class="mm-muted submit-hint">
+                {{ answeredCount === items.length && items.length ? '所有题目已作答，可以提交。' : `还有 ${items.length - answeredCount} 题未作答。` }}
+              </div>
+              <el-button type="primary" :loading="submitting" :disabled="!items.length" @click="submit">
+                提交作答
+              </el-button>
+            </footer>
+          </section>
+
+          <section v-if="result" class="result-block">
+            <h3>掌握度变化</h3>
+            <div v-if="!result.mastery.length" class="mm-muted empty-line">本次作答未关联知识点。</div>
+            <div v-else class="mastery-change-list">
+              <div v-for="row in result.mastery" :key="row.kp_id" class="mastery-change-row">
+                <span class="mastery-kp">{{ row.kp_title || `知识点 ${row.kp_id}` }}</span>
+                <span class="mm-num mastery-delta">{{ pct(row.before) }} → <b>{{ pct(row.after) }}</b></span>
+                <span class="mm-muted">累计 {{ row.attempts }} 次</span>
+              </div>
+            </div>
+            <div v-if="result.weak_knowledge_points.length" class="weak-row">
+              <span class="mm-muted">建议复习：</span>
               <el-tag
                 v-for="point in result.weak_knowledge_points"
                 :key="point.kp_id"
                 size="small"
-                type="danger"
+                type="warning"
                 effect="plain"
-                class="mr6"
               >
                 {{ point.title }}
               </el-tag>
             </div>
-          </el-card>
+          </section>
         </template>
-      </div>
+
+        <EmptyState
+          v-else
+          title="从上方选择一个测验开始"
+          description="答案与解析只在提交后显示。"
+          tone="select"
+        />
+      </main>
+
+      <aside class="assess-side">
+        <section class="side-block">
+          <h3>题号导航</h3>
+          <p v-if="!items.length" class="mm-muted side-empty">选择测验后显示题号。</p>
+          <div v-else class="question-nav">
+            <button
+              v-for="(item, index) in items"
+              :key="item.id"
+              type="button"
+              class="nav-num mm-num"
+              :class="{
+                answered: Boolean((answers[item.id] ?? '').trim()),
+                correct: detailFor(item.id)?.correct === true,
+                wrong: detailFor(item.id)?.correct === false,
+              }"
+              :aria-label="`第 ${index + 1} 题${(answers[item.id] ?? '').trim() ? '，已作答' : '，未作答'}`"
+              @click="scrollToQuestion(item.id)"
+            >
+              {{ index + 1 }}
+            </button>
+          </div>
+          <div v-if="items.length" class="nav-legend">
+            <span><i class="dot answered"></i>已作答</span>
+            <span><i class="dot"></i>未作答</span>
+            <span><i class="dot correct"></i>正确</span>
+            <span><i class="dot wrong"></i>错误</span>
+          </div>
+        </section>
+
+        <section class="side-block">
+          <h3>掌握情况</h3>
+          <p v-if="!mastery.length" class="mm-muted side-empty">还没有测评记录，完成练习后显示。</p>
+          <div v-else class="mastery-list">
+            <div v-for="row in mastery" :key="row.kp_id" class="mastery-row">
+              <div class="mastery-head">
+                <span class="mastery-name">{{ row.kp_title }}</span>
+                <StatusBadge
+                  v-if="row.weak"
+                  label="薄弱"
+                  tone="danger"
+                  size="small"
+                />
+              </div>
+              <div class="mini-bar" aria-hidden="true">
+                <span :style="{ width: `${Math.round(row.mastery * 100)}%` }"></span>
+              </div>
+              <div class="mm-muted mastery-meta">
+                掌握度 {{ pct(row.mastery) }} · 作答 {{ row.attempts }} 次
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="side-block">
+          <details>
+            <summary class="side-summary">
+              <span>历史作答</span>
+              <span class="mm-muted">{{ attempts.length }} 条</span>
+            </summary>
+            <p v-if="!attempts.length" class="mm-muted side-empty">还没有作答记录。</p>
+            <div v-else class="history-list">
+              <button
+                v-for="row in attempts"
+                :key="row.id"
+                type="button"
+                class="history-row"
+                @click="openAttempt(row)"
+              >
+                <span>{{ formatAttemptDate(row.submitted_at || row.created_at) }}</span>
+                <span class="mm-num">{{ pct(row.score) }}</span>
+              </button>
+            </div>
+          </details>
+        </section>
+      </aside>
     </div>
 
-    <el-dialog v-model="attemptDialog" title="作答详情" width="720px">
+    <el-dialog v-model="attemptDialog" title="历史作答详情" width="720px">
       <template v-if="attemptDetail">
         <div class="mm-muted detail-summary">
-          得分 {{ (attemptDetail.score * 100).toFixed(0) }}% · 答对 {{ attemptDetail.correct }} 题
+          得分 {{ pct(attemptDetail.score) }} · 答对 {{ attemptDetail.correct }} 题
           <el-tag v-if="attemptDetail.degraded" size="small" type="warning" effect="plain" class="ml8">
             含参考评分
           </el-tag>
         </div>
         <div v-for="row in attemptDetail.details" :key="row.quiz_item_id" class="detail-row">
-          <el-tag size="small" :type="row.correct ? 'success' : 'danger'" effect="plain">
-            {{ row.correct ? '正确' : '错误' }}
-          </el-tag>
+          <StatusBadge :label="row.correct ? '正确' : '错误'" :tone="row.correct ? 'success' : 'danger'" size="small" />
           <span>{{ row.stem || '题目内容' }}</span>
-          <span class="mm-muted">得分 {{ (row.score * 100).toFixed(0) }}%</span>
-          <div class="mm-muted detail-text">{{ row.feedback }}</div>
+          <span class="mm-muted">得分 {{ pct(row.score) }}</span>
+          <div v-if="row.feedback" class="mm-muted detail-text">{{ row.feedback }}</div>
           <div v-if="row.explanation" class="mm-muted detail-text">解析：{{ row.explanation }}</div>
         </div>
       </template>
@@ -347,149 +424,401 @@ const scoreText = computed(() => {
 </template>
 
 <style scoped>
-.title-row {
+.kp-banner {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-}
-
-.sub-inline {
-  font-size: 12.5px;
-}
-
-.back-link {
-  margin-left: 2px;
-}
-
-.layout {
-  display: grid;
-  grid-template-columns: 320px 1fr;
-  gap: 16px;
-  align-items: start;
-}
-
-.block {
-  margin-bottom: 16px;
-  border-radius: var(--mm-radius);
-}
-
-.empty {
+  padding: 9px 12px;
+  margin-bottom: 14px;
+  border: 1px solid var(--mm-info-border);
+  background: var(--mm-info-bg);
+  color: var(--mm-info);
+  border-radius: 6px;
   font-size: 13px;
 }
 
-.quiz-item {
+.assess-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 20px;
+  align-items: start;
+}
+
+.question-main {
+  min-width: 0;
+}
+
+.quiz-switcher {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  background: var(--mm-surface);
   border: 1px solid var(--mm-border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  margin-bottom: 8px;
-  cursor: pointer;
-  transition: 0.15s;
+  border-radius: var(--mm-radius-panel);
 }
 
-.quiz-item:hover,
-.quiz-item.active {
-  border-color: var(--mm-primary);
-  background: #f7faff;
+.switcher-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mm-text-secondary);
 }
 
-.quiz-title {
+.quiz-sheet,
+.result-block {
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+  margin-bottom: 16px;
+}
+
+.quiz-sheet-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--mm-border);
+}
+
+.quiz-sheet-head h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.quiz-sheet-head p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.quiz-progress {
+  font-size: 12.5px;
+  color: var(--mm-text-secondary);
+  white-space: nowrap;
+}
+
+.question-list {
+  padding: 4px 18px;
+}
+
+.question-block {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  scroll-margin-top: 16px;
+}
+
+.question-block:last-child {
+  border-bottom: none;
+}
+
+.feedback {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  background: var(--mm-surface-subtle);
+  border: 1px solid var(--mm-border);
+  font-size: 12.5px;
+}
+
+.feedback-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.feedback-text {
+  margin-top: 4px;
+  color: var(--mm-text-secondary);
+  line-height: 1.6;
+}
+
+.submit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-top: 1px solid var(--mm-border);
+}
+
+.submit-hint,
+.result-summary {
+  font-size: 13px;
+  color: var(--mm-text-secondary);
+}
+
+.result-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.result-block {
+  padding: 14px 18px;
+}
+
+.result-block h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.mastery-change-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mastery-change-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.mastery-kp {
+  flex: 1;
+  min-width: 160px;
   font-weight: 500;
 }
 
-.quiz-meta {
-  font-size: 12px;
-  margin-top: 2px;
+.mastery-delta {
+  color: var(--mm-text-secondary);
 }
 
-.mastery-row {
-  margin-bottom: 12px;
+.weak-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  font-size: 12.5px;
+}
+
+.assess-side {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  position: sticky;
+  top: 0;
+}
+
+.side-block {
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+  padding: 14px 16px;
+}
+
+.side-block h3 {
+  margin: 0 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.side-empty {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.question-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nav-num {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--mm-control-border);
+  border-radius: 6px;
+  background: var(--mm-surface);
+  color: var(--mm-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.nav-num:hover {
+  border-color: var(--mm-primary);
+  color: var(--mm-primary);
+}
+
+.nav-num.answered {
+  background: var(--mm-primary-soft);
+  border-color: var(--mm-selected-border);
+  color: var(--mm-primary-active);
+}
+
+.nav-num.correct {
+  background: var(--mm-success-bg);
+  border-color: var(--mm-success-border);
+  color: var(--mm-success);
+}
+
+.nav-num.wrong {
+  background: var(--mm-danger-bg);
+  border-color: var(--mm-danger-border);
+  color: var(--mm-danger);
+}
+
+.nav-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: var(--mm-text-muted);
+}
+
+.nav-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  border: 1px solid var(--mm-control-border);
+  background: var(--mm-surface);
+}
+
+.dot.answered {
+  background: var(--mm-primary-soft);
+  border-color: var(--mm-primary);
+}
+.dot.correct {
+  background: var(--mm-success);
+  border-color: var(--mm-success);
+}
+.dot.wrong {
+  background: var(--mm-danger);
+  border-color: var(--mm-danger);
+}
+
+.mastery-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .mastery-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
+}
+
+.mastery-name {
   font-size: 13px;
-  margin-bottom: 4px;
+  font-weight: 500;
+  color: var(--mm-text);
+}
+
+.mini-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--mm-surface-subtle);
+  overflow: hidden;
+  margin: 5px 0 4px;
+}
+
+.mini-bar span {
+  display: block;
+  height: 100%;
+  background: var(--mm-primary);
+  border-radius: 3px;
 }
 
 .mastery-meta {
-  font-size: 11px;
-  margin-top: 2px;
+  font-size: 11.5px;
 }
 
-.kp-filter {
-  margin-bottom: 16px;
-}
-
-.quiz-header {
+.side-summary {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.history-row {
+  display: flex;
+  justify-content: space-between;
   gap: 8px;
-}
-
-.feedback {
-  margin-top: 8px;
-  padding-left: 20px;
-  padding-bottom: 12px;
+  border: none;
   border-bottom: 1px dashed var(--mm-border);
+  background: transparent;
+  padding: 6px 2px;
+  font-size: 12.5px;
+  color: var(--mm-text-secondary);
+  cursor: pointer;
 }
 
-.feedback-text {
-  font-size: 12px;
-  margin-top: 4px;
+.history-row:hover {
+  color: var(--mm-primary);
 }
 
-.submit-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding-top: 14px;
+.empty-line {
+  font-size: 12.5px;
 }
 
-.result-summary {
+.inline-empty {
+  padding: 24px 18px;
+  color: var(--mm-text-muted);
   font-size: 13px;
 }
 
-.ml8 {
-  margin-left: 8px;
+.assess-skeleton {
+  padding: 20px;
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
 }
 
 .detail-summary {
-  font-size: 13px;
   margin-bottom: 10px;
+  font-size: 13px;
 }
 
 .detail-row {
   display: flex;
-  gap: 10px;
-  align-items: baseline;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 4px;
   padding: 8px 0;
   border-bottom: 1px dashed var(--mm-border);
+  font-size: 13px;
 }
 
 .detail-text {
-  flex-basis: 100%;
-  font-size: 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
 }
 
-.weak {
-  margin-top: 10px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.mr6 {
-  margin-right: 6px;
-}
-
-@media (max-width: 1000px) {
-  .layout {
+@media (max-width: 980px) {
+  .assess-layout {
     grid-template-columns: 1fr;
+  }
+  .assess-side {
+    position: static;
   }
 }
 </style>

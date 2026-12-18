@@ -103,18 +103,18 @@ function noteFor(name: string): string {
   border-radius: 6px;
   font-size: 12.5px;
   cursor: pointer;
-  background: #fff;
+  background: var(--mm-surface);
 }
 
 .node-check.checked {
   border-color: var(--mm-primary);
-  background: #eff6ff;
+  background: var(--mm-primary-soft);
   color: var(--mm-primary);
 }
 
 .node-name {
   font-size: 11px;
-  color: var(--mm-muted, #64748b);
+  color: var(--mm-muted, var(--mm-text-muted));
 }
 
 .node-notes {

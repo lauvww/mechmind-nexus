@@ -7,6 +7,8 @@ import { onMounted, ref } from 'vue'
 import * as mech from '@/api/mechmind'
 import { useAuthStore } from '@/stores/auth'
 import TracePanel from '@/components/TracePanel.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import CitationList from '@/components/CitationList.vue'
 import type { AgentRun, Citation, TraceEvent } from '@/api/types'
 import { formatDateTime } from '@/utils/format'
@@ -98,12 +100,11 @@ function statusType(value: string): string {
 
 <template>
   <div class="mm-page">
-    <div class="mm-page-title">
-      <div>
-        <h2>运行记录</h2>
-        <div class="mm-muted sub">查看系统各功能的运行情况</div>
-      </div>
-    </div>
+    <PageHeader
+      eyebrow="系统管理"
+      title="运行记录"
+      subtitle="查看学习助手、资源生成、学习路径等功能的真实执行轨迹、引文与错误原因。"
+    />
 
     <el-card shadow="never" class="block">
       <template #header>
@@ -126,7 +127,7 @@ function statusType(value: string): string {
         </div>
       </template>
 
-      <el-table v-loading="loading" :data="runs" size="small">
+      <el-table v-loading="loading" :data="runs" size="small" empty-text=" ">
         <el-table-column prop="id" label="#" width="70" />
         <el-table-column label="用户" width="140" show-overflow-tooltip>
           <template #default="{ row }">
@@ -170,8 +171,15 @@ function statusType(value: string): string {
             <el-button text size="small" @click="open(row)">详情</el-button>
           </template>
         </el-table-column>
+        <template #empty>
+          <EmptyState
+            v-if="!loading"
+            title="尚无运行记录"
+            description="运行学习助手或生成学习资源后，这里会出现真实执行记录。"
+            tone="empty"
+          />
+        </template>
       </el-table>
-      <el-empty v-if="!loading && !runs.length" description="还没有运行记录" :image-size="70" />
       <div v-if="runs.length && loaded === PAGE_SIZE" class="more">
         <el-button :loading="loading" @click="loadMore">加载更多</el-button>
       </div>
@@ -253,7 +261,7 @@ h4 {
 }
 
 .json {
-  background: #fafbfc;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 6px;
   padding: 10px;

@@ -225,8 +225,8 @@ function choose(asset: Asset3D): void {
   width: 44px;
   height: 44px;
   border-radius: 6px;
-  background: linear-gradient(135deg, #eef4ff, #e7ecf7);
-  color: #4b6cb7;
+  background: var(--mm-surface-subtle);
+  color: var(--mm-text-muted);
   display: flex;
   align-items: center;
   justify-content: center;

@@ -97,7 +97,7 @@ function sceneType(index: number): string {
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   padding: 12px 14px;
-  background: #fff;
+  background: var(--mm-surface);
 }
 
 .scene-title {
@@ -122,8 +122,8 @@ function sceneType(index: number): string {
 }
 
 .narration {
-  border-left: 3px solid #a5b4fc;
-  background: #f8faff;
+  border-left: 3px solid var(--mm-info-border);
+  background: var(--mm-info-bg);
   border-radius: 0 6px 6px 0;
   padding: 8px 10px;
 }
@@ -131,6 +131,6 @@ function sceneType(index: number): string {
 .narration-text {
   font-size: 13px;
   line-height: 1.7;
-  color: #374151;
+  color: var(--mm-text-secondary);
 }
 </style>

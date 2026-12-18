@@ -3,12 +3,17 @@
  * 学生「我的任务」中心：只展示自己实际加入教学班的任务。
  * 三类任务分别进入章节学习 / 测验作答 / 工程作业提交页面。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 import { ElMessage } from 'element-plus'
 import * as api from '@/api/teaching'
 import * as mech from '@/api/mechmind'
 import QuizQuestionInput from '@/components/QuizQuestionInput.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import ErrorState from '@/components/ui/ErrorState.vue'
+import StatusBadge from '@/components/ui/StatusBadge.vue'
 import { formatDateTime } from '@/utils/format'
 import {
   QUESTION_TYPE_LABELS,
@@ -21,7 +26,15 @@ import {
 } from '@/utils/teaching'
 import type { StudentTask, Submission } from '@/api/teaching'
 
+const auth = useAuthStore()
+const route = useRoute()
 const router = useRouter()
+const isStudent = computed(() => auth.user?.role === 'student')
+const taskId = computed<number | null>(() => {
+  if (route.name !== 'learn-task-detail') return null
+  const id = Number(route.params.taskId)
+  return Number.isInteger(id) && id > 0 ? id : null
+})
 
 const activeStatus = ref('all')
 const tasks = ref<StudentTask[]>([])
@@ -53,7 +66,16 @@ const STATUS_TABS = [
   { label: '已完成', value: 'completed' },
 ]
 
-onMounted(loadTasks)
+const detailError = ref('')
+
+onMounted(loadInitial)
+watch(taskId, () => void loadInitial())
+
+async function loadInitial(): Promise<void> {
+  if (!isStudent.value) return
+  if (taskId.value) await loadTask(taskId.value)
+  else await loadTasks()
+}
 
 async function loadTasks(): Promise<void> {
   loading.value = true
@@ -91,16 +113,20 @@ async function submitJoin(): Promise<void> {
   }
 }
 
-async function openTask(task: StudentTask): Promise<void> {
-  detailVisible.value = true
+function openTask(task: StudentTask): void {
+  void router.push({ name: 'learn-task-detail', params: { taskId: String(task.id) } })
+}
+
+async function loadTask(id: number): Promise<void> {
   detailLoading.value = true
+  detailError.value = ''
   detailTask.value = null
   quizResult.value = null
   assignmentText.value = ''
   attachmentRefs.value = []
   Object.keys(quizAnswers).forEach((key) => delete quizAnswers[Number(key)])
   try {
-    const detail = await api.getMyTask(task.id)
+    const detail = await api.getMyTask(id)
     detailTask.value = detail
     // 进入任务时开始任务（未到开始时间/已截止由后端拒绝，不打断查看）
     if (detail.student_status === 'pending' && detail.status === 'published') {
@@ -113,14 +139,23 @@ async function openTask(task: StudentTask): Promise<void> {
           submissions: detail.submissions,
           rubric_json: detail.rubric_json,
         }
-        await loadTasksQuiet()
       } catch {
         // 未到开始时间或已截止：保持只读查看
       }
     }
+  } catch (error) {
+    detailError.value = (error as Error).message || '任务详情暂时无法加载。'
   } finally {
     detailLoading.value = false
   }
+}
+
+function backToList(): void {
+  void router.push({ name: 'learn-tasks' })
+}
+
+function reloadCurrent(): void {
+  if (taskId.value) void loadTask(taskId.value)
 }
 
 async function loadTasksQuiet(): Promise<void> {
@@ -151,23 +186,20 @@ async function refreshDetail(taskId: number): Promise<void> {
 function enterExperiment(): void {
   const task = detailTask.value
   if (!task || task.task_type !== 'experiment' || !task.experiment_id) return
-  const id = task.experiment_id
-  detailVisible.value = false
   router.push({
-    name: 'tc-experiment-run',
-    params: { experimentId: String(id) },
+    name: 'studio-experiment-run',
+    params: { experimentId: String(task.experiment_id) },
     query: { taskId: String(task.id), from: 'task' },
   })
 }
 
 function goChapter(): void {
   if (!detailTask.value?.knowledge_point_id || !detailTask.value.course_uuid) return
-  detailVisible.value = false
   router.push({
-    name: 'chapter-learn',
+    name: 'learn-chapter',
     params: {
       courseUuid: detailTask.value.course_uuid,
-      knowledgePointId: detailTask.value.knowledge_point_id,
+      kpId: String(detailTask.value.knowledge_point_id),
     },
   })
 }
@@ -190,7 +222,8 @@ async function submitQuiz(): Promise<void> {
   if (!task || !task.questions?.length) return
   const missing = task.questions.filter((item) => !(quizAnswers[item.quiz_item_id] ?? '').trim())
   if (missing.length) {
-    ElMessage.warning(`还有 ${missing.length} 题未作答`)
+    ElMessage.warning(`还有 ${missing.length} 题未作答，已定位到第一道未答题。`)
+    document.getElementById(`task-q-${missing[0].quiz_item_id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
     return
   }
   actionLoading.value = true
@@ -310,27 +343,49 @@ const assignmentUnavailableReason = computed(() => {
 </script>
 
 <template>
+  <div v-if="!isStudent" class="mm-page">
+    <PageHeader
+      eyebrow="学习"
+      title="我的任务"
+      subtitle="教学任务按学生账号显示当前加入教学班的任务。"
+    />
+    <EmptyState
+      title="当前账号不是学生"
+      description="教师与管理员请在「教学工作台」查看和管理教学班任务。"
+      tone="select"
+    >
+      <el-button type="primary" @click="router.push({ name: auth.isTeacher ? 'teach' : 'learn-courses' })">
+        {{ auth.isTeacher ? '前往教学工作台' : '前往课程目录' }}
+      </el-button>
+    </EmptyState>
+  </div>
+  <template v-else-if="!taskId">
   <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
-        <h2>我的任务</h2>
-        <span class="mm-muted sub-inline">来自你已加入教学班的章节学习、练习测评与工程作业</span>
-      </div>
-      <el-button type="primary" plain @click="openJoin">使用邀请码加入教学班</el-button>
-    </div>
+    <PageHeader
+      eyebrow="学习"
+      title="我的任务"
+      subtitle="来自你已加入教学班的章节学习、测验、工程作业与虚拟实验；只显示当前账号的任务。"
+    >
+      <template #actions>
+        <el-button type="primary" plain @click="openJoin">使用邀请码加入教学班</el-button>
+      </template>
+    </PageHeader>
 
-    <el-card shadow="never" class="tabs-card">
+    <div class="tabs-card panel-section">
       <el-radio-group v-model="activeStatus" @change="loadTasks">
         <el-radio-button v-for="tab in STATUS_TABS" :key="tab.value" :value="tab.value">
           {{ tab.label }}
         </el-radio-button>
       </el-radio-group>
-    </el-card>
+      <span class="task-count">{{ tasks.length }} 项</span>
+    </div>
 
     <div v-loading="loading">
-      <el-empty
+      <EmptyState
         v-if="!tasks.length && !loading"
-        description="当前分类下没有教学任务；可通过邀请码加入教学班"
+        title="当前分类下没有教学任务"
+        description="可通过邀请码加入教学班；加入后老师发布的任务会显示在这里。"
+        tone="empty"
       />
       <div v-else class="task-grid">
         <div v-for="task in tasks" :key="task.id" class="task-card" @click="openTask(task)">
@@ -376,15 +431,30 @@ const assignmentUnavailableReason = computed(() => {
         <el-button type="primary" :loading="joining" @click="submitJoin">加入</el-button>
       </template>
     </el-dialog>
+  </div>
+  </template>
 
-    <!-- 任务详情 -->
-    <el-dialog
-      v-model="detailVisible"
+  <div v-else class="mm-page task-detail-page">
+    <PageHeader
+      eyebrow="任务详情"
       :title="detailTask?.title ?? '任务详情'"
-      width="780px"
-      top="6vh"
+      :subtitle="detailTask ? `${detailTask.course_name} · ${detailTask.offering_name} · ${detailTask.teacher_names.join('、') || '任课教师'}` : '正在读取任务信息'"
     >
-      <div v-loading="detailLoading" class="detail-body">
+      <template #actions>
+        <el-button @click="backToList">← 返回我的任务</el-button>
+        <el-button @click="reloadCurrent">刷新</el-button>
+      </template>
+    </PageHeader>
+
+    <ErrorState
+      v-if="detailError && !detailTask"
+      title="任务详情暂时无法加载"
+      :message="detailError"
+      @retry="reloadCurrent"
+    />
+
+    <div v-loading="detailLoading" class="detail-body">
+
         <template v-if="detailTask">
           <div class="detail-tags">
             <el-tag size="small" effect="plain">{{ taskTypeLabel(detailTask.task_type) }}</el-tag>
@@ -440,19 +510,24 @@ const assignmentUnavailableReason = computed(() => {
             <template v-if="canAttemptQuiz">
               <div v-if="detailTask.questions?.length">
                 <div class="sub-title">作答（共 {{ detailTask.questions.length }} 题）</div>
-                <QuizQuestionInput
+                <div
                   v-for="(item, index) in detailTask.questions"
+                  :id="`task-q-${item.quiz_item_id}`"
                   :key="item.quiz_item_id"
-                  :item="{
-                    id: item.quiz_item_id,
-                    question_type: item.question_type ?? 'single_choice',
-                    stem: item.stem ?? '',
-                    options: item.options ?? [],
-                  }"
-                  :index="index"
-                  :model-value="quizAnswers[item.quiz_item_id] ?? ''"
-                  @update:model-value="quizAnswers[item.quiz_item_id] = $event"
-                />
+                  class="task-question"
+                >
+                  <QuizQuestionInput
+                    :item="{
+                      id: item.quiz_item_id,
+                      question_type: item.question_type ?? 'single_choice',
+                      stem: item.stem ?? '',
+                      options: item.options ?? [],
+                    }"
+                    :index="index"
+                    :model-value="quizAnswers[item.quiz_item_id] ?? ''"
+                    @update:model-value="quizAnswers[item.quiz_item_id] = $event"
+                  />
+                </div>
                 <div class="action-row">
                   <el-button type="primary" :loading="actionLoading" @click="submitQuiz">提交测验</el-button>
                   <span class="mm-muted small">
@@ -512,7 +587,7 @@ const assignmentUnavailableReason = computed(() => {
                   </div>
                 </template>
               </div>
-              <el-button text type="primary" size="small" @click="router.push({ name: 'wrong-questions' })">
+              <el-button text type="primary" size="small" @click="router.push({ name: 'learn-mistakes' })">
                 查看错题本 →
               </el-button>
             </template>
@@ -527,7 +602,7 @@ const assignmentUnavailableReason = computed(() => {
                 {{ detailTask.experiment?.goal || '在实验工作区中调节参数、运行机构、采集真实曲线并提交实验报告。' }}
               </div>
               <div v-if="detailTask.experiment" class="mm-muted small" style="margin-top: 4px">
-                实验类型：{{ detailTask.experiment.experiment_type }} · 配置版本 v{{ detailTask.experiment.config_version }}
+                实验类型：{{ detailTask.experiment.experiment_title || detailTask.experiment.experiment_type }}
               </div>
             </div>
             <template v-if="detailTask.rubric_json?.length">
@@ -544,7 +619,7 @@ const assignmentUnavailableReason = computed(() => {
               <div class="submission-head">
                 <b>记录 #{{ item.id }} · {{ item.status === 'submitted' ? '已提交' : '进行中' }}</b>
                 <span class="mm-muted small">
-                  配置 v{{ item.experiment_version }} · 开始 {{ formatDateTime(item.started_at) }}
+                  开始 {{ formatDateTime(item.started_at) }}
                   <template v-if="item.submitted_at"> · 提交 {{ formatDateTime(item.submitted_at) }}</template>
                   <template v-if="item.score !== null && item.score !== undefined"> · 自动评分 {{ item.score }}</template>
                   <template v-if="item.teacher_score !== null && item.teacher_score !== undefined"> · 教师成绩 {{ item.teacher_score }}</template>
@@ -671,8 +746,7 @@ const assignmentUnavailableReason = computed(() => {
             />
           </template>
         </template>
-      </div>
-    </el-dialog>
+    </div>
   </div>
 </template>
 
@@ -699,7 +773,7 @@ const assignmentUnavailableReason = computed(() => {
   gap: 14px;
 }
 .task-card {
-  background: #fff;
+  background: var(--mm-surface);
   border: 1px solid var(--mm-border);
   border-radius: 10px;
   padding: 14px 16px;
@@ -731,7 +805,7 @@ const assignmentUnavailableReason = computed(() => {
   margin-top: 8px;
   font-size: 13px;
   font-weight: 600;
-  color: #166534;
+  color: var(--mm-success);
 }
 .task-foot {
   margin-top: 10px;
@@ -760,7 +834,7 @@ const assignmentUnavailableReason = computed(() => {
   margin-bottom: 10px;
 }
 .task-desc {
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border-radius: 8px;
   padding: 10px 12px;
   white-space: pre-wrap;
@@ -776,7 +850,7 @@ const assignmentUnavailableReason = computed(() => {
   margin-bottom: 12px;
 }
 .chapter-box {
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   padding: 12px;
@@ -797,17 +871,17 @@ const assignmentUnavailableReason = computed(() => {
   margin-top: 14px;
 }
 .result-banner {
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
+  background: var(--mm-primary-soft);
+  border: 1px solid var(--mm-info-border);
   border-radius: 8px;
   padding: 10px 12px;
   font-size: 13.5px;
   margin: 8px 0;
 }
 .result-banner.graded {
-  background: #f0fdf4;
-  border-color: #bbf7d0;
-  color: #166534;
+  background: var(--mm-success-bg);
+  border-color: var(--mm-success-border);
+  color: var(--mm-success);
 }
 .quiz-detail-row {
   padding: 8px 0;
@@ -825,7 +899,7 @@ const assignmentUnavailableReason = computed(() => {
 .teacher-feedback {
   white-space: pre-wrap;
   font-size: 13px;
-  background: #f0fdf4;
+  background: var(--mm-success-bg);
   border-radius: 8px;
   padding: 10px 12px;
 }
@@ -859,7 +933,7 @@ const assignmentUnavailableReason = computed(() => {
   border-radius: 6px;
   padding: 3px 8px;
   font-size: 12px;
-  background: #fff;
+  background: var(--mm-surface);
 }
 .upload-row {
   display: flex;
@@ -881,5 +955,70 @@ const assignmentUnavailableReason = computed(() => {
   .task-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.task-detail-page {
+  max-width: 1080px;
+}
+.tabs-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+  margin-bottom: 16px;
+}
+.tabs-card :deep(.el-card__body) { padding: 0; }
+.task-count {
+  font-size: 12px;
+  color: var(--mm-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.task-question {
+  padding: 4px 0 8px;
+  scroll-margin-top: 16px;
+}
+.task-detail-page .detail-body {
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+  padding: 16px 18px 20px;
+  min-height: 240px;
+  font-size: 14px;
+}
+.task-card {
+  transition: border-color var(--mm-duration-fast), background-color var(--mm-duration-fast);
+}
+.task-card:hover {
+  border-color: var(--mm-selected-border);
+  background: var(--mm-hover-bg);
+  box-shadow: none;
+}
+.task-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+.task-score {
+  color: var(--mm-success);
+}
+.result-banner {
+  background: var(--mm-info-bg);
+  border-color: var(--mm-info-border);
+  color: var(--mm-info);
+}
+.result-banner.graded {
+  background: var(--mm-success-bg);
+  border-color: var(--mm-success-border);
+  color: var(--mm-success);
+}
+.teacher-feedback {
+  background: var(--mm-success-bg);
+  border: 1px solid var(--mm-success-border);
+}
+.chapter-box {
+  background: var(--mm-surface-subtle);
 }
 </style>

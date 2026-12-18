@@ -1,6 +1,8 @@
 <script setup lang="ts">
-/** 真实采样曲线图（轻量 SVG，无图表库依赖；只画传入的真实数据点）。 */
+/** 真实采样曲线图（ECharts）：只画传入的真实数据点，断点保留，不平滑、不补点。 */
 import { computed } from 'vue'
+import type { EChartsOption } from 'echarts'
+import EChart from '@/components/charts/EChart.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -12,6 +14,11 @@ const props = withDefaults(
     failed?: { index: number; angleDeg: number; message: string } | null
     color?: string
     height?: number
+    title?: string
+    /** XY 同单位轨迹：保持相同比例尺并铺成等宽正方形绘图区。 */
+    equalAspect?: boolean
+    /** 允许点击采样点发出真实 x/y。 */
+    clickable?: boolean
   }>(),
   {
     xLabel: 'x',
@@ -19,17 +26,25 @@ const props = withDefaults(
     xUnit: '',
     yUnit: '',
     failed: null,
-    color: '#2563eb',
+    color: '#087E8B',
     height: 230,
+    equalAspect: false,
+    clickable: false,
   },
 )
+const emit = defineEmits<{ (e: 'point-click', point: { x: number; y: number }): void }>()
 
-const W = 500
-const H = computed(() => props.height)
-const M = { left: 62, right: 20, top: 18, bottom: 46 }
+const validPoints = computed(() =>
+  props.points.map((p) => ({
+    x: Number.isFinite(p.x) ? p.x : null,
+    y: Number.isFinite(p.y) ? p.y : null,
+  })),
+)
 
 const bounds = computed(() => {
-  const pts = props.points.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+  const pts = validPoints.value.filter(
+    (p): p is { x: number; y: number } => p.x !== null && p.y !== null,
+  )
   if (!pts.length) return null
   let xMin = Infinity
   let xMax = -Infinity
@@ -57,46 +72,16 @@ const bounds = computed(() => {
   return { xMin, xMax, yMin, yMax }
 })
 
-function sx(x: number): number {
-  const b = bounds.value!
-  return M.left + ((x - b.xMin) / (b.xMax - b.xMin)) * (W - M.left - M.right)
+function fmt(value: number): string {
+  if (Math.abs(value) >= 100) return value.toFixed(0)
+  if (Math.abs(value) >= 10) return value.toFixed(1)
+  return value.toFixed(2)
 }
-
-function sy(y: number): number {
-  const b = bounds.value!
-  return H.value - M.bottom - ((y - b.yMin) / (b.yMax - b.yMin)) * (H.value - M.top - M.bottom)
-}
-
-const polyline = computed(() => {
-  if (!bounds.value) return ''
-  return props.points
-    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
-    .map((p, i) => `${i === 0 ? 'M' : 'L'}${sx(p.x).toFixed(2)},${sy(p.y).toFixed(2)}`)
-    .join(' ')
-})
-
-const xTicks = computed(() => {
-  const b = bounds.value
-  if (!b) return []
-  return Array.from({ length: 5 }, (_, i) => {
-    const value = b.xMin + ((b.xMax - b.xMin) * i) / 4
-    return { value, x: sx(value), label: fmt(value) }
-  })
-})
-
-const yTicks = computed(() => {
-  const b = bounds.value
-  if (!b) return []
-  return Array.from({ length: 5 }, (_, i) => {
-    const value = b.yMin + ((b.yMax - b.yMin) * i) / 4
-    return { value, y: sy(value), label: fmt(value) }
-  })
-})
 
 const minMax = computed(() => {
-  if (!bounds.value) return null
-  const ys = props.points.map((p) => p.y)
-  const xs = props.points.map((p) => p.x)
+  const xs = validPoints.value.filter((p) => p.x !== null).map((p) => p.x as number)
+  const ys = validPoints.value.filter((p) => p.y !== null).map((p) => p.y as number)
+  if (!xs.length || !ys.length) return null
   return {
     xMin: Math.min(...xs),
     xMax: Math.max(...xs),
@@ -105,113 +90,269 @@ const minMax = computed(() => {
   }
 })
 
-function fmt(value: number): string {
-  if (Math.abs(value) >= 100) return value.toFixed(0)
-  if (Math.abs(value) >= 10) return value.toFixed(1)
-  return value.toFixed(2)
+function unitText(unit: string): string {
+  return unit === 'deg' ? '°' : unit
 }
+
+const xUnitText = computed(() => unitText(props.xUnit))
+const yUnitText = computed(() => unitText(props.yUnit))
+
+const axisName = computed(() => ({
+  x: `${props.xLabel}${xUnitText.value ? ` (${xUnitText.value})` : ''}`,
+  y: `${props.yLabel}${yUnitText.value ? ` (${yUnitText.value})` : ''}`,
+}))
+
+const plotBounds = computed(() => {
+  const b = bounds.value
+  if (!b) return null
+  if (!props.equalAspect) return b
+  const xSpan = b.xMax - b.xMin
+  const ySpan = b.yMax - b.yMin
+  const span = Math.max(xSpan, ySpan)
+  const xMid = (b.xMin + b.xMax) / 2
+  const yMid = (b.yMin + b.yMax) / 2
+  return {
+    xMin: xMid - span / 2,
+    xMax: xMid + span / 2,
+    yMin: yMid - span / 2,
+    yMax: yMid + span / 2,
+  }
+})
+
+function onChartClick(payload: unknown): void {
+  if (!props.clickable) return
+  const data = (payload as { data?: unknown })?.data
+  if (!Array.isArray(data) || data.length < 2) return
+  const x = Number(data[0])
+  const y = Number(data[1])
+  if (Number.isFinite(x) && Number.isFinite(y)) emit('point-click', { x, y })
+}
+
+const option = computed<EChartsOption>(() => {
+  const b = plotBounds.value
+  const data = validPoints.value.map((p) => [p.x, p.y])
+  return {
+    animation: false,
+    grid: props.equalAspect
+      ? { left: 46, right: 46, top: 46, bottom: 46, containLabel: false }
+      : { left: 58, right: 18, top: 18, bottom: 42, containLabel: false },
+    tooltip: {
+      trigger: 'axis',
+      confine: true,
+      formatter: (params: unknown) => {
+        const list = Array.isArray(params) ? params : [params]
+        const first = list[0] as { value?: [number | null, number | null]; dataIndex?: number } | undefined
+        if (!first || !Array.isArray(first.value)) return ''
+        const [x, y] = first.value
+        const xText = x === null || x === undefined ? '—' : fmt(Number(x))
+        const yText = y === null || y === undefined ? '—' : fmt(Number(y))
+        return `${axisName.value.x}: ${xText}<br/>${axisName.value.y}: ${yText}`
+      },
+    },
+    xAxis: {
+      type: 'value',
+      name: axisName.value.x,
+      nameLocation: 'middle',
+      nameGap: 28,
+      min: b?.xMin,
+      max: b?.xMax,
+      nameTextStyle: { fontSize: 12, color: '#465C6B' },
+      axisLabel: { fontSize: 12, color: '#607380' },
+      splitLine: { lineStyle: { color: '#E5EBEE' } },
+      axisLine: { lineStyle: { color: '#81929F' } },
+    },
+    yAxis: {
+      type: 'value',
+      name: axisName.value.y,
+      nameLocation: 'middle',
+      nameGap: 44,
+      min: b?.yMin,
+      max: b?.yMax,
+      nameTextStyle: { fontSize: 12, color: '#465C6B' },
+      axisLabel: { fontSize: 12, color: '#607380' },
+      splitLine: { lineStyle: { color: '#E5EBEE' } },
+      axisLine: { lineStyle: { color: '#81929F' } },
+    },
+    series: [
+      {
+        type: 'line',
+        name: props.yLabel,
+        data,
+        smooth: false,
+        connectNulls: false,
+        showSymbol: props.clickable,
+        symbolSize: props.clickable ? 4 : 0,
+        lineStyle: { color: props.color, width: 2 },
+        itemStyle: { color: props.color },
+      },
+    ],
+  }
+})
 </script>
 
 <template>
-  <div class="curve-wrap">
-    <svg :viewBox="`0 0 ${W} ${H}`" class="curve-svg" preserveAspectRatio="xMidYMid meet">
-      <rect x="0" y="0" :width="W" :height="H" fill="#ffffff" rx="6" />
-      <template v-if="bounds">
-        <g v-for="tick in yTicks" :key="`y-${tick.value}`">
-          <line
-            :x1="M.left"
-            :x2="W - M.right"
-            :y1="tick.y"
-            :y2="tick.y"
-            stroke="#e5e7eb"
-            stroke-width="1"
-            :stroke-dasharray="tick.value === 0 ? '0' : '3 3'"
-          />
-          <text :x="M.left - 8" :y="tick.y + 3.5" text-anchor="end" class="tick">{{ tick.label }}</text>
-        </g>
-        <g v-for="tick in xTicks" :key="`x-${tick.value}`">
-          <line
-            :x1="tick.x"
-            :x2="tick.x"
-            :y1="M.top"
-            :y2="H - M.bottom"
-            stroke="#eef0f3"
-            stroke-width="1"
-          />
-          <text :x="tick.x" :y="H - M.bottom + 16" text-anchor="middle" class="tick">{{ tick.label }}</text>
-        </g>
-        <line :x1="M.left" :x2="M.left" :y1="M.top" :y2="H - M.bottom" stroke="#94a3b8" />
-        <line :x1="M.left" :x2="W - M.right" :y1="H - M.bottom" :y2="H - M.bottom" stroke="#94a3b8" />
-        <path :d="polyline" fill="none" :stroke="color" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" />
-        <text :x="W / 2" :y="H - 8" text-anchor="middle" class="axis-label">
-          {{ xLabel }}{{ xUnit ? ` (${xUnit})` : '' }}
-        </text>
-        <text
-          :x="14"
-          :y="H / 2"
-          text-anchor="middle"
-          class="axis-label"
-          :transform="`rotate(-90 14 ${H / 2})`"
-        >
-          {{ yLabel }}{{ yUnit ? ` (${yUnit})` : '' }}
-        </text>
-        <g v-if="failed" :transform="`translate(${M.left + 10}, ${M.top + 14})`">
-          <rect x="0" y="0" width="230" height="24" rx="4" fill="#fef2f2" stroke="#fca5a5" />
-          <text x="8" y="16" class="fail-text">求解在 {{ failed.angleDeg }}° 失败（无插值）</text>
-        </g>
-      </template>
-      <text v-else :x="W / 2" :y="H / 2" text-anchor="middle" class="empty">暂无真实采样数据</text>
-    </svg>
+  <div class="curve-wrap" :class="{ 'is-equal': equalAspect }">
+    <div v-if="title || minMax" class="curve-head">
+      <span v-if="title" class="curve-title">{{ title }}</span>
+      <span v-if="minMax" class="curve-legend">
+        <i class="legend-line" :style="{ background: color }" aria-hidden="true"></i>
+        {{ yLabel }} — {{ xLabel }}
+      </span>
+    </div>
+    <div v-if="failed" class="curve-fail" role="status">
+      求解在 {{ failed.angleDeg }}° 处中断，后续位置没有插值数据。
+    </div>
+    <EChart
+      v-if="bounds"
+      :option="option"
+      :height="height"
+      :aria-label="`${yLabel} 随 ${xLabel} 变化曲线，采样点 ${points.length} 个`"
+      :class="{ 'is-clickable': clickable }"
+      @chart-click="onChartClick"
+    />
+    <div v-else class="curve-empty" role="status">暂无真实采样数据</div>
     <div v-if="minMax" class="curve-meta">
       <span>采样点 {{ points.length }}</span>
       <span>
-        {{ xLabel }} {{ minMax.xMin.toFixed(1) }} ~ {{ minMax.xMax.toFixed(1) }}{{ xUnit }}
+        {{ xLabel }} {{ minMax.xMin.toFixed(1) }} ~ {{ minMax.xMax.toFixed(1) }}{{ xUnitText }}
       </span>
       <span>
-        {{ yLabel }} 范围 {{ fmt(minMax.yMin) }} ~ {{ fmt(minMax.yMax) }}{{ yUnit }}
+        {{ yLabel }} 范围 {{ fmt(minMax.yMin) }} ~ {{ fmt(minMax.yMax) }}{{ yUnitText }}
       </span>
-      <span v-if="failed" class="fail-inline">失败：{{ failed.message }}</span>
     </div>
+    <details v-if="minMax" class="curve-data">
+      <summary>查看数据摘要</summary>
+      <div class="curve-table" role="table" :aria-label="`${yLabel} 采样数据`">
+        <div class="curve-row curve-row-head" role="row">
+          <span role="columnheader">{{ xLabel }}{{ xUnitText ? `（${xUnitText}）` : '' }}</span>
+          <span role="columnheader">{{ yLabel }}{{ yUnitText ? `（${yUnitText}）` : '' }}</span>
+        </div>
+        <div v-for="(point, index) in validPoints" :key="index" class="curve-row" role="row">
+          <span role="cell">{{ point.x === null ? '无效' : fmt(point.x) }}</span>
+          <span role="cell">{{ point.y === null ? '无效' : fmt(point.y) }}</span>
+        </div>
+      </div>
+    </details>
   </div>
 </template>
 
 <style scoped>
 .curve-wrap {
   width: 100%;
+  min-width: 0;
 }
-.curve-svg {
-  width: 100%;
-  display: block;
-  border: 1px solid var(--mm-border);
-  border-radius: 6px;
-  background: #fff;
+
+.curve-wrap.is-equal {
+  width: min(100%, 300px);
+  margin: 0 auto;
 }
-.tick {
-  font-size: 9px;
-  fill: #64748b;
+
+.curve-wrap.is-equal :deep(.echart-host) {
+  aspect-ratio: 1 / 1;
+  height: auto !important;
 }
-.axis-label {
-  font-size: 10px;
-  fill: #334155;
+
+.is-clickable :deep(.echart-host) {
+  cursor: crosshair;
+}
+
+.curve-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.curve-title {
+  font-size: 13px;
   font-weight: 600;
+  color: var(--mm-text);
 }
-.fail-text {
-  font-size: 9px;
-  fill: #b91c1c;
+
+.curve-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--mm-text-secondary);
 }
-.empty {
-  font-size: 11px;
-  fill: #94a3b8;
+
+.legend-line {
+  width: 16px;
+  height: 2px;
+  border-radius: 2px;
 }
+
+.curve-fail {
+  margin-bottom: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--mm-warning-border);
+  border-radius: 6px;
+  background: var(--mm-warning-bg);
+  color: var(--mm-warning);
+  font-size: 12px;
+}
+
+.curve-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 140px;
+  border: 1px dashed var(--mm-border);
+  border-radius: var(--mm-radius-panel);
+  color: var(--mm-text-muted);
+  font-size: 13px;
+}
+
 .curve-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
+  gap: 4px 12px;
   margin-top: 4px;
-  font-size: 11px;
-  color: var(--mm-muted);
+  font-size: 12px;
+  color: var(--mm-text-muted);
+  font-variant-numeric: tabular-nums;
 }
-.fail-inline {
-  color: #b91c1c;
+
+.curve-data {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--mm-text-secondary);
+}
+
+.curve-data summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.curve-table {
+  margin-top: 6px;
+  max-height: 160px;
+  overflow: auto;
+  border: 1px solid var(--mm-border);
+  border-radius: 6px;
+}
+
+.curve-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--mm-border);
+  font-variant-numeric: tabular-nums;
+}
+
+.curve-row:last-child {
+  border-bottom: none;
+}
+
+.curve-row-head {
+  position: sticky;
+  top: 0;
+  background: var(--mm-surface-subtle);
+  font-weight: 600;
+  color: var(--mm-text-secondary);
 }
 </style>

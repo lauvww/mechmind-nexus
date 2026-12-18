@@ -5,6 +5,7 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/teaching'
 import { formatDateTime } from '@/utils/format'
@@ -44,6 +45,7 @@ const offeringId = computed(() => Number(route.params.offeringId))
 const offering = ref<Offering | null>(null)
 const loading = ref(false)
 const activeTab = ref('overview')
+const TAB_NAMES = new Set(['overview', 'students', 'tasks', 'grading', 'analytics', 'teachers'])
 
 const canManage = computed(() => Boolean(offering.value?.permissions?.can_manage))
 const canTeach = computed(() => Boolean(offering.value?.permissions?.can_teach))
@@ -109,10 +111,11 @@ const teacherCandidates = ref<TeachingUser[]>([])
 const assignForm = reactive({ teacher_id: null as number | null, teaching_role: 'instructor' })
 
 onMounted(async () => {
-  if (typeof route.query.tab === 'string' && route.query.tab) activeTab.value = route.query.tab
+  const queryTab = typeof route.query.tab === 'string' && route.query.tab ? route.query.tab : 'overview'
+  activeTab.value = TAB_NAMES.has(queryTab) ? queryTab : 'overview'
   await loadOffering()
   if (activeTab.value === 'overview') await loadAnalyticsOverview()
-  else if (activeTab.value !== 'overview') await onTabChange(activeTab.value)
+  else await onTabChange(activeTab.value)
 })
 
 async function loadOffering(): Promise<void> {
@@ -134,14 +137,21 @@ async function loadAnalyticsOverview(): Promise<void> {
   }
 }
 
-async function onTabChange(tab: string): Promise<void> {
+async function onTabChange(rawTab: string | number): Promise<void> {
+  const tab = TAB_NAMES.has(String(rawTab)) ? String(rawTab) : 'overview'
   activeTab.value = tab
-  if (tab === 'members') await Promise.all([loadMembers(), loadCohorts()])
+  const query = { ...route.query }
+  if (tab === 'overview') delete query.tab
+  else query.tab = tab
+  if (route.query.tab !== query.tab) {
+    void router.replace({ query })
+  }
+  if (tab === 'students') await Promise.all([loadMembers(), loadCohorts()])
   else if (tab === 'tasks') await loadTasks()
   else if (tab === 'grading') await loadSubmissions()
-  else if (tab === 'analysis') await loadAnalytics()
+  else if (tab === 'analytics') await loadAnalytics()
   else if (tab === 'teachers') await loadTeachers()
-  else if (tab === 'overview') await loadAnalyticsOverview()
+  else await loadAnalyticsOverview()
 }
 
 function copyInviteCode(): void {
@@ -289,12 +299,12 @@ async function loadTasks(): Promise<void> {
 }
 
 function createTask(): void {
-  router.push({ name: 'teaching-task-new', params: { offeringId: offeringId.value } })
+  router.push({ name: 'teach-task-new', params: { offeringId: offeringId.value } })
 }
 
 function editTask(task: TeachingTask): void {
   router.push({
-    name: 'teaching-task-edit',
+    name: 'teach-task-edit',
     params: { offeringId: offeringId.value, taskId: task.id },
   })
 }
@@ -341,7 +351,7 @@ async function loadSubmissions(): Promise<void> {
 }
 
 function openSubmission(row: Submission): void {
-  router.push({ name: 'teaching-submission', params: { submissionId: row.id } })
+  router.push({ name: 'teach-submission', params: { submissionId: row.id } })
 }
 
 // ---------------------------- 学习分析 ----------------------------
@@ -459,30 +469,28 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
 
 <template>
   <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
-        <el-button text size="small" @click="router.push({ name: 'teaching' })">← 教学工作台</el-button>
-        <template v-if="offering">
-          <h2>{{ offering.name }}</h2>
-          <el-tag size="small" :type="statusTagType(offering.status)" effect="plain">
-            {{ offeringStatusLabel(offering.status) }}
-          </el-tag>
-          <span class="mm-muted sub-inline">
-            {{ offering.course_name }} · {{ offering.term?.academic_year }} {{ offering.term?.term_name }} · {{ offering.section_name }}
-          </span>
-        </template>
-      </div>
-      <div v-if="offering" class="header-actions">
-        <div v-if="offering.enrollment_code" class="invite-code">
+    <PageHeader
+      eyebrow="教学管理 · 教学班"
+      :title="offering?.name ?? '教学班'"
+      :subtitle="offering ? `${offering.course_name} · ${offering.term?.academic_year ?? ''} ${offering.term?.term_name ?? ''} · ${offering.section_name}` : '正在读取教学班信息'"
+    >
+      <template #meta>
+        <el-button text size="small" @click="router.push({ name: 'teach' })">← 教学工作台</el-button>
+        <el-tag v-if="offering" size="small" :type="statusTagType(offering.status)" effect="plain">
+          {{ offeringStatusLabel(offering.status) }}
+        </el-tag>
+        <div v-if="offering?.enrollment_code" class="invite-code">
           <span class="mm-muted">邀请码</span>
           <code>{{ offering.enrollment_code }}</code>
           <el-button text size="small" @click="copyInviteCode">复制</el-button>
         </div>
-        <el-button v-if="canManage && !isArchived" type="danger" plain size="small" @click="archiveClass">
+      </template>
+      <template #actions>
+        <el-button v-if="offering && canManage && !isArchived" type="danger" plain size="small" @click="archiveClass">
           归档教学班
         </el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <el-skeleton v-if="loading && !offering" :rows="6" animated />
     <template v-else-if="offering">
@@ -529,9 +537,9 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
                 <template #header><span>快捷入口</span></template>
                 <div class="quick-links">
                   <el-button v-if="canTeach && !isArchived" type="primary" plain @click="createTask">发布教学任务</el-button>
-                  <el-button @click="onTabChange('members')">查看学生名单</el-button>
+                  <el-button @click="onTabChange('students')">查看学生名单</el-button>
                   <el-button @click="onTabChange('grading')">批改工程作业</el-button>
-                  <el-button @click="onTabChange('analysis')">查看学习分析</el-button>
+                  <el-button @click="onTabChange('analytics')">查看学习分析</el-button>
                 </div>
               </el-card>
               <el-card shadow="never" class="block">
@@ -547,7 +555,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
         </el-tab-pane>
 
         <!-- 学生名单 -->
-        <el-tab-pane :label="`学生名单 (${offering.member_count})`" name="members">
+        <el-tab-pane :label="`学生名单 (${offering.member_count})`" name="students">
           <el-card shadow="never" class="block">
             <div class="toolbar">
               <el-input
@@ -768,7 +776,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
         </el-tab-pane>
 
         <!-- 学习分析 -->
-        <el-tab-pane label="学习分析" name="analysis">
+        <el-tab-pane label="学习分析" name="analytics">
           <div v-loading="analyticsLoading">
             <el-alert
               type="info"
@@ -1062,7 +1070,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
         </el-tab-pane>
       </el-tabs>
     </template>
-    <el-empty v-else description="教学班不存在或无权查看" />
+    <el-empty :image-size="48" v-else description="教学班不存在或无权查看" />
 
     <!-- 添加学生 -->
     <el-dialog v-model="addStudentVisible" title="手动添加学生" width="520px">
@@ -1203,7 +1211,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
                 text
                 size="small"
                 type="primary"
-                @click="router.push({ name: 'teaching-submission', params: { submissionId: row.latest_submission_id } })"
+                @click="router.push({ name: 'teach-submission', params: { submissionId: row.latest_submission_id } })"
               >
                 查看提交
               </el-button>
@@ -1272,7 +1280,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
   font-size: 12.5px;
 }
 .invite-code code {
-  background: #f3f4f6;
+  background: var(--mm-surface-subtle);
   border-radius: 6px;
   padding: 2px 8px;
   font-family: 'JetBrains Mono', monospace;
@@ -1307,7 +1315,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
 }
 .mini-stats > div {
   flex: 1 1 110px;
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   padding: 10px 12px;
@@ -1320,7 +1328,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
   font-weight: 600;
 }
 .mini-stats b.warn {
-  color: #b45309;
+  color: var(--mm-warning);
 }
 .mini-stats span {
   font-size: 12px;
@@ -1353,7 +1361,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   padding: 8px 12px;
@@ -1364,7 +1372,7 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: #fff;
+  background: var(--mm-surface);
   border: 1px solid var(--mm-border);
   border-radius: 999px;
   padding: 2px 6px 2px 10px;
@@ -1387,18 +1395,18 @@ const taskTypeTag = (type: string): 'success' | 'warning' | 'primary' | 'info' =
   margin: 0 6px 6px 0;
 }
 .miss {
-  color: #b91c1c;
+  color: var(--mm-danger);
 }
 .focus-box {
-  background: #fff7ed;
-  border: 1px solid #fed7aa;
+  background: var(--mm-surface)7ed;
+  border: 1px solid var(--mm-warning-border);
   border-radius: 8px;
   padding: 10px 14px;
   margin-bottom: 14px;
 }
 .focus-item {
   padding: 6px 0;
-  border-bottom: 1px dashed #fed7aa;
+  border-bottom: 1px dashed var(--mm-warning-border);
 }
 .focus-item:last-child {
   border-bottom: none;

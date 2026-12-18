@@ -81,7 +81,7 @@ const linkedCount = computed(() => items.value.filter((item) => safeExternalUrl(
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   padding: 12px 14px;
-  background: #fff;
+  background: var(--mm-surface);
   transition: 0.15s;
 }
 
@@ -100,8 +100,8 @@ const linkedCount = computed(() => items.value.filter((item) => safeExternalUrl(
   flex: 0 0 auto;
   font-family: 'JetBrains Mono', monospace;
   font-size: 11px;
-  color: #fff;
-  background: linear-gradient(135deg, #1f6feb, #4f46e5);
+  color: var(--mm-surface);
+  background: var(--mm-primary);
   border-radius: 5px;
   padding: 2px 6px;
 }
@@ -114,7 +114,7 @@ const linkedCount = computed(() => items.value.filter((item) => safeExternalUrl(
 
 .why {
   font-size: 13px;
-  color: #4b5563;
+  color: var(--mm-text-secondary);
   line-height: 1.65;
   display: -webkit-box;
   -webkit-line-clamp: 4;

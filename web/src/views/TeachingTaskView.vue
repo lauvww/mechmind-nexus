@@ -7,6 +7,7 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/teaching'
 import * as coursesApi from '@/api/courses'
@@ -297,7 +298,7 @@ async function saveDraft(): Promise<void> {
     }
     task.value = saved
     ElMessage.success('任务已保存为草稿')
-    router.push({ name: 'teaching-task-edit', params: { offeringId: offeringId.value, taskId: saved.id } })
+    router.push({ name: 'teach-task-edit', params: { offeringId: offeringId.value, taskId: saved.id } })
     if (!taskId.value) return
     await reloadTask()
   } finally {
@@ -339,7 +340,7 @@ async function saveAndPublish(): Promise<void> {
       current = await api.publishTask(current.id)
       task.value = current
       ElMessage.success('任务已发布')
-      router.push({ name: 'teaching-class', params: { offeringId: offeringId.value }, query: { tab: 'tasks' } })
+      router.push({ name: 'teach-class', params: { offeringId: offeringId.value }, query: { tab: 'tasks' } })
     } finally {
       publishing.value = false
     }
@@ -355,7 +356,7 @@ async function publishCurrent(): Promise<void> {
   try {
     task.value = await api.publishTask(task.value.id)
     ElMessage.success('任务已发布')
-    router.push({ name: 'teaching-class', params: { offeringId: offeringId.value }, query: { tab: 'tasks' } })
+    router.push({ name: 'teach-class', params: { offeringId: offeringId.value }, query: { tab: 'tasks' } })
   } catch {
     // 已提示
   }
@@ -375,35 +376,31 @@ async function archiveCurrent(): Promise<void> {
 }
 
 function back(): void {
-  router.push({ name: 'teaching-class', params: { offeringId: offeringId.value }, query: { tab: 'tasks' } })
+  router.push({ name: 'teach-class', params: { offeringId: offeringId.value }, query: { tab: 'tasks' } })
 }
 </script>
 
 <template>
   <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
+    <PageHeader
+      eyebrow="教学管理 · 教学任务"
+      :title="pageTitle"
+      :subtitle="offering ? `${offering.course_name} · ${offering.name}` : '正在读取教学班上下文'"
+    >
+      <template #meta>
         <el-button text size="small" @click="back">← 返回教学班</el-button>
-        <h2>{{ pageTitle }}</h2>
         <el-tag v-if="task" size="small" :type="statusTagType(task.status)" effect="plain">
           {{ taskStatusLabel(task.status) }}
         </el-tag>
-        <span v-if="offering" class="mm-muted sub-inline">
-          {{ offering.course_name }} · {{ offering.name }}
-        </span>
-      </div>
-      <div v-if="task" class="header-actions">
-        <el-button v-if="task.status === 'draft'" type="success" plain size="small" @click="publishCurrent">
-          发布任务
-        </el-button>
-        <el-button v-if="task.status === 'published'" type="warning" plain size="small" @click="closeCurrent">
-          关闭任务
-        </el-button>
-        <el-button v-if="task.status !== 'archived'" type="danger" plain size="small" @click="archiveCurrent">
-          归档任务
-        </el-button>
-      </div>
-    </div>
+      </template>
+      <template #actions>
+        <template v-if="task">
+          <el-button v-if="task.status === 'draft'" type="success" plain size="small" @click="publishCurrent">发布任务</el-button>
+          <el-button v-if="task.status === 'published'" type="warning" plain size="small" @click="closeCurrent">关闭任务</el-button>
+          <el-button v-if="task.status !== 'archived'" type="danger" plain size="small" @click="archiveCurrent">归档任务</el-button>
+        </template>
+      </template>
+    </PageHeader>
 
     <div v-loading="loading">
       <el-card shadow="never" class="block">

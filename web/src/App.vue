@@ -5,13 +5,13 @@ import { RouterView, useRoute } from 'vue-router'
 const route = useRoute()
 
 /**
- * 普通页面仍按 fullPath 重建，避免复用组件时保留上一门课程的旧状态。
- * 三维教学中心内部切换模型/实验目录/历史时复用外层布局，不重建应用壳；
- * 模型探索监听 assetId 变化按需加载，实验工作区则按完整路径独立重建。
+ * 普通页面按 fullPath 重建，避免复用组件时保留上一门课程或任务状态。
+ * 模型工作区在模型之间切换时复用同一实例（由页面监听 assetId 清理旧场景）；
+ * 实验运行工作区按完整路径独立重建。
  */
 const viewKey = computed(() => {
-  if (route.name === 'tc-experiment-run') return route.fullPath
-  if (route.path.startsWith('/teaching-center')) return 'teaching-center'
+  if (route.name === 'studio-models' || route.name === 'studio-model') return 'studio-workspace'
+  if (route.name === 'studio-experiment-run') return route.fullPath
   return route.fullPath
 })
 </script>

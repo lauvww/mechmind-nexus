@@ -10,6 +10,7 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/courses'
 import * as mech from '@/api/mechmind'
@@ -243,33 +244,31 @@ function pointStatusLabel(status: string): string {
 }
 
 function goLearn(): void {
-  router.push({ name: 'course-detail', params: { courseUuid: courseUuid.value } })
+  router.push({ name: 'learn-course', params: { courseUuid: courseUuid.value } })
 }
 
 function goKnowledge(): void {
-  router.push({ name: 'knowledge', params: { courseUuid: courseUuid.value } })
+  router.push({ name: 'teach-course-materials', params: { courseUuid: courseUuid.value } })
 }
 
 function goResources(): void {
-  router.push({ name: 'resources', params: { courseUuid: courseUuid.value } })
+  router.push({ name: 'learn-resources', params: { courseUuid: courseUuid.value } })
 }
 </script>
 
 <template>
   <div class="mm-page">
-    <div class="mm-page-title">
-      <div>
-        <h2>课程维护</h2>
-        <div class="mm-muted sub">
-          {{ detail?.course.name ?? '' }} · 课程信息、章级知识点与课程资料
-        </div>
-      </div>
-      <div class="actions">
+    <PageHeader
+      eyebrow="教学管理 · 课程"
+      title="课程维护"
+      :subtitle="`${detail?.course.name ?? ''} · 课程信息、章级知识点与课程资料`"
+    >
+      <template #actions>
         <el-button @click="goLearn">返回学习视图</el-button>
         <el-button v-if="canEdit" @click="goKnowledge">课程资料</el-button>
         <el-button v-if="canEdit" @click="goResources">学习资源</el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="loadError"
@@ -361,7 +360,7 @@ function goResources(): void {
           </div>
         </template>
 
-        <el-empty
+        <el-empty :image-size="48"
           v-if="!points.length"
           description="还没有知识点，先新建章级知识点再导入知识内容"
         />
@@ -442,7 +441,7 @@ function goResources(): void {
         <span class="mm-muted">同一段知识内容可以服务多个知识点；这里的关联是只读视图</span>
       </div>
       <el-skeleton v-if="linkLoading" :rows="3" animated />
-      <el-empty v-else-if="!linkChunks.length" description="这个知识点还没有关联知识内容" />
+      <el-empty :image-size="48" v-else-if="!linkChunks.length" description="这个知识点还没有关联知识内容" />
       <div v-else class="link-list">
         <div v-for="chunk in linkChunks" :key="chunk.id" class="link-item">
           <div class="link-item-head">

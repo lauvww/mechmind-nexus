@@ -230,7 +230,7 @@ function answeredCount(): number {
   gap: 12px;
   flex-wrap: wrap;
   padding: 10px 12px;
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   margin-bottom: 12px;
@@ -258,7 +258,7 @@ function answeredCount(): number {
   border-radius: 8px;
   padding: 12px 14px;
   margin-bottom: 12px;
-  background: #fff;
+  background: var(--mm-surface);
 }
 
 .stem {
@@ -274,7 +274,7 @@ function answeredCount(): number {
   height: 24px;
   border-radius: 50%;
   background: var(--mm-primary);
-  color: #fff;
+  color: var(--mm-surface);
   font-size: 12px;
   font-weight: 600;
   display: flex;
@@ -313,16 +313,16 @@ function answeredCount(): number {
 }
 
 .option.correct {
-  background: #ecfdf5;
-  color: #047857;
+  background: var(--mm-success-bg);
+  color: var(--mm-success);
   font-weight: 500;
 }
 
 .answer-panel {
   margin-top: 12px;
   margin-left: 34px;
-  border-left: 3px solid #10b981;
-  background: #f6fefb;
+  border-left: 3px solid var(--mm-success);
+  background: var(--mm-success-bg);
   border-radius: 0 8px 8px 0;
   padding: 10px 12px;
 }
@@ -332,14 +332,14 @@ function answeredCount(): number {
   align-items: center;
   gap: 6px;
   font-weight: 600;
-  color: #047857;
+  color: var(--mm-success);
   font-size: 13px;
   margin-bottom: 4px;
 }
 
 .answer-key {
   font-family: 'JetBrains Mono', monospace;
-  background: #d1fae5;
+  background: var(--mm-success-bg);
   border-radius: 4px;
   padding: 1px 8px;
 }

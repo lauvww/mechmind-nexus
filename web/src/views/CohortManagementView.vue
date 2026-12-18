@@ -4,6 +4,8 @@
  * 行政班只维护学生归属与历史；学期独立于课程，教学班在学期下关联课程与行政班。
  */
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import PageHeader from '@/components/ui/PageHeader.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/teaching'
 import { formatDateTime } from '@/utils/format'
@@ -15,7 +17,22 @@ import {
 } from '@/utils/teaching'
 import type { Cohort, CohortMember, TeachingTerm, TeachingUser } from '@/api/teaching'
 
-const activeTab = ref('cohorts')
+const route = useRoute()
+const router = useRouter()
+const TAB_NAMES = ['cohorts', 'terms'] as const
+const initialTab = typeof route.query.tab === 'string' && TAB_NAMES.includes(route.query.tab as any)
+  ? route.query.tab
+  : 'cohorts'
+const activeTab = ref(initialTab)
+
+function onTabChange(raw: string | number): void {
+  const tab = TAB_NAMES.includes(String(raw) as any) ? String(raw) : 'cohorts'
+  activeTab.value = tab
+  const query = { ...route.query }
+  if (tab === 'cohorts') delete query.tab
+  else query.tab = tab
+  if (route.query.tab !== query.tab) void router.replace({ query })
+}
 
 // 学期
 const terms = ref<TeachingTerm[]>([])
@@ -284,14 +301,13 @@ async function confirmTransfer(): Promise<void> {
 
 <template>
   <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
-        <h2>行政班与学期管理</h2>
-        <span class="mm-muted sub-inline">行政班管理学生组织，学期为教学班提供时间维度</span>
-      </div>
-    </div>
+    <PageHeader
+      eyebrow="系统管理"
+      title="行政班与学期"
+      subtitle="维护学生行政班与学期时间维度；教学班从行政班同步成员，历史归属可追溯。"
+    />
 
-    <el-tabs v-model="activeTab">
+    <el-tabs v-model="activeTab" @tab-change="onTabChange">
       <el-tab-pane label="行政班管理" name="cohorts">
         <el-row :gutter="16">
           <el-col :xs="24" :lg="9">
@@ -303,7 +319,7 @@ async function confirmTransfer(): Promise<void> {
                 </div>
               </template>
               <div v-loading="cohortLoading">
-                <el-empty v-if="!cohorts.length" description="还没有行政班" :image-size="60" />
+                <p v-if="!cohorts.length && !cohortLoading" class="inline-empty">还没有行政班，点击右上角「新建行政班」开始。</p>
                 <div
                   v-for="cohort in cohorts"
                   :key="cohort.id"
@@ -428,7 +444,7 @@ async function confirmTransfer(): Promise<void> {
                 </template>
               </div>
             </el-card>
-            <el-empty v-else description="选择或新建一个行政班" />
+            <p v-else class="inline-empty">从左侧选择一个行政班查看成员，或先新建行政班。</p>
           </el-col>
         </el-row>
       </el-tab-pane>
@@ -577,6 +593,13 @@ async function confirmTransfer(): Promise<void> {
 </template>
 
 <style scoped>
+.inline-empty {
+  margin: 18px 8px;
+  text-align: center;
+  color: var(--mm-text-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
 .title-row {
   display: flex;
   align-items: baseline;
@@ -613,7 +636,7 @@ async function confirmTransfer(): Promise<void> {
 .cohort-card:hover,
 .cohort-card.active {
   border-color: var(--mm-primary);
-  background: #f7faff;
+  background: var(--mm-surface-subtle);
 }
 .cohort-main {
   display: flex;

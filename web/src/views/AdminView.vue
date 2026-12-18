@@ -7,6 +7,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import * as admin from '@/api/admin'
 import * as authApi from '@/api/auth'
 import type { LLMProvider, User } from '@/api/types'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const providers = ref<LLMProvider[]>([])
 const status = ref<Awaited<ReturnType<typeof admin.providerStatus>> | null>(null)
@@ -166,9 +167,11 @@ function cost(value: number): string {
 
 <template>
   <div class="mm-page">
-    <div class="mm-page-title">
-      <h2>系统管理</h2>
-    </div>
+    <PageHeader
+      eyebrow="系统管理"
+      title="系统设置"
+      subtitle="配置智能服务供应商与密钥环境变量引用，查看用量并管理账号角色。"
+    />
 
     <el-alert
       :type="status?.configured ? 'success' : 'warning'"
@@ -215,7 +218,7 @@ function cost(value: number): string {
           </template>
         </el-table-column>
       </el-table>
-      <el-empty v-if="!loading && !providers.length" description="还没有配置服务" :image-size="60" />
+      <p v-if="!loading && !providers.length" class="inline-empty">还没有配置智能服务；未配置时问答会使用课程原文摘录。</p>
     </el-card>
 
     <el-card shadow="never" class="block">
@@ -254,7 +257,7 @@ function cost(value: number): string {
           <template #default="{ row }">{{ cost(row.cost_usd) }}</template>
         </el-table-column>
       </el-table>
-      <el-empty v-else description="暂无用量记录" :image-size="60" />
+      <p v-else class="inline-empty">当前时间范围内没有模型调用用量记录。</p>
     </el-card>
 
     <el-card shadow="never" class="block">
@@ -346,6 +349,13 @@ function cost(value: number): string {
 </template>
 
 <style scoped>
+.inline-empty {
+  margin: 16px 4px;
+  text-align: center;
+  color: var(--mm-text-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
 .block {
   margin-bottom: 16px;
   border-radius: var(--mm-radius);
@@ -364,7 +374,7 @@ function cost(value: number): string {
 }
 
 .usage-stat {
-  background: #fafbfc;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   padding: 12px 14px;

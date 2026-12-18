@@ -133,6 +133,8 @@ interface MotionState {
 }
 
 export interface ViewerOptions {
+  /** 场景背景色（十六进制）；默认深色工程画布。 */
+  background?: number
   onStatus?: (text: string, kind: 'info' | 'warn' | 'error') => void
   onSelection?: (name: string, label: string) => void
   /**
@@ -145,7 +147,7 @@ export interface ViewerOptions {
 /** 统一金属色调（无贴图材质用）：中性钢灰，避免不同 CAD 的色差 */
 const UNIFIED_METAL_COLOR = 0xaab2bc
 
-const HIGHLIGHT_COLOR = new THREE.Color(0x2f6bff)
+const HIGHLIGHT_COLOR = new THREE.Color(0x0b8e9c)
 const CAMERA_TWEEN_MS = 520
 const ASSEMBLY_TWEEN_MS = 640
 const DEFAULT_EXPLODE_DISTANCE = 0.55
@@ -306,7 +308,7 @@ export class AssemblyViewer {
     }
 
     this.scene = new THREE.Scene()
-    this.scene.background = new THREE.Color(0xf3f4f6)
+    this.scene.background = new THREE.Color(options.background ?? 0x192630)
 
     this.camera = new THREE.PerspectiveCamera(45, this.size.width / this.size.height, 0.01, 5000)
     this.camera.position.set(2.1, 1.6, 2.6)

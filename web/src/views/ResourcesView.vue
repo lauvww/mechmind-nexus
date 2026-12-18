@@ -16,6 +16,8 @@ import * as mech from '@/api/mechmind'
 import { useAuthStore } from '@/stores/auth'
 import { useCourseStore } from '@/stores/course'
 import CitationList from '@/components/CitationList.vue'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import ResourceContent from '@/components/ResourceContent.vue'
 import TracePanel from '@/components/TracePanel.vue'
 import type { Resource, TraceEvent } from '@/api/types'
@@ -37,7 +39,7 @@ const store = useCourseStore()
 const courseUuid = computed(() => String(route.params.courseUuid))
 
 function backToCourse(): void {
-  router.push({ name: 'course-detail', params: { courseUuid: courseUuid.value } })
+  router.push({ name: 'learn-course', params: { courseUuid: courseUuid.value } })
 }
 /** 只有课程负责人（或管理员）能生成、审核、删除；与后端权限一致。 */
 const canEdit = computed(() => auth.canEditCourse(store.current?.course ?? null))
@@ -50,6 +52,7 @@ const filterStatus = ref('')
 const keyword = ref('')
 
 const generating = ref(false)
+const genOpen = ref(false)
 const streamMode = ref(true)
 const trace = ref<TraceEvent[]>([])
 const lastResult = ref<Resource | null>(null)
@@ -291,20 +294,24 @@ function summaryOf(row: Resource): string {
 </script>
 
 <template>
-  <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
-        <h2>学习资源</h2>
-        <el-tag effect="plain" round size="small">{{ resourceTotal }} 份</el-tag>
-        <span v-if="!canEdit" class="mm-muted sub-inline">讲义、导图、测验等学习材料</span>
-        <el-button text size="small" class="back-link" @click="backToCourse">← 返回课程</el-button>
-      </div>
-    </div>
+  <div class="mm-page resources-page">
+    <PageHeader
+      eyebrow="学习资源"
+      title="学习资源"
+      :subtitle="`共 ${resourceTotal} 份；讲义、导图、测验、阅读与动画脚本均可查看真实引用。`"
+    >
+      <template #actions>
+        <el-button @click="backToCourse">← 返回课程</el-button>
+        <el-button v-if="canEdit" type="primary" @click="genOpen = !genOpen">
+          {{ genOpen ? '收起生成' : '生成资源' }}
+        </el-button>
+      </template>
+    </PageHeader>
 
-    <el-card v-if="canEdit" shadow="never" class="gen-card">
+    <section v-if="canEdit && genOpen" class="panel-section gen-card">
       <div class="gen-head">
         <h3>生成资源</h3>
-        <span class="mm-muted hint">五类：讲义 / 导图 / 测验 / 阅读 / 动画脚本</span>
+        <span class="mm-muted hint">先选择知识点与资源类型；生成失败会明确说明，不会产生伪造内容。</span>
       </div>
       <div class="gen-row">
         <el-select
@@ -341,9 +348,10 @@ function summaryOf(row: Resource): string {
         :description="refusedReason"
       />
 
-      <div v-if="trace.length || generating" class="trace-wrap">
+      <details v-if="canEdit && (trace.length || generating)" class="trace-wrap">
+        <summary>查看生成过程</summary>
         <TracePanel :events="trace" :running="generating" />
-      </div>
+      </details>
 
       <div v-if="lastResult" class="preview">
         <div class="preview-head">
@@ -377,9 +385,9 @@ function summaryOf(row: Resource): string {
         <ResourceContent :resource="lastResult" :mindmap-height="560" class="preview-body" />
         <CitationList :citations="lastResult.citations" />
       </div>
-    </el-card>
+    </section>
 
-    <el-card shadow="never" class="list-card">
+    <section class="panel-section list-card">
       <div class="list-bar">
         <span class="list-title">资源列表</span>
         <div class="filters">
@@ -477,11 +485,15 @@ function summaryOf(row: Resource): string {
         </div>
       </div>
 
-      <el-empty
+      <EmptyState
         v-if="!loading && !visibleResources.length"
-        :description="keyword ? '没有匹配的资源' : canEdit ? '还没有资源，先在上面生成一份' : '老师还没有发布资源，请稍后再来'"
-      />
-    </el-card>
+        :title="keyword || filterType || filterStatus ? '没有符合条件的资源' : '还没有学习资源'"
+        :description="keyword || filterType || filterStatus ? '尝试更换筛选条件或清空搜索。' : canEdit ? '点击上方「生成资源」，选择知识点与资源类型开始。' : '老师还没有发布资源，请稍后再来。'"
+        :tone="keyword || filterType || filterStatus ? 'filter' : 'empty'"
+      >
+        <el-button v-if="keyword || filterType || filterStatus" @click="keyword = ''; filterType = ''; filterStatus = ''; refresh()">清空筛选</el-button>
+      </EmptyState>
+    </section>
 
     <el-dialog v-model="detailDialog" width="min(1180px, 92vw)" top="5vh" class="resource-dialog">
       <template #header>
@@ -562,12 +574,11 @@ function summaryOf(row: Resource): string {
 
 /* 生成区压成一行：标题与说明并排，省掉 el-card 默认 header 的整行高度 */
 .gen-card {
-  margin-bottom: 12px;
-  border-radius: var(--mm-radius);
-}
-
-.gen-card :deep(.el-card__body) {
-  padding: 10px 14px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border-radius: var(--mm-radius-panel);
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
 }
 
 .gen-head {
@@ -586,11 +597,10 @@ function summaryOf(row: Resource): string {
 
 /* 资源列表：标题与筛选并排，不留整行 header */
 .list-card {
-  border-radius: var(--mm-radius);
-}
-
-.list-card :deep(.el-card__body) {
-  padding: 12px 14px;
+  border-radius: var(--mm-radius-panel);
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  padding: 14px 16px;
 }
 
 .list-bar {
@@ -632,6 +642,13 @@ function summaryOf(row: Resource): string {
 
 .trace-wrap {
   margin-top: 12px;
+  font-size: 12px;
+  color: var(--mm-text-secondary);
+}
+
+.trace-wrap summary {
+  cursor: pointer;
+  width: fit-content;
 }
 
 .preview {
@@ -639,7 +656,7 @@ function summaryOf(row: Resource): string {
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   padding: 14px;
-  background: #fff;
+  background: var(--mm-surface);
 }
 
 .preview-head {
@@ -692,7 +709,7 @@ function summaryOf(row: Resource): string {
   border-left-width: 4px;
   border-radius: 8px;
   padding: 10px 12px;
-  background: #fff;
+  background: var(--mm-surface);
   cursor: pointer;
   transition: 0.15s;
   display: flex;
@@ -702,28 +719,10 @@ function summaryOf(row: Resource): string {
 
 .resource-card:hover {
   border-color: var(--mm-primary);
-  box-shadow: 0 6px 18px rgba(31, 111, 235, 0.08);
+  box-shadow: 0 6px 18px var(--mm-focus-ring-soft);
 }
 
-.tone-doc {
-  border-left-color: #1f6feb;
-}
 
-.tone-mindmap {
-  border-left-color: #7c3aed;
-}
-
-.tone-quiz {
-  border-left-color: #d97706;
-}
-
-.tone-reading {
-  border-left-color: #059669;
-}
-
-.tone-animation {
-  border-left-color: #db2777;
-}
 
 .card-top {
   display: flex;
@@ -736,7 +735,7 @@ function summaryOf(row: Resource): string {
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  background: #eef2ff;
+  background: var(--mm-primary-soft);
   color: var(--mm-primary);
   display: flex;
   align-items: center;

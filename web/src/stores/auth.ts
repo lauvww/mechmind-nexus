@@ -14,6 +14,9 @@ import { useCourseStore } from '@/stores/course'
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(readCachedUser())
   const loading = ref(false)
+  /** 本次页面加载是否已用 /auth/me 校正过身份；受限路由在通过前必须完成校正。 */
+  const verified = ref(false)
+  let verifyPromise: Promise<void> | null = null
 
   // 必须同时有 token 和 user：只有缓存的 user（token 已过期被清）时，
   // 界面会显示"已登录"，但所有请求都 401。
@@ -52,6 +55,7 @@ export const useAuthStore = defineStore('auth', () => {
       const result = await authApi.login(identifier, password)
       setToken(result.access_token)
       persist(result.user)
+      verified.value = true
       useCourseStore().reset()
     } finally {
       loading.value = false
@@ -64,6 +68,7 @@ export const useAuthStore = defineStore('auth', () => {
       const result = await authApi.register(email, password, username)
       setToken(result.access_token)
       persist(result.user)
+      verified.value = true
       useCourseStore().reset()
     } finally {
       loading.value = false
@@ -72,17 +77,36 @@ export const useAuthStore = defineStore('auth', () => {
 
   /** 用后端数据校正本地缓存（角色可能被管理员改过）。 */
   async function refresh(): Promise<void> {
+    if (!getToken()) {
+      verified.value = true
+      return
+    }
     try {
       const me = await authApi.fetchMe()
       persist(me)
     } catch {
       // 令牌失效时 axios 拦截器已处理跳转
+    } finally {
+      verified.value = true
     }
+  }
+
+  /** 同一轮页面加载只请求一次 /auth/me，避免路由守卫并发重复校正。 */
+  async function ensureVerified(): Promise<void> {
+    if (verified.value) return
+    if (!verifyPromise) {
+      verifyPromise = refresh().finally(() => {
+        verifyPromise = null
+      })
+    }
+    await verifyPromise
   }
 
   function logout(): void {
     clearToken()
     persist(null)
+    verified.value = false
+    verifyPromise = null
     useCourseStore().reset()
   }
 
@@ -93,11 +117,13 @@ export const useAuthStore = defineStore('auth', () => {
     role,
     isTeacher,
     isAdmin,
+    verified,
     displayName,
     canEditCourse,
     login,
     register,
     refresh,
+    ensureVerified,
     logout,
   }
 })

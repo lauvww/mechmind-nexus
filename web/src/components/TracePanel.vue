@@ -103,7 +103,7 @@ function badgeClass(type: string): string {
 .trace-panel {
   border: 1px solid var(--mm-border);
   border-radius: 8px;
-  background: #fff;
+  background: var(--mm-surface);
 }
 
 .trace-head {

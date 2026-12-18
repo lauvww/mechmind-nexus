@@ -6,6 +6,8 @@ import * as api from '@/api/experiments'
 import type { ExperimentAttempt } from '@/api/experiments'
 import ExperimentCurve from '@/components/ExperimentCurve.vue'
 import { formatDateTime } from '@/utils/format'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const router = useRouter()
 const loading = ref(false)
@@ -53,7 +55,7 @@ function statusType(row: ExperimentAttempt): 'warning' | 'success' | 'primary' {
 
 function continueAttempt(row: ExperimentAttempt): void {
   router.push({
-    name: 'tc-experiment-run',
+    name: 'studio-experiment-run',
     params: { experimentId: String(row.experiment_id) },
     query: {
       attemptId: String(row.id),
@@ -96,19 +98,21 @@ function answerText(value: any): string {
 }
 
 function goCenter(): void {
-  router.push({ name: 'tc-experiments' })
+  router.push({ name: 'studio-experiments' })
 }
 </script>
 
 <template>
-  <div class="history-page">
-    <div class="page-head">
-      <div>
-        <h1>我的实验</h1>
-        <p>查看进行中的实验、已提交记录与教师评阅结果。实验记录按配置版本保存，定义更新不会改变历史记录。</p>
-      </div>
-      <el-button @click="goCenter">返回实验目录</el-button>
-    </div>
+  <div class="mm-page history-page">
+    <PageHeader
+      eyebrow="三维教学"
+      title="我的实验"
+      subtitle="查看进行中的实验、已提交记录与教师评阅结果；历史记录按当时配置保存，不因定义更新而改变。"
+    >
+      <template #actions>
+        <el-button @click="goCenter">返回虚拟实验目录</el-button>
+      </template>
+    </PageHeader>
 
     <div class="history-tabs">
       <button type="button" :class="{ active: statusFilter === 'all' }" @click="statusFilter = 'all'">
@@ -123,13 +127,19 @@ function goCenter(): void {
     </div>
 
     <div v-loading="loading" class="history-list">
-      <el-empty v-if="!loading && !filtered.length" description="暂无实验记录，去虚拟实验目录开始一个实验吧。" />
+      <EmptyState
+        v-if="!loading && !filtered.length"
+        title="暂无实验记录"
+        description="去虚拟实验目录选择一个实验，开始调节参数、运行机构并提交记录。"
+        tone="empty"
+      >
+        <el-button type="primary" size="small" @click="goCenter">前往虚拟实验</el-button>
+      </EmptyState>
       <div v-for="row in filtered" :key="row.id" class="attempt-card">
         <div class="attempt-main">
           <div class="attempt-badges">
             <el-tag size="small" :type="statusType(row)">{{ statusLabel(row) }}</el-tag>
             <el-tag size="small" effect="plain">记录 #{{ row.id }}</el-tag>
-            <el-tag size="small" effect="plain" type="info">配置 v{{ row.experiment_version }}</el-tag>
             <el-tag v-if="row.teaching_task_title" size="small" effect="plain" type="warning">
               教学任务：{{ row.teaching_task_title }}
             </el-tag>
@@ -164,7 +174,6 @@ function goCenter(): void {
               <h3>{{ detail.experiment_title }}</h3>
               <div class="attempt-meta">
                 <span>记录 #{{ detail.id }}</span>
-                <span>配置版本 v{{ detail.experiment_version }}</span>
                 <span>状态：{{ detail.status === 'submitted' ? '已提交' : '进行中' }}</span>
                 <span v-if="detail.status === 'in_progress'">
                   <el-button link type="primary" size="small" @click="continueFromDetail">继续实验</el-button>
@@ -258,26 +267,9 @@ function goCenter(): void {
 
 <style scoped>
 .history-page {
-  padding: 20px 24px 32px;
   max-width: 1240px;
-  margin: 0 auto;
 }
-.page-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 14px;
-}
-.page-head h1 {
-  margin: 0 0 6px;
-  font-size: 20px;
-}
-.page-head p {
-  margin: 0;
-  font-size: 12.5px;
-  color: #64748b;
-  line-height: 1.6;
-}
+
 .history-tabs {
   display: flex;
   gap: 6px;
@@ -285,17 +277,17 @@ function goCenter(): void {
 }
 .history-tabs button {
   border: 1px solid var(--mm-border);
-  background: #fff;
+  background: var(--mm-surface);
   padding: 6px 14px;
   border-radius: 999px;
   font-size: 12.5px;
-  color: #475569;
+  color: var(--mm-text-secondary);
   cursor: pointer;
 }
 .history-tabs button.active {
-  background: #1d4ed8;
-  border-color: #1d4ed8;
-  color: #fff;
+  background: var(--mm-primary);
+  border-color: var(--mm-primary);
+  color: var(--mm-surface);
 }
 .history-tabs span {
   opacity: 0.8;
@@ -311,7 +303,7 @@ function goCenter(): void {
   display: flex;
   justify-content: space-between;
   gap: 16px;
-  background: #fff;
+  background: var(--mm-surface);
   border: 1px solid var(--mm-border);
   border-radius: 10px;
   padding: 14px 16px;
@@ -325,7 +317,7 @@ function goCenter(): void {
 .attempt-title {
   font-size: 15px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--mm-text);
   margin-bottom: 4px;
 }
 .attempt-meta {
@@ -333,7 +325,7 @@ function goCenter(): void {
   flex-wrap: wrap;
   gap: 4px 14px;
   font-size: 12px;
-  color: #64748b;
+  color: var(--mm-text-muted);
 }
 .attempt-params {
   display: flex;
@@ -345,8 +337,8 @@ function goCenter(): void {
   font-size: 11px;
   padding: 2px 7px;
   border-radius: 5px;
-  background: #f1f5f9;
-  color: #334155;
+  background: var(--mm-surface-subtle);
+  color: var(--mm-text-secondary);
 }
 .attempt-actions {
   display: flex;
@@ -371,31 +363,31 @@ function goCenter(): void {
   gap: 8px;
 }
 .score-box {
-  border: 1px solid #bfdbfe;
-  background: #eff6ff;
+  border: 1px solid var(--mm-info-border);
+  background: var(--mm-primary-soft);
   border-radius: 8px;
   padding: 6px 12px;
   text-align: center;
   min-width: 110px;
 }
 .score-box.teacher {
-  border-color: #bbf7d0;
-  background: #f0fdf4;
+  border-color: var(--mm-success-border);
+  background: var(--mm-success-bg);
 }
 .score-box span {
   display: block;
   font-size: 10.5px;
-  color: #64748b;
+  color: var(--mm-text-muted);
 }
 .score-box b {
   font-size: 18px;
-  color: #0f172a;
+  color: var(--mm-text);
 }
 .detail-section {
   margin: 16px 0 6px;
   font-size: 13px;
-  color: #1e293b;
-  border-left: 3px solid #1d4ed8;
+  color: var(--mm-text);
+  border-left: 3px solid var(--mm-primary);
   padding-left: 8px;
 }
 .kv-grid {
@@ -404,8 +396,8 @@ function goCenter(): void {
   gap: 6px;
 }
 .kv {
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: var(--mm-surface-subtle);
+  border: 1px solid var(--mm-border);
   border-radius: 6px;
   padding: 5px 8px;
   display: flex;
@@ -413,36 +405,36 @@ function goCenter(): void {
   font-size: 11.5px;
 }
 .kv span {
-  color: #64748b;
+  color: var(--mm-text-muted);
 }
 .kv b {
-  color: #0f172a;
+  color: var(--mm-text);
 }
 .answer-row {
   display: flex;
   gap: 10px;
   font-size: 12.5px;
   padding: 5px 0;
-  border-bottom: 1px dashed #e2e8f0;
+  border-bottom: 1px dashed var(--mm-border);
 }
 .answer-key {
   min-width: 160px;
-  color: #64748b;
+  color: var(--mm-text-muted);
   font-family: ui-monospace, monospace;
   font-size: 11.5px;
 }
 .empty-line {
   font-size: 12px;
-  color: #94a3b8;
+  color: var(--mm-text-muted);
   padding: 4px 0;
 }
 .obs-entry {
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--mm-border);
   border-radius: 6px;
   padding: 6px 8px;
   margin-bottom: 6px;
   font-size: 12.5px;
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
 }
 .obs-meta {
   display: flex;
@@ -450,6 +442,6 @@ function goCenter(): void {
   flex-wrap: wrap;
   margin-top: 3px;
   font-size: 11px;
-  color: #64748b;
+  color: var(--mm-text-muted);
 }
 </style>

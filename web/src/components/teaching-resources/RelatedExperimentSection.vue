@@ -5,6 +5,7 @@
  */
 import { useRouter } from 'vue-router'
 import type { TeachingExperimentItem } from '@/api/types'
+import { contextQuery } from '@/utils/navigationContext'
 
 const props = defineProps<{
   experiments?: TeachingExperimentItem[]
@@ -23,11 +24,13 @@ const TYPE_LABEL: Record<string, string> = {
 function openExperiment(row: TeachingExperimentItem): void {
   void props.experiments
   const experimentId = row.experiment_id ?? row.id
-  const query: Record<string, string> = { from: 'chapter' }
-  if (props.courseUuid) query.courseUuid = props.courseUuid
-  if (props.knowledgePointId) query.kpId = String(props.knowledgePointId)
+  const query = contextQuery({
+    from: 'chapter',
+    courseUuid: props.courseUuid,
+    kpId: props.knowledgePointId,
+  })
   router.push({
-    name: 'tc-experiment-run',
+    name: 'studio-experiment-run',
     params: { experimentId: String(experimentId) },
     query,
   })
@@ -94,7 +97,7 @@ function openExperiment(row: TeachingExperimentItem): void {
   padding: 10px 12px;
   border: 1px solid var(--mm-border);
   border-radius: 8px;
-  background: #fff;
+  background: var(--mm-surface);
   cursor: pointer;
 }
 
@@ -117,7 +120,7 @@ function openExperiment(row: TeachingExperimentItem): void {
 .experiment-type {
   font-size: 11px;
   color: var(--mm-primary);
-  background: #eff6ff;
+  background: var(--mm-primary-soft);
   border-radius: 4px;
   padding: 1px 5px;
 }

@@ -173,6 +173,8 @@ export interface ChapterDetail {
 
 export interface Citation {
   index: number
+  /** 服务端证据编号（如 E1）；用于把正文引用标记映射到真实引用。 */
+  evidence_id?: string
   chunk_id: number
   kp_id: number | null
   /** 一段知识内容可关联多个知识点（含跨课程的辅助资料）。 */

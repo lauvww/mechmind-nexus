@@ -36,10 +36,16 @@ const props = defineProps<{
   externalMotion?: boolean
   /** 教学观察模式配置（可选）；不传即普通查看模式。不写回 Manifest。 */
   teaching?: TeachingViewConfig | null
+  /** 工程工作区模式：隐藏内置左右浮层，由外部停靠区承载模型目录/零件与教学信息。 */
+  hidePanels?: boolean
+  /** 小尺寸预览：隐藏顶部工具栏，只保留画布与视图快捷按钮。 */
+  hideToolbar?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'loaded', parts: string[]): void
+  (e: 'selection-change', name: string | null): void
+  (e: 'parts-change', rows: PartRow[]): void
 }>()
 
 const container = ref<HTMLDivElement | null>(null)
@@ -77,6 +83,7 @@ const partRows = computed<PartRow[]>(() => {
   return rows
 })
 const activeNode = ref('')
+watch(activeNode, (name) => emit('selection-change', name || null))
 /** 画布上点中零件时的小气泡（相对画布左上角） */
 const pickBubble = ref<{ name: string; label: string; x: number; y: number } | null>(null)
 let pickTimer: number | undefined
@@ -167,6 +174,12 @@ const nodeIndex = computed(() => {
   return map
 })
 
+watch(
+  partRows,
+  (rows) => emit('parts-change', rows),
+  { immediate: true, deep: true },
+)
+
 let loadSeq = 0
 
 function setStatus(text: string, kind: 'info' | 'warn' | 'error' = 'info'): void {
@@ -193,6 +206,7 @@ async function ensureViewer(): Promise<AssemblyViewer | null> {
         const module = await import('@/three/assemblyViewer')
         if (componentDisposed || !container.value) return null
         const instance = new module.AssemblyViewer(container.value, {
+          background: 0x192630,
           onStatus: (text, kind) => setStatus(text, kind),
           onSelection: (name) => {
             activeNode.value = name
@@ -204,7 +218,7 @@ async function ensureViewer(): Promise<AssemblyViewer | null> {
       } catch (error) {
         console.error('创建模型查看器失败', error)
         status.value = 'error'
-        message.value = '模型查看器初始化失败，请刷新页面重试'
+        message.value = '当前设备暂时无法显示三维内容；模型目录、教学说明与相关章节仍可查看。'
         messageKind.value = 'error'
         return null
       } finally {
@@ -581,7 +595,56 @@ watch(partsOpen, (open) => {
   activeNode.value = ''
 })
 
+/** 适配模型：只重新取景当前方向，不改爆炸/剖切参数。 */
+function fitModel(): void {
+  viewer.value?.resetView()
+}
+
+/** 恢复全部设置：视角、爆炸、剖切、基准面、播放与选中一起复位。 */
+function resetAllSettings(): void {
+  playing.value = false
+  viewer.value?.setPlaying(false)
+  viewer.value?.resetMotions()
+  setExplode(0)
+  onSectionAxis('')
+  sectionAxis.value = ''
+  sectionOffset.value = 0.5
+  sectionFlip.value = false
+  sectionAxis.value = ''
+  viewer.value?.setSectionOffset(0.5)
+  viewer.value?.setSectionFlip(false)
+  showDatum.value = false
+  viewer.value?.setDatumPlanesVisible(false)
+  pickBubble.value = null
+  activeNode.value = ''
+  viewer.value?.highlightMany([])
+  viewer.value?.resetView()
+}
+
 defineExpose({
+  parts,
+  partRows,
+  activeNode,
+  selectNode,
+  clearTeachingHighlight,
+  restoreTeachingFocus,
+  partsOpen,
+  playing,
+  hasMotion,
+  hasAssembly,
+  assemblyDone,
+  assemblyTotal,
+  driverAngleText,
+  explode,
+  sectionAxis,
+  sectionOffset,
+  sectionFlip,
+  showDatum,
+  status,
+  message,
+  load,
+  fitModel,
+  resetAllSettings,
   getViewer,
   getParsedManifest,
   rebuildPrimitiveManifest,
@@ -703,27 +766,35 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="rootEl" class="viewer" :class="{ 'teaching-mode': Boolean(props.teaching) }">
-    <div class="viewer-head">
+    <div v-if="!props.hideToolbar" class="viewer-head">
       <span v-if="props.title" class="viewer-title">{{ props.title }}</span>
 
       <section class="ctl">
-        <span class="ctl-label">爆炸</span>
-        <el-slider
-          class="ctl-slider"
-          :model-value="explode"
-          :min="0"
-          :max="1"
-          :step="0.01"
-          :format-tooltip="(v: number) => v.toFixed(2)"
-          @update:model-value="setExplode"
-        />
-        <el-button size="small" @click="setExplode(0)">归零</el-button>
-        <el-button size="small" @click="setExplode(1)">全部散开</el-button>
-      </section>
+        <el-popover placement="bottom-start" :width="250" trigger="click">
+          <template #reference>
+            <el-button size="small">爆炸{{ explode > 0 ? ` ${Math.round(explode * 100)}%` : '' }}</el-button>
+          </template>
+          <div class="control-panel">
+            <div class="control-row">
+              <span class="control-label">爆炸程度</span>
+              <el-slider
+                class="control-slider"
+                :model-value="explode"
+                :min="0"
+                :max="1"
+                :step="0.01"
+                :format-tooltip="(v: number) => v.toFixed(2)"
+                @update:model-value="setExplode"
+              />
+            </div>
+            <div class="control-row">
+              <el-button size="small" @click="setExplode(0)">归零</el-button>
+              <el-button size="small" @click="setExplode(1)">全部散开</el-button>
+            </div>
+          </div>
+        </el-popover>
 
-      <section class="ctl">
-        <!-- 收进弹出面板：内联放开会把工具条挤到横向滚动，右侧按钮被切掉 -->
-        <el-popover placement="bottom-start" :width="286" trigger="click">
+        <el-popover placement="bottom-start" :width="300" trigger="click">
           <template #reference>
             <el-button size="small" :type="sectionAxis ? 'primary' : ''">
               剖切{{ sectionAxis ? ` · ${sectionAxis.toUpperCase()}` : '' }}
@@ -732,11 +803,7 @@ onBeforeUnmount(() => {
           <div class="section-panel">
             <div class="section-row">
               <span class="section-label">基准面</span>
-              <el-radio-group
-                :model-value="sectionAxis"
-                size="small"
-                @update:model-value="onSectionAxis"
-              >
+              <el-radio-group :model-value="sectionAxis" size="small" @update:model-value="onSectionAxis">
                 <el-radio-button value="">关</el-radio-button>
                 <el-radio-button value="x">X</el-radio-button>
                 <el-radio-button value="y">Y</el-radio-button>
@@ -756,9 +823,7 @@ onBeforeUnmount(() => {
               />
             </div>
             <div class="section-row">
-              <el-button size="small" :disabled="!sectionAxis" @click="toggleSectionFlip">
-                反向
-              </el-button>
+              <el-button size="small" :disabled="!sectionAxis" @click="toggleSectionFlip">反向</el-button>
               <el-checkbox :model-value="showDatum" size="small" @change="onShowDatum">
                 显示三个基准面
               </el-checkbox>
@@ -767,12 +832,12 @@ onBeforeUnmount(() => {
         </el-popover>
       </section>
 
-      <section v-if="!props.externalMotion" class="ctl">
+      <section v-if="(hasMotion || hasAssembly) && !props.externalMotion" class="ctl">
         <span class="ctl-label">运动</span>
-        <el-button size="small" :type="playing ? 'danger' : 'primary'" @click="togglePlay">
-          {{ playing ? '暂停' : '播放' }}
-        </el-button>
         <template v-if="hasMotion">
+          <el-button size="small" :type="playing ? 'danger' : 'primary'" @click="togglePlay">
+            {{ playing ? '暂停' : '播放' }}
+          </el-button>
           <el-button size="small" @click="resetMotion">复位</el-button>
           <el-select
             class="speed-select"
@@ -786,117 +851,119 @@ onBeforeUnmount(() => {
             <el-option label="2×" :value="2" />
           </el-select>
         </template>
-        <el-button size="small" :disabled="!hasAssembly" @click="startAssembly">开始装配</el-button>
-        <el-button size="small" :disabled="!hasAssembly || assemblyFinished" @click="nextAssembly">
-          下一步
-        </el-button>
-        <span v-if="hasAssembly" class="ctl-note">{{ assemblyDone }} / {{ assemblyTotal }}</span>
+        <template v-if="hasAssembly">
+          <el-button size="small" @click="startAssembly">开始装配</el-button>
+          <el-button size="small" :disabled="assemblyFinished" @click="nextAssembly">下一步</el-button>
+          <span class="ctl-note">{{ assemblyDone }} / {{ assemblyTotal }}</span>
+        </template>
         <span v-if="driverAngleText" class="ctl-note">驱动角 {{ driverAngleText }}</span>
-      </section>
-
-      <section class="ctl">
-        <el-select
-          class="view-select"
-          :model-value="''"
-          placeholder="视角"
-          size="small"
-          @change="onViewSelect"
-        >
-          <el-option label="正视" value="front" />
-          <el-option label="侧视" value="side" />
-          <el-option label="俯视" value="top" />
-          <el-option label="等轴" value="iso" />
-          <el-option label="复位" value="reset" />
-        </el-select>
       </section>
 
       <section v-if="props.hotspots?.length" class="ctl">
         <span class="ctl-label">热点</span>
-        <el-button
-          v-for="(spot, index) in props.hotspots"
-          :key="index"
-          size="small"
-          @click="onHotspot(spot)"
-        >
+        <el-button v-for="(spot, index) in props.hotspots" :key="index" size="small" @click="onHotspot(spot)">
           {{ spot.label ?? spot.node ?? `热点 ${index + 1}` }}
         </el-button>
       </section>
 
       <div class="head-actions">
-        <el-button size="small" :type="partsOpen ? 'primary' : ''" @click="partsOpen = !partsOpen">
+        <el-popover placement="bottom-end" :width="220" trigger="click">
+          <template #reference>
+            <el-button size="small">操作</el-button>
+          </template>
+          <div class="help-panel">
+            <div><b>左键拖动</b>：旋转视角</div>
+            <div><b>滚轮</b>：缩放</div>
+            <div><b>右键拖动</b>：平移</div>
+            <div class="mm-muted">点击零件可高亮查看；拖动结束不会触发误选。</div>
+          </div>
+        </el-popover>
+        <el-button v-if="!props.hidePanels" size="small" :type="partsOpen ? 'primary' : ''" @click="partsOpen = !partsOpen">
           零件清单
         </el-button>
+        <el-button size="small" @click="fitModel" title="按当前观察方向适配模型">适配</el-button>
+        <el-button size="small" @click="resetAllSettings" title="恢复视角、爆炸、剖切与运动设置">恢复设置</el-button>
         <slot name="actions" />
       </div>
     </div>
 
-    <div class="canvas-wrap" :class="{ 'has-teaching': Boolean(props.teaching) }">
-      <slot name="panel-left" />
-      <aside v-if="props.teaching" class="side-panel left teaching-panel">
+    <div class="canvas-wrap" :class="{ 'has-teaching': Boolean(props.teaching) && !props.hidePanels, 'is-embedded': props.hidePanels }">
+      <template v-if="!props.hidePanels">
+        <slot name="panel-left" />
+        <aside v-if="props.teaching" class="side-panel left teaching-panel">
+          <div class="side-head">
+            <span>教学观察</span>
+            <el-button text size="small" @click="clearTeachingHighlight">清除高亮</el-button>
+          </div>
+          <div class="side-body teaching-body">
+            <div v-if="props.teaching.learningNote" class="teaching-learning-note">
+              {{ props.teaching.learningNote }}
+            </div>
+            <div class="teaching-sub">重点观察零件</div>
+            <div v-if="teachingFocusList.length" class="focus-list">
+              <button
+                v-for="node in teachingFocusList"
+                :key="node.name"
+                type="button"
+                class="focus-item"
+                :class="{ active: activeNode === node.name }"
+                :title="node.label"
+                @click="selectTeachingNode(node.name)"
+              >
+                <span class="focus-label">{{ node.label }}</span>
+              </button>
+            </div>
+            <div v-else class="muted small">未指定重点零件</div>
+            <div class="teaching-selected">
+              <template v-if="activeNode">
+                <div class="selected-name">{{ activeNodeLabel }}</div>
+                <div v-if="teachingActiveNote" class="selected-note">{{ teachingActiveNote }}</div>
+                <div v-else class="muted small">该零件暂无单独教学说明</div>
+              </template>
+              <div v-else class="muted small">点击模型中的零件或上方重点零件查看说明</div>
+            </div>
+            <div v-if="teachingFocusList.length" class="teaching-actions">
+              <el-button size="small" @click="restoreTeachingFocus">恢复重点高亮</el-button>
+            </div>
+          </div>
+        </aside>
+      </template>
+      <div ref="container" class="canvas" :style="{ height: viewerHeight }"></div>
+      <aside v-if="partsOpen && !props.hidePanels" class="side-panel right">
         <div class="side-head">
-          <span>教学观察</span>
-          <el-button text size="small" @click="clearTeachingHighlight">清除高亮</el-button>
+          <span>零件清单</span>
+          <el-button text size="small" @click="partsOpen = false">收起</el-button>
         </div>
-        <div class="side-body teaching-body">
-          <div v-if="props.teaching.learningNote" class="teaching-learning-note">
-            {{ props.teaching.learningNote }}
-          </div>
-          <div class="teaching-sub">重点观察零件</div>
-          <div v-if="teachingFocusList.length" class="focus-list">
-            <button
-              v-for="node in teachingFocusList"
-              :key="node.name"
-              type="button"
-              class="focus-item"
-              :class="{ active: activeNode === node.name }"
-              :title="node.label"
-              @click="selectTeachingNode(node.name)"
-            >
-              <span class="focus-label">{{ node.label }}</span>
-            </button>
-          </div>
-          <div v-else class="muted small">未指定重点零件</div>
-          <div class="teaching-selected">
-            <template v-if="activeNode">
-              <div class="selected-name">{{ activeNodeLabel }}</div>
-              <div v-if="teachingActiveNote" class="selected-note">{{ teachingActiveNote }}</div>
-              <div v-else class="muted small">该零件暂无单独教学说明</div>
+        <div class="side-body">
+          <el-tree
+            v-if="partRows.length"
+            :data="partRows"
+            node-key="name"
+            :props="{ label: 'name' }"
+            :expand-on-click-node="false"
+            default-expand-all
+            @node-click="onRowClick"
+          >
+            <template #default="{ data }">
+              <span
+                class="tree-node"
+                :class="{ active: data.name === activeNode, 'teaching-focus': !data.isGroup && isFocusNode(data.name) }"
+              >
+                <span class="tree-label">{{ data.label }}</span>
+              </span>
             </template>
-            <div v-else class="muted small">点击模型中的零件或上方重点零件查看说明</div>
-          </div>
-          <div v-if="teachingFocusList.length" class="teaching-actions">
-            <el-button size="small" @click="restoreTeachingFocus">恢复重点高亮</el-button>
-          </div>
+          </el-tree>
+          <div v-else class="muted small">暂未识别到零件</div>
         </div>
       </aside>
-      <div ref="container" class="canvas" :style="{ height: viewerHeight }"></div>
-    <aside v-if="partsOpen" class="side-panel right">
-      <div class="side-head">
-        <span>零件清单</span>
-        <el-button text size="small" @click="partsOpen = false">收起</el-button>
+
+      <div v-if="(props.hidePanels || !partsOpen) && !props.hideToolbar" class="view-dock" role="group" aria-label="观察视图">
+        <button type="button" title="正视" @click="setView('front')">正</button>
+        <button type="button" title="侧视" @click="setView('side')">侧</button>
+        <button type="button" title="俯视" @click="setView('top')">俯</button>
+        <button type="button" title="等轴视图" @click="setView('iso')">轴</button>
+        <button type="button" title="复位视角" @click="resetView">复位</button>
       </div>
-      <div class="side-body">
-        <el-tree
-          v-if="partRows.length"
-          :data="partRows"
-          node-key="name"
-          :props="{ label: 'name' }"
-          :expand-on-click-node="false"
-          default-expand-all
-          @node-click="onRowClick"
-        >
-          <template #default="{ data }">
-            <span
-              class="tree-node"
-              :class="{ active: data.name === activeNode, 'teaching-focus': !data.isGroup && isFocusNode(data.name) }"
-            >
-              <span class="tree-label">{{ data.label }}</span>
-            </span>
-          </template>
-        </el-tree>
-        <div v-else class="muted small">暂未识别到零件</div>
-      </div>
-    </aside>
 
       <transition name="pick-fade">
         <div
@@ -931,10 +998,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   height: 100%;
-  border: 1px solid var(--mm-border);
-  border-radius: 10px;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
   overflow: hidden;
-  background: #f3f4f6;
+  background: var(--mm-canvas-bg);
 }
 
 .canvas-wrap {
@@ -942,7 +1010,7 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  background: #f3f4f6;
+  background: var(--mm-canvas-bg);
 }
 
 .canvas {
@@ -955,40 +1023,28 @@ onBeforeUnmount(() => {
   display: block;
 }
 
-/* 点选零件的小气泡：贴在鼠标点击处上方，带一个向下的小尖角 */
 .pick-bubble {
   position: absolute;
   z-index: 6;
   transform: translate(-50%, calc(-100% - 12px));
   max-width: 260px;
   padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(17, 24, 39, 0.92);
-  color: #f8fafc;
+  border-radius: 6px;
+  background: var(--mm-canvas-panel);
+  border: 1px solid var(--mm-canvas-panel-border);
+  color: var(--mm-canvas-text);
   font-size: 12.5px;
   line-height: 1.5;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   pointer-events: none;
-  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.28);
-}
-
-.pick-bubble::after {
-  content: '';
-  position: absolute;
-  left: 50%;
-  bottom: -5px;
-  width: 10px;
-  height: 10px;
-  transform: translateX(-50%) rotate(45deg);
-  background: rgba(17, 24, 39, 0.92);
-  border-radius: 1px;
+  box-shadow: var(--mm-shadow-popover);
 }
 
 .pick-fade-enter-active,
 .pick-fade-leave-active {
-  transition: opacity 0.16s ease, transform 0.16s ease;
+  transition: opacity 0.14s ease, transform 0.14s ease;
 }
 
 .pick-fade-enter-from,
@@ -1006,11 +1062,12 @@ onBeforeUnmount(() => {
   gap: 8px;
   font-size: 13px;
   pointer-events: none;
-  background: rgba(243, 244, 246, 0.72);
+  background: rgba(25, 38, 48, 0.78);
+  color: var(--mm-canvas-text);
 }
 
 .center-hint.muted {
-  color: var(--mm-muted);
+  color: var(--mm-canvas-muted);
 }
 
 .overlay {
@@ -1020,20 +1077,21 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid var(--mm-border);
-  border-radius: 8px;
+  background: var(--mm-canvas-panel);
+  border: 1px solid var(--mm-canvas-panel-border);
+  border-radius: 6px;
   padding: 6px 10px;
   font-size: 12px;
   max-width: calc(100% - 24px);
+  color: var(--mm-canvas-text);
 }
 
 .overlay.error {
-  border-color: #fca5a5;
+  border-color: var(--mm-danger);
 }
 
 .overlay.warn {
-  border-color: #fcd34d;
+  border-color: var(--mm-warning);
 }
 
 .overlay-text {
@@ -1046,31 +1104,61 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 5px 6px;
-  padding: 4px 6px;
-  background: #fff;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--mm-surface);
   border-bottom: 1px solid var(--mm-border);
   font-size: 13px;
   overflow-x: auto;
   scrollbar-width: thin;
+  min-height: 42px;
 }
 
-/* 每组控制必须作为一个整体，不能把标签和按钮拆到两行。 */
 .ctl {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   flex: none;
   white-space: nowrap;
 }
 
-.ctl-slider {
-  width: 70px;
-  margin: 0 3px;
+.ctl-label {
+  font-size: 12px;
+  color: var(--mm-text-muted);
 }
 
-.view-select {
-  width: 82px;
+.ctl-note {
+  font-size: 12px;
+  color: var(--mm-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.control-panel,
+.help-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--mm-text-secondary);
+  line-height: 1.65;
+}
+
+.control-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.control-label {
+  flex: none;
+  width: 56px;
+  font-size: 12px;
+  color: var(--mm-text-muted);
+}
+
+.control-slider {
+  flex: 1;
+  margin: 0 6px 0 0;
 }
 
 .section-panel {
@@ -1100,13 +1188,12 @@ onBeforeUnmount(() => {
 .head-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   margin-left: auto;
 }
 
-/* 页眉要挤成一行：按钮内边距收窄，字号降到 12 */
 .viewer-head :deep(.el-button) {
-  padding: 4px 7px;
+  padding: 4px 8px;
   font-size: 12px;
 }
 
@@ -1115,16 +1202,50 @@ onBeforeUnmount(() => {
 }
 
 .viewer-title {
-  /* 工具条变长后标题曾被压成一个字：固定不收缩，超长才省略 */
   flex: none;
   max-width: 132px;
-  padding-right: 12px;
+  padding-right: 10px;
   margin-right: 2px;
   border-right: 1px solid var(--mm-border);
-  font-weight: 500;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.speed-select {
+  width: 68px;
+}
+
+/* 画布右上角方向控件：只包含真实实现的观察视图。 */
+.view-dock {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 5;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 6px;
+  background: var(--mm-canvas-panel);
+  border: 1px solid var(--mm-canvas-panel-border);
+}
+
+.view-dock button {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mm-canvas-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.view-dock button:hover,
+.view-dock button:focus-visible {
+  background: var(--mm-canvas-control-hover);
+  color: var(--mm-canvas-selected);
 }
 
 .tree-node {
@@ -1147,17 +1268,12 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-
 .muted {
   color: var(--mm-muted);
 }
 
 .small {
   font-size: 12px;
-}
-
-.speed-select {
-  width: 66px;
 }
 
 .tree-node.teaching-focus .tree-label {
@@ -1175,10 +1291,6 @@ onBeforeUnmount(() => {
   line-height: 15px;
 }
 
-.teaching-panel {
-  width: 244px;
-}
-
 .teaching-body {
   padding: 10px 12px;
   display: flex;
@@ -1188,9 +1300,10 @@ onBeforeUnmount(() => {
 
 .teaching-learning-note {
   padding: 8px 10px;
-  border-radius: 8px;
-  background: #eff6ff;
-  color: #1e3a8a;
+  border-radius: 6px;
+  background: rgba(90, 211, 208, 0.12);
+  border: 1px solid rgba(90, 211, 208, 0.3);
+  color: var(--mm-canvas-text);
   font-size: 12.5px;
   line-height: 1.6;
   white-space: pre-wrap;
@@ -1199,7 +1312,7 @@ onBeforeUnmount(() => {
 .teaching-sub {
   font-size: 12px;
   font-weight: 600;
-  color: var(--mm-text-muted, #64748b);
+  color: var(--mm-canvas-muted);
 }
 
 .focus-list {
@@ -1213,18 +1326,18 @@ onBeforeUnmount(() => {
   width: 100%;
   text-align: left;
   padding: 5px 8px;
-  border: 1px solid var(--mm-border);
+  border: 1px solid var(--mm-canvas-panel-border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--mm-canvas-control);
+  color: var(--mm-canvas-text);
   font-size: 12.5px;
   cursor: pointer;
 }
 
 .focus-item:hover,
 .focus-item.active {
-  border-color: var(--mm-primary);
-  color: var(--mm-primary);
-  background: #eff6ff;
+  border-color: var(--mm-canvas-selected);
+  color: var(--mm-canvas-selected);
 }
 
 .focus-label {
@@ -1235,7 +1348,7 @@ onBeforeUnmount(() => {
 }
 
 .teaching-selected {
-  border-top: 1px dashed var(--mm-border);
+  border-top: 1px dashed var(--mm-canvas-panel-border);
   padding-top: 8px;
   min-height: 54px;
   display: flex;
@@ -1246,12 +1359,13 @@ onBeforeUnmount(() => {
 .selected-name {
   font-size: 13px;
   font-weight: 600;
+  color: var(--mm-canvas-text);
 }
 
 .selected-note {
   font-size: 12.5px;
   line-height: 1.6;
-  color: #334155;
+  color: var(--mm-canvas-muted);
   white-space: pre-wrap;
 }
 

@@ -489,7 +489,7 @@ async function remove(row: TeachingResourceItem): Promise<void> {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: #eff6ff;
+  background: var(--mm-primary-soft);
   color: var(--mm-primary);
   font-size: 12px;
   font-weight: 600;
@@ -511,19 +511,19 @@ async function remove(row: TeachingResourceItem): Promise<void> {
   gap: 14px;
   flex-wrap: wrap;
   font-size: 12px;
-  color: var(--mm-muted, #64748b);
+  color: var(--mm-muted, var(--mm-text-muted));
 }
 
 .item-note {
   font-size: 12.5px;
-  color: #334155;
+  color: var(--mm-text-secondary);
   line-height: 1.55;
   white-space: pre-wrap;
 }
 
 .item-warn {
   font-size: 12px;
-  color: #b45309;
+  color: var(--mm-warning);
 }
 
 .experiments-section {

@@ -61,7 +61,7 @@ function open(): void {
         <el-tag v-for="tag in tags" :key="tag" size="small" effect="plain" type="info">{{ tag }}</el-tag>
       </div>
       <div class="card-foot">
-        <span v-if="openable" class="enter-hint">点击进入三维教学中心 →</span>
+        <span v-if="openable" class="enter-hint">打开模型工作区 →</span>
         <span v-else class="mm-muted">暂无可用三维演示</span>
       </div>
     </div>
@@ -73,10 +73,11 @@ function open(): void {
   display: flex;
   flex-direction: column;
   border: 1px solid var(--mm-border);
-  border-radius: 10px;
-  background: #fff;
+  border-radius: var(--mm-radius-panel);
+  background: var(--mm-surface);
   overflow: hidden;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+  transition: border-color var(--mm-duration-base) var(--mm-ease-standard),
+    background-color var(--mm-duration-base) var(--mm-ease-standard);
 }
 
 .teaching-card.clickable {
@@ -85,9 +86,8 @@ function open(): void {
 
 .teaching-card.clickable:hover,
 .teaching-card.clickable:focus-visible {
-  border-color: var(--mm-primary);
-  box-shadow: 0 6px 18px rgba(47, 107, 255, 0.12);
-  transform: translateY(-1px);
+  border-color: var(--mm-selected-border);
+  background: var(--mm-hover-bg);
   outline: none;
 }
 
@@ -96,14 +96,15 @@ function open(): void {
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 108px;
-  color: #4b6cb7;
-  background: linear-gradient(135deg, #eef4ff 0%, #e7ecf7 55%, #f5f7fb 100%);
+  height: 78px;
+  color: var(--mm-text-muted);
+  background: var(--mm-surface-subtle);
+  border-bottom: 1px solid var(--mm-border);
 }
 
 .cube-icon {
-  width: 52px;
-  height: 52px;
+  width: 36px;
+  height: 36px;
   opacity: 0.85;
 }
 
@@ -115,8 +116,8 @@ function open(): void {
   border-radius: 4px;
   font-size: 10px;
   font-weight: 600;
-  color: #fff;
-  background: rgba(47, 107, 255, 0.85);
+  color: var(--mm-surface);
+  background: var(--mm-primary);
 }
 
 .card-body {
@@ -139,14 +140,14 @@ function open(): void {
   font-size: 14px;
   font-weight: 600;
   line-height: 1.4;
-  color: var(--mm-text, #1f2937);
+  color: var(--mm-text);
 }
 
 .card-note {
   margin: 0;
   font-size: 12.5px;
   line-height: 1.55;
-  color: #475569;
+  color: var(--mm-text-secondary);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -167,5 +168,6 @@ function open(): void {
 
 .enter-hint {
   color: var(--mm-primary);
+  font-weight: 500;
 }
 </style>

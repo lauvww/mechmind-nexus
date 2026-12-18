@@ -230,7 +230,7 @@ onBeforeUnmount(() => {
   width: 100%;
   border: 1px solid var(--mm-border);
   border-radius: 8px;
-  background: #fff;
+  background: var(--mm-surface);
   overflow: hidden;
 }
 
@@ -239,7 +239,7 @@ onBeforeUnmount(() => {
   height: 100vh;
   border: none;
   border-radius: 0;
-  background: #fff;
+  background: var(--mm-surface);
 }
 
 .mindmap.is-fullscreen .fullscreen-btn {

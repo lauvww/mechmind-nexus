@@ -17,6 +17,7 @@ import {
   reviewStatusTone,
 } from '@/api/wrongQuestions'
 import type { WrongPracticeResult, WrongQuestionDetail } from '@/api/wrongQuestions'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -61,8 +62,8 @@ function goChapter(): void {
   const courseUuid = detail.value?.course.course_uuid
   if (!kpId || !courseUuid) return
   router.push({
-    name: 'chapter-learn',
-    params: { courseUuid, knowledgePointId: kpId },
+    name: 'learn-chapter',
+    params: { courseUuid, kpId: String(kpId) },
   })
 }
 
@@ -89,11 +90,10 @@ const questionForInput = computed(() => {
 </script>
 
 <template>
-  <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
-        <el-button text size="small" @click="router.push({ name: 'wrong-questions' })">← 返回错题本</el-button>
-        <h2>错题详情</h2>
+  <div class="mm-page mistake-detail-page">
+    <PageHeader eyebrow="错题本" title="错题详情与重练" subtitle="查看原始题目、作答反馈与解析；重新练习会创建新记录，不覆盖历史。">
+      <template #actions>
+        <el-button @click="router.push({ name: 'learn-mistakes' })">← 返回错题本</el-button>
         <el-tag
           v-if="detail"
           size="small"
@@ -102,8 +102,8 @@ const questionForInput = computed(() => {
         >
           {{ REVIEW_STATUS_LABELS[detail.review_status] ?? detail.review_status }}
         </el-tag>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <div v-loading="loading">
       <template v-if="detail">
@@ -305,7 +305,7 @@ const questionForInput = computed(() => {
           </el-col>
         </el-row>
       </template>
-      <el-empty v-else-if="!loading" description="错题记录不存在或无权查看" />
+      <el-empty :image-size="48" v-else-if="!loading" description="错题记录不存在或无权查看" />
     </div>
   </div>
 </template>
@@ -348,7 +348,7 @@ const questionForInput = computed(() => {
   font-size: 13px;
 }
 .option-row {
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border-radius: 6px;
   padding: 5px 10px;
 }
@@ -364,12 +364,12 @@ const questionForInput = computed(() => {
   border: 1px solid var(--mm-border);
 }
 .answer-cell.wrong {
-  background: #fef2f2;
-  border-color: #fecaca;
+  background: var(--mm-danger-bg);
+  border-color: var(--mm-danger-border);
 }
 .answer-cell.right {
-  background: #f0fdf4;
-  border-color: #bbf7d0;
+  background: var(--mm-success-bg);
+  border-color: var(--mm-success-border);
 }
 .cell-label {
   font-size: 12px;
@@ -399,7 +399,7 @@ const questionForInput = computed(() => {
   color: var(--mm-text);
 }
 .practice-card {
-  border-color: #bfdbfe;
+  border-color: var(--mm-info-border);
 }
 .action-row {
   display: flex;
@@ -437,7 +437,7 @@ const questionForInput = computed(() => {
   border-radius: 8px;
   padding: 8px 10px;
   margin-bottom: 8px;
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
 }
 .excerpt-title {
   font-size: 12.5px;

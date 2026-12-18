@@ -14,6 +14,9 @@ import {
 } from '@/api/wrongQuestions'
 import type { WrongQuestionFilters, WrongQuestionItem, WrongQuestionStats } from '@/api/wrongQuestions'
 import { percent } from '@/utils/teaching'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import Toolbar from '@/components/ui/Toolbar.vue'
 
 const router = useRouter()
 
@@ -72,7 +75,7 @@ function resetFilters(): void {
 }
 
 function openDetail(row: WrongQuestionItem): void {
-  router.push({ name: 'wrong-question-detail', params: { wrongId: row.id } })
+  router.push({ name: 'learn-mistake-detail', params: { wrongId: String(row.id) } })
 }
 
 function statusLabel(status: string): string {
@@ -85,34 +88,21 @@ function typeLabel(type: string): string {
 </script>
 
 <template>
-  <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
-        <h2>错题本</h2>
-        <span class="mm-muted sub-inline">练习测评中未完整答对的题目会自动归档；连续两次完整答对即标记已掌握</span>
-      </div>
+  <div class="mm-page mistakes-page">
+    <PageHeader
+      eyebrow="学习"
+      title="错题本"
+      subtitle="练习测评中未完整答对的题目会自动归档；连续两次完整答对后标记为已掌握。"
+    />
+
+    <div class="stat-grid" aria-label="错题统计">
+      <div class="stat-card"><span class="stat-label">待复习</span><b class="stat-value danger mm-num">{{ stats.new }}</b></div>
+      <div class="stat-card"><span class="stat-label">复习中</span><b class="stat-value warning mm-num">{{ stats.reviewing }}</b></div>
+      <div class="stat-card"><span class="stat-label">已掌握</span><b class="stat-value success mm-num">{{ stats.mastered }}</b></div>
+      <div class="stat-card"><span class="stat-label">涉及知识点</span><b class="stat-value mm-num">{{ stats.knowledge_point_count }}</b></div>
     </div>
 
-    <div class="stat-grid">
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-label">待复习</div>
-        <div class="stat-value danger">{{ stats.new }}</div>
-      </el-card>
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-label">复习中</div>
-        <div class="stat-value warning">{{ stats.reviewing }}</div>
-      </el-card>
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-label">已掌握</div>
-        <div class="stat-value success">{{ stats.mastered }}</div>
-      </el-card>
-      <el-card shadow="never" class="stat-card">
-        <div class="stat-label">涉及知识点</div>
-        <div class="stat-value">{{ stats.knowledge_point_count }}</div>
-      </el-card>
-    </div>
-
-    <el-card shadow="never" class="filter-card">
+    <div class="filter-card panel-section">
       <div class="filters">
         <el-select v-model="courseUuid" clearable placeholder="全部课程" style="width: 200px" @change="load">
           <el-option
@@ -159,13 +149,16 @@ function typeLabel(type: string): string {
           <el-option label="按复习状态" value="status" />
         </el-select>
         <el-button @click="resetFilters">重置筛选</el-button>
+        <span class="mm-muted filter-count">当前 {{ items.length }} 条</span>
       </div>
-    </el-card>
+    </div>
 
     <div v-loading="loading">
-      <el-empty
+      <EmptyState
         v-if="!items.length && !loading"
-        description="还没有错题记录；完成练习测评后，未完整答对的题目会自动收录"
+        title="还没有错题记录"
+        description="完成练习测评后，未完整答对的题目会自动收录。"
+        tone="empty"
       />
       <div v-else class="wrong-list">
         <div v-for="row in items" :key="row.id" class="wrong-card">
@@ -235,7 +228,13 @@ function typeLabel(type: string): string {
   margin-bottom: 16px;
 }
 .stat-card {
-  border-radius: var(--mm-radius);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  background: var(--mm-surface);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-panel);
 }
 .stat-label {
   font-size: 13px;
@@ -247,20 +246,22 @@ function typeLabel(type: string): string {
   margin-top: 4px;
 }
 .stat-value.danger {
-  color: #b91c1c;
+  color: var(--mm-danger);
 }
 .stat-value.warning {
-  color: #b45309;
+  color: var(--mm-warning);
 }
 .stat-value.success {
-  color: #15803d;
+  color: var(--mm-success);
 }
 .filter-card {
   margin-bottom: 16px;
-  border-radius: var(--mm-radius);
+  border-radius: var(--mm-radius-panel);
+  padding: 12px 14px;
 }
-.filter-card :deep(.el-card__body) {
-  padding: 12px 16px;
+.filter-count {
+  margin-left: auto;
+  font-size: 12px;
 }
 .filters {
   display: flex;
@@ -274,7 +275,7 @@ function typeLabel(type: string): string {
   gap: 12px;
 }
 .wrong-card {
-  background: #fff;
+  background: var(--mm-surface);
   border: 1px solid var(--mm-border);
   border-radius: 10px;
   padding: 14px 16px;
@@ -308,7 +309,7 @@ function typeLabel(type: string): string {
 .option-chip {
   font-size: 12.5px;
   color: var(--mm-muted);
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 6px;
   padding: 2px 8px;
@@ -322,7 +323,7 @@ function typeLabel(type: string): string {
   margin-top: 4px;
 }
 .wrong-meta b {
-  color: #b91c1c;
+  color: var(--mm-danger);
 }
 .missing-points {
   margin-top: 8px;

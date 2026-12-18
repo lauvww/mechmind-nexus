@@ -9,6 +9,9 @@ import { useRoute, useRouter } from 'vue-router'
 import * as api from '@/api/experiments'
 import * as coursesApi from '@/api/courses'
 import type { ExperimentPayload } from '@/api/experiments'
+import PageHeader from '@/components/ui/PageHeader.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import { catalogQueryFromRoute, contextQuery } from '@/utils/navigationContext'
 import type { Course } from '@/api/types'
 
 const route = useRoute()
@@ -79,7 +82,7 @@ const detailExperiment = ref<ExperimentPayload | null>(null)
 const SCROLL_KEY = 'tc-catalog-scroll'
 
 function scrollContainer(): HTMLElement | null {
-  return document.querySelector('.main') as HTMLElement | null
+  return document.querySelector('.app-main') as HTMLElement | null
 }
 
 function restoreScroll(): void {
@@ -133,7 +136,7 @@ function syncQuery(): void {
   if (filters.experiment_type) query.experiment_type = filters.experiment_type
   if (filters.difficulty) query.difficulty = filters.difficulty
   if (filters.keyword.trim()) query.keyword = filters.keyword.trim()
-  void router.replace({ name: 'tc-experiments', query })
+  void router.replace({ name: 'studio-experiments', query })
 }
 
 onMounted(async () => {
@@ -214,12 +217,12 @@ function experimentStatus(exp: ExperimentPayload): { label: string; type: 'info'
 
 function openExperiment(exp: ExperimentPayload): void {
   saveScroll()
-  const query: Record<string, string> = { from: 'catalog' }
+  const query: Record<string, string> = contextQuery({ from: 'catalog', filter: filterString() })
   if (exp.my_latest_attempt?.status === 'in_progress') {
     query.attemptId = String(exp.my_latest_attempt.id)
   }
   void router.push({
-    name: 'tc-experiment-run',
+    name: 'studio-experiment-run',
     params: { experimentId: String(exp.id) },
     query,
   })
@@ -229,11 +232,16 @@ function canViewModel(exp: ExperimentPayload): boolean {
   return Boolean(exp.asset_id) && exp.asset_status === 'published'
 }
 
+function filterString(): string {
+  return new URLSearchParams(catalogQueryFromRoute(route.query)).toString()
+}
+
 function openModel(exp: ExperimentPayload): void {
   if (!canViewModel(exp)) return
   void router.push({
-    name: 'tc-model-detail',
+    name: 'studio-model',
     params: { assetId: String(exp.asset_id) },
+    query: contextQuery({ from: 'catalog', filter: filterString() }),
   })
 }
 
@@ -250,15 +258,15 @@ function courseNames(exp: ExperimentPayload): string {
 
 <template>
   <div class="exp-center">
-    <div class="page-head">
-      <div>
-        <h2>虚拟实验</h2>
-        <p>
-          基于机械模型与浏览器端确定性求解器，调节参数、观察机构运动、采集真实曲线并完成实验。
-        </p>
-      </div>
-      <span class="count-note">共 {{ experiments.length }} 个已发布实验</span>
-    </div>
+    <PageHeader
+      eyebrow="三维教学"
+      title="虚拟实验"
+      subtitle="每个实验关联一个真实机械模型；在浏览器中调节参数、观察机构运动、采集真实曲线并提交实验报告。"
+    >
+      <template #actions>
+        <span class="count-note">共 {{ experiments.length }} 个已发布实验</span>
+      </template>
+    </PageHeader>
 
     <div class="filter-card">
       <div class="type-tabs">
@@ -304,10 +312,14 @@ function courseNames(exp: ExperimentPayload): string {
     </div>
 
     <div v-loading="loading" class="cards">
-      <el-empty
+      <EmptyState
         v-if="!loading && !experiments.length"
-        description="当前筛选条件下暂无已发布实验。"
-      />
+        title="当前筛选条件下暂无已发布实验"
+        description="可以清空筛选；教师发布实验后会出现在这里。"
+        tone="filter"
+      >
+        <el-button v-if="hasFilter" @click="resetFilters">清空筛选</el-button>
+      </EmptyState>
       <article v-for="exp in experiments" :key="exp.id" class="exp-card">
         <div class="card-top">
           <div class="card-badges">
@@ -317,7 +329,6 @@ function courseNames(exp: ExperimentPayload): string {
             <el-tag size="small" effect="plain">{{ exp.difficulty_label }}</el-tag>
             <el-tag size="small" :type="experimentStatus(exp).type">{{ experimentStatus(exp).label }}</el-tag>
           </div>
-          <span class="card-version">v{{ exp.config_version }}</span>
         </div>
         <h3 class="card-title">{{ exp.title }}</h3>
         <div class="card-course">
@@ -361,7 +372,6 @@ function courseNames(exp: ExperimentPayload): string {
             {{ TYPE_LABEL[detailExperiment.experiment_type] ?? detailExperiment.experiment_type }}
           </el-tag>
           <el-tag size="small" effect="plain">{{ detailExperiment.difficulty_label }}</el-tag>
-          <el-tag size="small" effect="plain" type="info">配置 v{{ detailExperiment.config_version }}</el-tag>
         </div>
         <h4>实验目标</h4>
         <p>{{ detailExperiment.goal || '—' }}</p>
@@ -453,16 +463,16 @@ function courseNames(exp: ExperimentPayload): string {
 .page-head p {
   margin: 0;
   font-size: 12.5px;
-  color: #64748b;
+  color: var(--mm-text-muted);
   line-height: 1.6;
 }
 .count-note {
   font-size: 12px;
-  color: #64748b;
+  color: var(--mm-text-muted);
   white-space: nowrap;
 }
 .filter-card {
-  background: #fff;
+  background: var(--mm-surface);
   border: 1px solid var(--mm-border);
   border-radius: 10px;
   padding: 10px 14px;
@@ -471,7 +481,7 @@ function courseNames(exp: ExperimentPayload): string {
 .type-tabs {
   display: flex;
   gap: 4px;
-  border-bottom: 1px solid #eef0f4;
+  border-bottom: 1px solid var(--mm-border);
   margin-bottom: 10px;
   flex-wrap: wrap;
 }
@@ -480,14 +490,14 @@ function courseNames(exp: ExperimentPayload): string {
   background: transparent;
   padding: 8px 14px;
   font-size: 13px;
-  color: #64748b;
+  color: var(--mm-text-muted);
   cursor: pointer;
   border-bottom: 2px solid transparent;
   font-weight: 600;
 }
 .type-tab.active {
-  color: #1d4ed8;
-  border-bottom-color: #1d4ed8;
+  color: var(--mm-primary);
+  border-bottom-color: var(--mm-primary);
 }
 .filter-row {
   display: flex;
@@ -502,7 +512,7 @@ function courseNames(exp: ExperimentPayload): string {
   min-height: 200px;
 }
 .exp-card {
-  background: #fff;
+  background: var(--mm-surface);
   border: 1px solid var(--mm-border);
   border-radius: 10px;
   padding: 16px;
@@ -528,16 +538,16 @@ function courseNames(exp: ExperimentPayload): string {
 }
 .card-version {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--mm-text-muted);
 }
 .card-title {
   margin: 0 0 4px;
   font-size: 16px;
-  color: #0f172a;
+  color: var(--mm-text);
 }
 .card-course {
   font-size: 12px;
-  color: #475569;
+  color: var(--mm-text-secondary);
   margin-bottom: 8px;
 }
 .card-kps {
@@ -550,7 +560,7 @@ function courseNames(exp: ExperimentPayload): string {
   margin: 0 0 12px;
   font-size: 12.5px;
   line-height: 1.65;
-  color: #334155;
+  color: var(--mm-text-secondary);
   flex: 1;
   display: -webkit-box;
   -webkit-line-clamp: 3;
@@ -562,7 +572,7 @@ function courseNames(exp: ExperimentPayload): string {
   flex-wrap: wrap;
   gap: 4px 12px;
   font-size: 11.5px;
-  color: #64748b;
+  color: var(--mm-text-muted);
   margin-bottom: 10px;
 }
 .card-meta span {
@@ -574,7 +584,7 @@ function courseNames(exp: ExperimentPayload): string {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  border-top: 1px dashed #e2e8f0;
+  border-top: 1px dashed var(--mm-border);
   padding-top: 8px;
 }
 .card-secondary {
@@ -585,13 +595,13 @@ function courseNames(exp: ExperimentPayload): string {
 .detail-body h4 {
   margin: 14px 0 6px;
   font-size: 13px;
-  color: #1e293b;
+  color: var(--mm-text);
 }
 .detail-body p {
   margin: 0;
   font-size: 12.5px;
   line-height: 1.65;
-  color: #475569;
+  color: var(--mm-text-secondary);
   white-space: pre-wrap;
 }
 .detail-tags {
@@ -605,7 +615,7 @@ function courseNames(exp: ExperimentPayload): string {
   justify-content: space-between;
   gap: 10px;
   font-size: 13px;
-  color: #0f172a;
+  color: var(--mm-text);
 }
 .detail-kps {
   display: flex;
@@ -617,6 +627,6 @@ function courseNames(exp: ExperimentPayload): string {
   padding-left: 18px;
   font-size: 12.5px;
   line-height: 1.75;
-  color: #475569;
+  color: var(--mm-text-secondary);
 }
 </style>

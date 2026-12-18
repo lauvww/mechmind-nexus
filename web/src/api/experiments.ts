@@ -1,4 +1,4 @@
-/** 虚拟实验中心接口与配置类型。 */
+/** 虚拟实验接口与配置类型。 */
 import { http } from './http'
 
 export type ExperimentType = 'kinematics' | 'transmission' | 'assembly' | 'engineering_parameter'

@@ -10,12 +10,19 @@ import * as api from '@/api/teaching'
 import { formatDateTime } from '@/utils/format'
 import { QUESTION_TYPE_LABELS, percent } from '@/utils/teaching'
 import type { Submission } from '@/api/teaching'
+import PageHeader from '@/components/ui/PageHeader.vue'
 
 const route = useRoute()
 const router = useRouter()
 const submissionId = computed(() => Number(route.params.submissionId))
 
 const submission = ref<Submission | null>(null)
+const pageTitle = computed(() => {
+  const type = submission.value?.task.task_type
+  if (type === 'experiment') return '实验报告批改'
+  if (type === 'quiz') return '练习测评批改'
+  return '作业提交批改'
+})
 const loading = ref(false)
 const aiLoading = ref(false)
 const grading = ref(false)
@@ -106,7 +113,7 @@ function back(): void {
   const offeringId = submission.value?.offering_id
   if (offeringId) {
     router.push({
-      name: 'teaching-class',
+      name: 'teach-class',
       params: { offeringId },
       query: { tab: 'grading' },
     })
@@ -126,10 +133,13 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
 
 <template>
   <div class="mm-page">
-    <div class="mm-page-title">
-      <div class="title-row">
+    <PageHeader
+      eyebrow="教学管理 · 批改评分"
+      :title="pageTitle"
+      subtitle="AI 评分建议只作参考并与教师最终确认成绩分开保存，正式成绩以教学提交记录为准。"
+    >
+      <template #meta>
         <el-button text size="small" @click="back">← 返回教学班批改列表</el-button>
-        <h2>作业提交批改</h2>
         <el-tag
           v-if="submission"
           size="small"
@@ -138,8 +148,8 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
         >
           {{ submission.grading_status === 'graded' ? '已批改' : '待批改' }}
         </el-tag>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <div v-loading="loading">
       <template v-if="submission">
@@ -357,7 +367,7 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
           </el-col>
         </el-row>
       </template>
-      <el-empty v-else-if="!loading" description="提交记录不存在或无权查看" />
+      <el-empty :image-size="48" v-else-if="!loading" description="提交记录不存在或无权查看" />
     </div>
   </div>
 </template>
@@ -392,7 +402,7 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
 .task-desc {
   margin: 12px 0 0;
   padding: 10px 12px;
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border-radius: 8px;
   white-space: pre-wrap;
   font-size: 13px;
@@ -404,7 +414,7 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
 }
 .answer-box {
   white-space: pre-wrap;
-  background: #f8fafc;
+  background: var(--mm-surface-subtle);
   border: 1px solid var(--mm-border);
   border-radius: 8px;
   padding: 12px;
@@ -422,7 +432,7 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
   border-radius: 6px;
   padding: 4px 10px;
   font-size: 12.5px;
-  background: #fff;
+  background: var(--mm-surface);
 }
 .score-line {
   font-size: 13px;
@@ -438,7 +448,7 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
   font-size: 13px;
 }
 .ai-card {
-  border-color: #bfdbfe;
+  border-color: var(--mm-info-border);
 }
 .ai-score {
   display: flex;
@@ -484,13 +494,13 @@ const teacherCriteria = computed<Array<Record<string, any>>>(() => {
   margin-top: 14px;
 }
 .current-grade {
-  border-color: #bbf7d0;
-  background: #f0fdf4;
+  border-color: var(--mm-success-border);
+  background: var(--mm-success-bg);
 }
 .final-score {
   font-size: 26px;
   font-weight: 600;
-  color: #166534;
+  color: var(--mm-success);
 }
 .final-score span {
   font-size: 13px;

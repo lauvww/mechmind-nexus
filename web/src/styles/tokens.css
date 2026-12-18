@@ -1,0 +1,154 @@
+/* 机理智枢设计变量：所有页面只使用语义变量，不散落十六进制色值。 */
+:root {
+  /* 基础色 */
+  --mm-bg: #f2f5f7;
+  --mm-surface: #ffffff;
+  --mm-surface-subtle: #eaf0f3;
+  --mm-nav-bg: #17232d;
+  --mm-nav-hover: #233441;
+  --mm-nav-text: #ced8df;
+  --mm-nav-text-active: #ffffff;
+  --mm-text: #1d2b36;
+  --mm-text-secondary: #465c6b;
+  --mm-text-muted: #607380;
+  --mm-border: #d5dee4;
+  --mm-control-border: #81929f;
+
+  /* 主操作与强调 */
+  --mm-primary: #087e8b;
+  --mm-primary-hover: #066a75;
+  --mm-primary-active: #055963;
+  --mm-primary-soft: #e4f3f3;
+  --mm-accent-on-dark: #5ad3d0;
+
+  /* 语义状态 */
+  --mm-success: #24734f;
+  --mm-success-bg: #e8f4ee;
+  --mm-success-border: #b7dcc9;
+  --mm-warning: #8a5b08;
+  --mm-warning-bg: #f8efdc;
+  --mm-warning-border: #e3cfa5;
+  --mm-danger: #b83d42;
+  --mm-danger-bg: #fae9e9;
+  --mm-danger-border: #e7b9bb;
+  --mm-info: #2e638e;
+  --mm-info-bg: #e7f0f7;
+  --mm-info-border: #b9d2e4;
+
+  /* 交互状态 */
+  --mm-hover-bg: #eef4f6;
+  --mm-pressed-bg: #dfe9ed;
+  --mm-selected-bg: var(--mm-primary-soft);
+  --mm-selected-border: #7fbfc4;
+  --mm-focus-ring: #0b8e9c;
+  --mm-focus-ring-soft: rgba(11, 142, 156, 0.22);
+  --mm-disabled-bg: #eef2f4;
+  --mm-disabled-border: #c8d3d9;
+  --mm-disabled-text: #7a8b96;
+  --mm-loading: #0b8e9c;
+  --mm-overlay-bg: rgba(18, 30, 39, 0.48);
+
+  /* 深色工程画布 */
+  --mm-canvas-bg: #192630;
+  --mm-canvas-grid: #314451;
+  --mm-canvas-text: #d9e4eb;
+  --mm-canvas-muted: #a9bac5;
+  --mm-canvas-panel: #22323e;
+  --mm-canvas-panel-border: #3a4f5d;
+  --mm-canvas-control: #2c3f4d;
+  --mm-canvas-control-hover: #395061;
+  --mm-canvas-selected: #5ad3d0;
+
+  /* 图表类别色 */
+  --mm-chart-1: #087e8b;
+  --mm-chart-2: #3b6ea8;
+  --mm-chart-3: #8b5aa2;
+  --mm-chart-4: #a85f28;
+  --mm-chart-5: #5f7484;
+  --mm-chart-dark-1: #5ad3d0;
+  --mm-chart-dark-2: #7fb2e5;
+  --mm-chart-dark-3: #c59bd8;
+  --mm-chart-dark-4: #e2a56d;
+  --mm-chart-dark-5: #a9bac5;
+
+  /* 尺寸与间距 */
+  --mm-space-1: 4px;
+  --mm-space-2: 8px;
+  --mm-space-3: 12px;
+  --mm-space-4: 16px;
+  --mm-space-5: 20px;
+  --mm-space-6: 24px;
+  --mm-space-8: 32px;
+  --mm-space-10: 40px;
+  --mm-space-12: 48px;
+
+  --mm-radius-control: 6px;
+  --mm-radius-panel: 8px;
+  --mm-radius-dialog: 12px;
+  --mm-radius-pill: 999px;
+
+  --mm-control-height: 36px;
+  --mm-control-height-sm: 32px;
+  --mm-touch-target: 44px;
+  --mm-nav-width: 224px;
+  --mm-nav-collapsed-width: 64px;
+  --mm-topbar-height: 56px;
+  --mm-page-max-width: 1440px;
+  --mm-page-padding-x: 24px;
+  --mm-page-padding-y: 24px;
+  --mm-reading-toc-width: 240px;
+  --mm-reading-content-max: 840px;
+  --mm-reading-content-min: 640px;
+  --mm-reading-assistant-width: 360px;
+  --mm-studio-left-width: 256px;
+  --mm-studio-right-width: 288px;
+  --mm-experiment-left-width: 256px;
+  --mm-experiment-right-width: 320px;
+
+  /* 字体 */
+  --mm-font-sans:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --mm-font-mono:
+    'SFMono-Regular', 'Cascadia Mono', Consolas, 'Liberation Mono', 'Courier New', monospace;
+  --mm-font-size-page-title: 26px;
+  --mm-font-size-section: 18px;
+  --mm-font-size-body: 14px;
+  --mm-font-size-reading: 16px;
+  --mm-font-size-aux: 12px;
+  --mm-line-height-body: 1.5;
+  --mm-line-height-reading: 1.85;
+
+  /* 阴影（只用于浮层与弹窗） */
+  --mm-shadow-popover: 0 8px 24px rgba(20, 35, 45, 0.14);
+  --mm-shadow-dialog: 0 18px 48px rgba(16, 29, 38, 0.24);
+  --mm-shadow-drawer: -10px 0 32px rgba(16, 29, 38, 0.18);
+
+  /* 动效 */
+  --mm-duration-fast: 120ms;
+  --mm-duration-base: 180ms;
+  --mm-duration-slow: 220ms;
+  --mm-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  /* 层级 */
+  --mm-z-nav: 30;
+  --mm-z-topbar: 40;
+  --mm-z-canvas-overlay: 10;
+  --mm-z-drawer: 2000;
+  --mm-z-dialog: 2100;
+  --mm-z-popover: 2200;
+  --mm-z-toast: 2300;
+
+  /* 兼容旧类名的语义别名 */
+  --mm-muted: var(--mm-text-muted);
+  --mm-radius: var(--mm-radius-panel);
+  --mm-mono: var(--mm-font-mono);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --mm-duration-fast: 0ms;
+    --mm-duration-base: 0ms;
+    --mm-duration-slow: 0ms;
+  }
+}
