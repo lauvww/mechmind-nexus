@@ -200,7 +200,27 @@ mechmind-nexus/
 - **教师管理**：模型资源管理 `/teaching-center/manage/models` 与实验配置管理 `/teaching-center/manage/experiments`，保留现有权限检查与独立编辑流程；学生不显示管理入口，后端仍按角色和资源权限拒绝越权请求。
 - **章节联动**：章节学习页的三维教学资源进入模型探索时自动选中对应模型并保留返回章节上下文；知识点关联实验直接进入工作区并可返回原章节。
 
+### 路由与页面职责
+
+| 路由 | 页面 | 说明 |
+|---|---|---|
+| `/teaching-center/models` | 模型探索 | 未选择具体模型时的入口 |
+| `/teaching-center/models/:assetId` | 模型探索 | 按 `assetId` 打开模型详情、教学观察与关联实验 |
+| `/teaching-center/experiments` | 虚拟实验目录 | 筛选条件写入 URL，返回目录时恢复筛选与滚动位置 |
+| `/teaching-center/experiments/:experimentId/run` | 实验工作区 | 独立三栏布局，保留 `taskId`、`attemptId`、`preview` 等上下文 |
+| `/teaching-center/history` | 我的实验 | 进行中、已提交与历史记录 |
+| `/teaching-center/manage/models` | 模型资源管理 | 仅教师/管理员；复用 GLB 上传、Manifest 编辑、教学关联 |
+| `/teaching-center/manage/experiments` | 实验配置管理 | 仅教师/管理员；复用实验创建、校验、预览与发布 |
+
 旧页面路由已全部删除，不保留别名或重定向，访问未知路径由 404 页面处理。
+
+### 数据关系与后端接口
+
+- 模型与实验仍使用独立业务表，不因前端整合而合并：`knowledge_points` 通过 `asset_teaching_links` 关联 `assets`（GLB + Manifest），通过 `experiment_knowledge_points` 关联 `experiments`，每个实验再通过 `experiments.asset_id` 复用已有模型资产。
+- `GET /assets3d?summary=true` 返回模型列表摘要（不含完整 Manifest），模型探索打开具体模型时再调用 `GET /assets3d/{asset_id}` 获取完整配置。
+- `GET /assets3d/{asset_id}/teaching-links` 返回模型关联的知识点、`focus_nodes`、`node_notes` 与教学说明，用于模型详情与教学观察。
+- `GET /experiments/catalog?asset_id=<id>` 支持按关联模型筛选已发布实验；其他筛选参数 `course_uuid`、`knowledge_point_id`、`experiment_type`、`difficulty`、`keyword` 保持不变。
+- 模型访问继续由 `asset_visible_to()` 校验，实验访问继续由 `experiment_consumable()` 校验；两套权限相互独立，前端隐藏入口不能替代后端授权。
 
 ## 配置
 
