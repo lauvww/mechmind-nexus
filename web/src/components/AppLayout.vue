@@ -12,10 +12,9 @@ const route = useRoute()
 const router = useRouter()
 
 const activeMenu = computed(() => {
-  // 三维模型是全局页（/assets），课程内二级页（knowledge/resources/…）统一高亮「课程」。
-  if (route.path === '/assets' || route.path.startsWith('/assets')) return '/assets'
+  // 三维教学中心是统一入口，课程内二级页（knowledge/resources/…）统一高亮「课程」。
+  if (route.path.startsWith('/teaching-center')) return '/teaching-center'
   if (route.path.startsWith('/courses')) return '/courses'
-  if (route.path.startsWith('/experiments')) return '/experiments'
   if (route.path.startsWith('/teaching')) return '/teaching'
   if (route.path.startsWith('/cohorts')) return '/cohorts'
   if (route.path.startsWith('/my-tasks')) return '/my-tasks'
@@ -48,10 +47,6 @@ function logout(): void {
           <el-icon><Collection /></el-icon>
           <span>课程</span>
         </el-menu-item>
-        <el-menu-item index="/experiments">
-          <el-icon><Cpu /></el-icon>
-          <span>虚拟实验中心</span>
-        </el-menu-item>
         <el-menu-item v-if="auth.isTeacher" index="/teaching">
           <el-icon><School /></el-icon>
           <span>教学工作台</span>
@@ -68,9 +63,9 @@ function logout(): void {
           <el-icon><OfficeBuilding /></el-icon>
           <span>行政班管理</span>
         </el-menu-item>
-        <el-menu-item index="/assets">
+        <el-menu-item index="/teaching-center">
           <el-icon><Box /></el-icon>
-          <span>三维模型</span>
+          <span>三维教学中心</span>
         </el-menu-item>
         <el-menu-item index="/assistant">
           <el-icon><ChatDotRound /></el-icon>

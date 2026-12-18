@@ -382,10 +382,7 @@ pub fn validate_experiment_config(
     let geometry_adapter = match binding.get("geometry_adapter") {
         None | Some(Value::Null) => None,
         Some(Value::String(s))
-            if matches!(
-                s.as_str(),
-                "crank_slider" | "four_bar" | "parallelogram"
-            ) =>
+            if matches!(s.as_str(), "crank_slider" | "four_bar" | "parallelogram") =>
         {
             Some(s.as_str())
         }

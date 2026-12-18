@@ -234,7 +234,11 @@ pub(crate) fn validate_resource_citations(content: &Value, citations: &[Citation
 
 /// Validate a list of text snippets (and a second source, e.g. quiz item
 /// explanations stored outside content_json) against allowed evidence ids.
-pub(crate) fn validate_citation_texts(texts: &[String], extra: &[String], allowed: &[String]) -> Vec<String> {
+pub(crate) fn validate_citation_texts(
+    texts: &[String],
+    extra: &[String],
+    allowed: &[String],
+) -> Vec<String> {
     let mut errors = Vec::new();
     for text in texts.iter().chain(extra.iter()) {
         for err in crate::knowledge::evidence::validate_citation_text(text, allowed.iter()) {

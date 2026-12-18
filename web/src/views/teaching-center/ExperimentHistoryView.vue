@@ -53,9 +53,13 @@ function statusType(row: ExperimentAttempt): 'warning' | 'success' | 'primary' {
 
 function continueAttempt(row: ExperimentAttempt): void {
   router.push({
-    name: 'experiment-run',
-    params: { id: row.experiment_id },
-    query: { attemptId: String(row.id), ...(row.teaching_task_id ? { taskId: String(row.teaching_task_id) } : {}) },
+    name: 'tc-experiment-run',
+    params: { experimentId: String(row.experiment_id) },
+    query: {
+      attemptId: String(row.id),
+      from: 'history',
+      ...(row.teaching_task_id ? { taskId: String(row.teaching_task_id) } : {}),
+    },
   })
 }
 
@@ -92,7 +96,7 @@ function answerText(value: any): string {
 }
 
 function goCenter(): void {
-  router.push({ name: 'experiments' })
+  router.push({ name: 'tc-experiments' })
 }
 </script>
 
@@ -103,7 +107,7 @@ function goCenter(): void {
         <h1>我的实验</h1>
         <p>查看进行中的实验、已提交记录与教师评阅结果。实验记录按配置版本保存，定义更新不会改变历史记录。</p>
       </div>
-      <el-button @click="goCenter">返回实验大厅</el-button>
+      <el-button @click="goCenter">返回实验目录</el-button>
     </div>
 
     <div class="history-tabs">
@@ -119,7 +123,7 @@ function goCenter(): void {
     </div>
 
     <div v-loading="loading" class="history-list">
-      <el-empty v-if="!loading && !filtered.length" description="暂无实验记录，去实验大厅开始一个实验吧。" />
+      <el-empty v-if="!loading && !filtered.length" description="暂无实验记录，去虚拟实验目录开始一个实验吧。" />
       <div v-for="row in filtered" :key="row.id" class="attempt-card">
         <div class="attempt-main">
           <div class="attempt-badges">

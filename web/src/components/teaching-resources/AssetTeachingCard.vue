@@ -61,7 +61,7 @@ function open(): void {
         <el-tag v-for="tag in tags" :key="tag" size="small" effect="plain" type="info">{{ tag }}</el-tag>
       </div>
       <div class="card-foot">
-        <span v-if="openable" class="enter-hint">点击进入三维观察 →</span>
+        <span v-if="openable" class="enter-hint">点击进入三维教学中心 →</span>
         <span v-else class="mm-muted">暂无可用三维演示</span>
       </div>
     </div>

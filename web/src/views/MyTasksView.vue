@@ -154,9 +154,9 @@ function enterExperiment(): void {
   const id = task.experiment_id
   detailVisible.value = false
   router.push({
-    name: 'experiment-run',
-    params: { id },
-    query: { taskId: String(task.id) },
+    name: 'tc-experiment-run',
+    params: { experimentId: String(id) },
+    query: { taskId: String(task.id), from: 'task' },
   })
 }
 

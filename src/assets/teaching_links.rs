@@ -1251,6 +1251,7 @@ struct AssetLinkRow {
     display_order: i64,
     learning_note: String,
     focus_nodes_json: String,
+    node_notes_json: String,
 }
 
 async fn links_for_asset(
@@ -1268,7 +1269,8 @@ async fn links_for_asset(
          c.status AS course_status, c.owner_id AS course_owner_id, c.created_at AS course_created_at, \
          c.updated_at AS course_updated_at, c.id AS course_id, kp.id AS knowledge_point_id, \
          kp.title AS knowledge_point_title, kp.code AS knowledge_point_code, kp.chapter_no, \
-         kp.status AS kp_status, l.display_role, l.display_order, l.learning_note, l.focus_nodes_json \
+         kp.status AS kp_status, l.display_role, l.display_order, l.learning_note, l.focus_nodes_json, \
+         l.node_notes_json \
          FROM asset_teaching_links l \
          JOIN knowledge_points kp ON kp.id = l.kp_id \
          JOIN courses c ON c.id = kp.course_id \
@@ -1310,6 +1312,10 @@ async fn links_for_asset(
             .into_iter()
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
             .collect();
+        let node_notes: Map<String, Value> = parse_json_object(&row.node_notes_json)
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
         *role_counts.entry(row.display_role.clone()).or_insert(0) += 1;
         courses_seen.insert(row.course_uuid.clone());
         points_seen.insert(row.knowledge_point_id);
@@ -1325,6 +1331,7 @@ async fn links_for_asset(
             "display_order": row.display_order,
             "learning_note": row.learning_note,
             "focus_nodes": focus_nodes,
+            "node_notes": node_notes,
             "can_manage": manages_course,
             "_rank": role_rank(&row.display_role),
         }));

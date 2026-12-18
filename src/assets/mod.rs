@@ -186,6 +186,24 @@ pub fn asset_payload(
     payload
 }
 
+/// Lightweight list payload for model exploration: omits the full manifest and
+/// hotspots; the detail endpoint provides those only for the opened model.
+pub fn asset_summary_payload(asset: &AssetRow, user: &AuthUser) -> Value {
+    json!({
+        "id": asset.id,
+        "course_uuid": asset.course_uuid,
+        "category_id": asset.category_id,
+        "owner_id": asset.owner_id,
+        "can_edit": can_edit_asset(user, asset),
+        "name": asset.name,
+        "description": asset.description,
+        "glb_path": asset.glb_path.clone(),
+        "status": asset.status,
+        "created_at": asset.created_at,
+        "updated_at": asset.updated_at,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Categories
 // ---------------------------------------------------------------------------
@@ -640,6 +658,7 @@ struct AssetListQuery {
     course_uuid: Option<String>,
     kp_id: Option<i64>,
     include_drafts: Option<bool>,
+    summary: Option<bool>,
 }
 
 async fn list_assets(
@@ -648,6 +667,7 @@ async fn list_assets(
     Query(params): Query<AssetListQuery>,
 ) -> ApiResult<Json<Value>> {
     let include_drafts = params.include_drafts.unwrap_or(false);
+    let summary = params.summary.unwrap_or(false);
     let mut filter_course_id: Option<i64> = None;
     if let Some(course_uuid) = params.course_uuid.as_deref().filter(|s| !s.is_empty()) {
         let course = get_course_by_uuid(&state.db, course_uuid).await?;
@@ -694,7 +714,11 @@ async fn list_assets(
         if !asset_visible_to(&state.db, &user, &row).await? {
             continue;
         }
-        assets.push(asset_payload(&row, &user, None));
+        assets.push(if summary {
+            asset_summary_payload(&row, &user)
+        } else {
+            asset_payload(&row, &user, None)
+        });
     }
     Ok(Json(json!({"count": assets.len(), "assets": assets})))
 }
@@ -1082,16 +1106,17 @@ pub async fn import_seed_assets(
             .assets_dir
             .join("manifests")
             .join(format!("{name}.json"));
-        let manifest_result: Result<Value, String> = match tokio::fs::read_to_string(&manifest_path).await {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(value) => normalize_manifest(&value),
-                Err(e) => Err(format!("manifest 解析失败：{e}")),
-            },
-            Err(e) => Err(format!(
-                "无法读取 manifest {}：{e}",
-                manifest_path.display()
-            )),
-        };
+        let manifest_result: Result<Value, String> =
+            match tokio::fs::read_to_string(&manifest_path).await {
+                Ok(text) => match serde_json::from_str::<Value>(&text) {
+                    Ok(value) => normalize_manifest(&value),
+                    Err(e) => Err(format!("manifest 解析失败：{e}")),
+                },
+                Err(e) => Err(format!(
+                    "无法读取 manifest {}：{e}",
+                    manifest_path.display()
+                )),
+            };
         let manifest = match manifest_result {
             Ok(value) => value,
             Err(message) => {
@@ -1142,12 +1167,10 @@ pub async fn import_seed_assets(
                 .bind(asset_id)
                 .execute(pool)
                 .await?;
-                let updated =
-                    report.get("updated").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+                let updated = report.get("updated").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                 report.insert("updated".into(), json!(updated));
             } else {
-                let skipped =
-                    report.get("skipped").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+                let skipped = report.get("skipped").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                 report.insert("skipped".into(), json!(skipped));
             }
             if let Some(kp_id) = kp_id {

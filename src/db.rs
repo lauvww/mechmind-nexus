@@ -39,9 +39,27 @@ pub async fn init_schema(pool: &Db) -> ApiResult<()> {
         .map_err(|e| ApiError::internal(format!("初始化数据库结构失败：{e}")))?;
     // Existing databases from earlier builds: add columns introduced later and
     // merge the duplicate experiment<->knowledge-point relation table.
-    add_column_if_missing(pool, "teaching_tasks", "total_points", "REAL NOT NULL DEFAULT 100").await?;
-    add_column_if_missing(pool, "teaching_tasks", "rubric_json", "TEXT NOT NULL DEFAULT '[]'").await?;
-    add_column_if_missing(pool, "teaching_tasks", "allow_resubmission", "INTEGER NOT NULL DEFAULT 0").await?;
+    add_column_if_missing(
+        pool,
+        "teaching_tasks",
+        "total_points",
+        "REAL NOT NULL DEFAULT 100",
+    )
+    .await?;
+    add_column_if_missing(
+        pool,
+        "teaching_tasks",
+        "rubric_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )
+    .await?;
+    add_column_if_missing(
+        pool,
+        "teaching_tasks",
+        "allow_resubmission",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
     add_column_if_missing(pool, "task_quiz_items", "points", "REAL NOT NULL DEFAULT 1").await?;
     let has_legacy_links: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'kp_experiment_links'",
@@ -86,10 +104,12 @@ async fn add_column_if_missing(
     if columns.iter().any(|(name,)| name == column) {
         return Ok(());
     }
-    sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))
-        .execute(pool)
-        .await
-        .map_err(|e| ApiError::internal(format!("为 {table} 增加列 {column} 失败：{e}")))?;
+    sqlx::query(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+    ))
+    .execute(pool)
+    .await
+    .map_err(|e| ApiError::internal(format!("为 {table} 增加列 {column} 失败：{e}")))?;
     Ok(())
 }
 

@@ -12,9 +12,7 @@ use crate::auth::tokens::AuthUser;
 use crate::error::{ApiError, ApiJson, ApiResult};
 use crate::infra::llm::ChatMessage;
 use crate::teaching::offerings::{get_offering_or_404, require_offering_teacher};
-use crate::teaching::tasks::{
-    get_task_or_404, task_question_rows, QuizQuestionRow, TaskRow,
-};
+use crate::teaching::tasks::{get_task_or_404, task_question_rows, QuizQuestionRow, TaskRow};
 use crate::teaching::{
     effective_final_score, is_future, is_past, lock_transaction_for_write, map_grading_status,
     now_iso,

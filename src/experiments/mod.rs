@@ -3,7 +3,6 @@ pub mod builtins;
 pub mod config;
 mod grading;
 
-
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -516,6 +515,7 @@ struct CatalogQuery {
     experiment_type: Option<String>,
     difficulty: Option<String>,
     keyword: Option<String>,
+    asset_id: Option<i64>,
 }
 
 async fn list_catalog(
@@ -523,9 +523,13 @@ async fn list_catalog(
     user: AuthUser,
     Query(params): Query<CatalogQuery>,
 ) -> ApiResult<Json<Value>> {
-    let sql =
-        format!("{EXPERIMENT_SELECT} WHERE status = 'published' ORDER BY updated_at DESC, id DESC");
+    let sql = format!(
+        "{EXPERIMENT_SELECT} WHERE status = 'published' AND (? IS NULL OR asset_id = ?) \
+         ORDER BY updated_at DESC, id DESC"
+    );
     let rows = sqlx::query_as::<_, ExperimentRow>(&sql)
+        .bind(params.asset_id)
+        .bind(params.asset_id)
         .fetch_all(&state.db)
         .await?;
     let mut result: Vec<Value> = Vec::new();
@@ -743,14 +747,8 @@ async fn validate_config(
     }
     let normalized = normalize_config(asset_id, experiment_type, &difficulty, config_value)
         .map_err(ApiError::unprocessable)?;
-    let report = validate_config_for_asset(
-        &state.db,
-        &state.config,
-        &normalized,
-        asset_id,
-        true,
-    )
-    .await?;
+    let report =
+        validate_config_for_asset(&state.db, &state.config, &normalized, asset_id, true).await?;
     Ok(Json(report))
 }
 
@@ -799,14 +797,8 @@ async fn create_experiment(
     }
     let normalized = normalize_config(asset_id, experiment_type, &difficulty, config_value)
         .map_err(ApiError::unprocessable)?;
-    let report = validate_config_for_asset(
-        &state.db,
-        &state.config,
-        &normalized,
-        asset_id,
-        false,
-    )
-    .await?;
+    let report =
+        validate_config_for_asset(&state.db, &state.config, &normalized, asset_id, false).await?;
     let valid = report
         .get("valid")
         .and_then(|v| v.as_bool())
@@ -1030,14 +1022,9 @@ async fn preview_experiment(
     };
     let normalized = normalize_config(exp.asset_id, &exp.experiment_type, &difficulty, &old_config)
         .map_err(ApiError::unprocessable)?;
-    let report = validate_config_for_asset(
-        &state.db,
-        &state.config,
-        &normalized,
-        exp.asset_id,
-        true,
-    )
-    .await?;
+    let report =
+        validate_config_for_asset(&state.db, &state.config, &normalized, exp.asset_id, true)
+            .await?;
     let asset = load_asset_by_id(&state.db, exp.asset_id).await.ok();
     let manifest = asset
         .as_ref()
@@ -1073,14 +1060,9 @@ async fn publish_experiment(
     };
     let normalized = normalize_config(exp.asset_id, &exp.experiment_type, &difficulty, &old_config)
         .map_err(ApiError::unprocessable)?;
-    let report = validate_config_for_asset(
-        &state.db,
-        &state.config,
-        &normalized,
-        exp.asset_id,
-        true,
-    )
-    .await?;
+    let report =
+        validate_config_for_asset(&state.db, &state.config, &normalized, exp.asset_id, true)
+            .await?;
     let valid = report
         .get("valid")
         .and_then(|v| v.as_bool())

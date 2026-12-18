@@ -412,11 +412,15 @@ async function openPreview(row: ExperimentPayload): Promise<void> {
 
 function enterPreviewWorkspace(row: ExperimentPayload): void {
   previewVisible.value = false
-  router.push({ name: 'experiment-run', params: { id: row.id }, query: { preview: '1' } })
+  router.push({
+    name: 'tc-experiment-run',
+    params: { experimentId: String(row.id) },
+    query: { preview: '1', from: 'manage' },
+  })
 }
 
 function goCenter(): void {
-  router.push({ name: 'experiments' })
+  router.push({ name: 'tc-experiments' })
 }
 </script>
 
@@ -431,7 +435,7 @@ function goCenter(): void {
         </p>
       </div>
       <div class="head-actions">
-        <el-button @click="goCenter">返回实验大厅</el-button>
+        <el-button @click="goCenter">返回实验目录</el-button>
         <el-button type="primary" @click="openCreate">
           <el-icon><Plus /></el-icon> 新建实验
         </el-button>

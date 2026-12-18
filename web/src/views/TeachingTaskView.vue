@@ -455,7 +455,7 @@ function back(): void {
               />
             </el-select>
             <div v-if="!experiments.length" class="mm-muted" style="font-size: 12px; margin-top: 4px">
-              当前课程暂无已发布虚拟实验，请先到「虚拟实验中心 → 教师实验管理」创建并发布实验。
+              当前课程暂无已发布虚拟实验，请先到「三维教学中心 → 实验管理」创建并发布实验。
             </div>
           </el-form-item>
           <el-form-item v-if="form.task_type === 'assignment' || form.task_type === 'experiment'" label="关联知识点">

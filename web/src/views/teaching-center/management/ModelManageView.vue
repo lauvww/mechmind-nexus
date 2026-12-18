@@ -24,7 +24,7 @@ const store = useCourseStore()
 const router = useRouter()
 
 /**
- * 只有侧边栏全局入口（``/assets``），没有课程上下文：
+ * 三维教学中心 → 教师管理 → 模型管理（``/teaching-center/manage/models``），没有课程上下文：
  * - 列表用 ``listAssets()`` 不传 course_uuid，后端返回全部已发布资产（管理员另见草稿）；
  * - 新建资产需要课程（kp 归属课程），所以 openCreate 时按需加载课程列表。
  */
@@ -706,8 +706,8 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 12px;
-  /* 填满可视区：顶栏 56 + 页面上下 padding 20/40 + 卡片边框 */
-  height: calc(100vh - 120px);
+  /* 填满可视区：AppLayout 顶栏 52 + 三维教学中心导航 + 页面上下 padding */
+  height: calc(100vh - 178px);
   min-height: 420px;
 }
 

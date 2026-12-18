@@ -349,46 +349,45 @@ impl LlmClient {
             .await
             .map_err(|e| ApiError::service_unavailable(format!("读取 LLM 响应失败：{e}")))?;
         let trimmed = body.trim_start();
-        let (content, reasoning, usage) = if content_type.contains("text/event-stream")
-            || trimmed.starts_with("data:")
-        {
-            parse_sse_complete(&body)?
-        } else {
-            let payload: Value = serde_json::from_str(&body).map_err(|e| {
-                ApiError::service_unavailable(format!("LLM 响应不是合法 JSON：{e}"))
-            })?;
-            if let Some(error) = payload.get("error") {
-                return Err(ApiError::service_unavailable(format!(
-                    "LLM 返回错误：{}",
-                    error
-                )));
-            }
-            let choice = payload
-                .pointer("/choices/0/message")
-                .ok_or_else(|| ApiError::service_unavailable("LLM 响应缺少 choices[0].message"))?;
-            let content = choice
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let reasoning = choice
-                .get("reasoning_content")
-                .or_else(|| choice.get("reasoning"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let usage = LlmUsage {
-                prompt_tokens: payload
-                    .pointer("/usage/prompt_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0),
-                completion_tokens: payload
-                    .pointer("/usage/completion_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0),
+        let (content, reasoning, usage) =
+            if content_type.contains("text/event-stream") || trimmed.starts_with("data:") {
+                parse_sse_complete(&body)?
+            } else {
+                let payload: Value = serde_json::from_str(&body).map_err(|e| {
+                    ApiError::service_unavailable(format!("LLM 响应不是合法 JSON：{e}"))
+                })?;
+                if let Some(error) = payload.get("error") {
+                    return Err(ApiError::service_unavailable(format!(
+                        "LLM 返回错误：{}",
+                        error
+                    )));
+                }
+                let choice = payload.pointer("/choices/0/message").ok_or_else(|| {
+                    ApiError::service_unavailable("LLM 响应缺少 choices[0].message")
+                })?;
+                let content = choice
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let reasoning = choice
+                    .get("reasoning_content")
+                    .or_else(|| choice.get("reasoning"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let usage = LlmUsage {
+                    prompt_tokens: payload
+                        .pointer("/usage/prompt_tokens")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    completion_tokens: payload
+                        .pointer("/usage/completion_tokens")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                };
+                (content, reasoning, usage)
             };
-            (content, reasoning, usage)
-        };
         if content.trim().is_empty() {
             return Err(ApiError::service_unavailable("LLM 返回空内容"));
         }
@@ -426,9 +425,7 @@ impl LlmClient {
             }
         }
         if providers.is_empty() {
-            return Err(ApiError::service_unavailable(
-                config_errors.join("；"),
-            ));
+            return Err(ApiError::service_unavailable(config_errors.join("；")));
         }
         let (tx, rx) = mpsc::channel::<ApiResult<LlmStreamEvent>>(64);
         tokio::spawn(async move {

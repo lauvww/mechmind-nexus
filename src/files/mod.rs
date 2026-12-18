@@ -92,7 +92,9 @@ async fn upload_media(
         return Err(ApiError::unprocessable("文件不能为空"));
     }
     if !storage::allowed_media_name(&filename, &mime) {
-        return Err(ApiError::unprocessable("不支持的文件类型（三维模型请通过 /api/assets3d/models 上传）"));
+        return Err(ApiError::unprocessable(
+            "不支持的文件类型（三维模型请通过 /api/assets3d/models 上传）",
+        ));
     }
     let uuid = Uuid::new_v4().to_string();
     let ext = std::path::Path::new(&filename)

@@ -836,8 +836,11 @@ async fn create_task(
         }
         _ => unreachable!(),
     }
-    let total_points =
-        resolve_total_points(payload.total_points, &validated_questions, DEFAULT_TOTAL_POINTS)?;
+    let total_points = resolve_total_points(
+        payload.total_points,
+        &validated_questions,
+        DEFAULT_TOTAL_POINTS,
+    )?;
 
     let now = now_iso();
     let mut tx = state.db.begin().await?;
@@ -950,7 +953,9 @@ async fn update_task(
         Some(value) => normalize_rubric(Some(value))?,
         None => task.rubric_json.clone(),
     };
-    let allow_resubmission = payload.allow_resubmission.unwrap_or(task.allow_resubmission);
+    let allow_resubmission = payload
+        .allow_resubmission
+        .unwrap_or(task.allow_resubmission);
 
     let mut chapter_kp_id = task.chapter_kp_id;
     let kp_update = payload.chapter_kp_id.or(payload.knowledge_point_id);
@@ -1999,7 +2004,9 @@ async fn start_my_task(
         .iter()
         .filter(|(_, status, _)| status != "in_progress")
         .count() as i64;
-    let has_in_progress = existing.iter().any(|(_, status, _)| status == "in_progress");
+    let has_in_progress = existing
+        .iter()
+        .any(|(_, status, _)| status == "in_progress");
     let resubmission_blocked =
         task.task_type == "assignment" && !task.allow_resubmission && finished_attempts >= 1;
     if resubmission_blocked

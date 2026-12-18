@@ -31,9 +31,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// GLB 属于三维资产，只存放于 assets3d/models，通过 `/api/assets3d/models` 上传。
 pub fn allowed_media_name(filename: &str, mime: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
-    let ext_ok = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".txt", ".md", ".json"]
-        .iter()
-        .any(|ext| lower.ends_with(ext));
+    let ext_ok = [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".txt", ".md", ".json",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
     let mime_ok = mime.starts_with("image/")
         || mime.starts_with("text/")
         || mime == "application/json"

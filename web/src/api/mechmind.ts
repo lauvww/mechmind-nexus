@@ -3,6 +3,7 @@ import { http, postSse, type SseEvent } from './http'
 import type {
   AgentRun,
   Asset3D,
+  Asset3DSummary,
   AssetCategory,
   IndexStatus,
   KnowledgeChunk,
@@ -361,6 +362,21 @@ export async function listAttempts(courseUuid?: string): Promise<Array<Record<st
 export async function listAssetCategories(): Promise<AssetCategory[]> {
   const { data } = await http.get<{ categories: AssetCategory[] }>('/assets3d/categories')
   return data.categories
+}
+
+export async function listAssetSummaries(includeDrafts = false): Promise<Asset3DSummary[]> {
+  const { data } = await http.get<{ assets: Asset3DSummary[] }>('/assets3d', {
+    params: {
+      ...(includeDrafts ? { include_drafts: true } : {}),
+      summary: true,
+    },
+  })
+  return data.assets
+}
+
+export async function getAsset(assetId: number): Promise<Asset3D> {
+  const { data } = await http.get<Asset3D>(`/assets3d/${assetId}`)
+  return data
 }
 
 export async function listAssets(courseUuid?: string, includeDrafts = false): Promise<Asset3D[]> {

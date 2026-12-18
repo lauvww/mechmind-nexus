@@ -67,27 +67,53 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '练习测评' },
       },
       {
-        // 虚拟实验中心：实验大厅、我的实验、实验工作区与教师实验管理。
-        path: 'experiments',
-        name: 'experiments',
-        component: () => import('@/views/ExperimentCenterView.vue'),
-        meta: { title: '虚拟实验中心' },
+        // 三维教学中心：模型探索、虚拟实验、我的实验与教师管理统一入口。
+        path: 'teaching-center',
+        component: () => import('@/views/teaching-center/TeachingCenterLayout.vue'),
+        children: [
+          { path: '', redirect: '/teaching-center/models' },
+          {
+            path: 'models',
+            name: 'tc-models',
+            component: () => import('@/views/teaching-center/ModelExploreView.vue'),
+            meta: { title: '模型探索' },
+          },
+          {
+            path: 'models/:assetId(\\d+)',
+            name: 'tc-model-detail',
+            component: () => import('@/views/teaching-center/ModelExploreView.vue'),
+            meta: { title: '模型探索' },
+          },
+          {
+            path: 'experiments',
+            name: 'tc-experiments',
+            component: () => import('@/views/teaching-center/ExperimentCatalogView.vue'),
+            meta: { title: '虚拟实验' },
+          },
+          {
+            path: 'history',
+            name: 'tc-history',
+            component: () => import('@/views/teaching-center/ExperimentHistoryView.vue'),
+            meta: { title: '我的实验' },
+          },
+          {
+            path: 'manage/models',
+            name: 'tc-manage-models',
+            component: () => import('@/views/teaching-center/management/ModelManageView.vue'),
+            meta: { title: '模型资源管理', teacher: true },
+          },
+          {
+            path: 'manage/experiments',
+            name: 'tc-manage-experiments',
+            component: () => import('@/views/teaching-center/management/ExperimentManageView.vue'),
+            meta: { title: '实验配置管理', teacher: true },
+          },
+        ],
       },
       {
-        path: 'experiments/history',
-        name: 'experiment-history',
-        component: () => import('@/views/ExperimentHistoryView.vue'),
-        meta: { title: '我的实验' },
-      },
-      {
-        path: 'experiments/manage',
-        name: 'experiment-manage',
-        component: () => import('@/views/ExperimentManageView.vue'),
-        meta: { title: '实验管理', teacher: true },
-      },
-      {
-        path: 'experiments/:id(\\d+)/run',
-        name: 'experiment-run',
+        // 实验运行工作区保持独立布局，URL 仍归属三维教学中心。
+        path: 'teaching-center/experiments/:experimentId(\\d+)/run',
+        name: 'tc-experiment-run',
         component: () => import('@/views/ExperimentWorkspaceView.vue'),
         meta: { title: '虚拟实验工作区' },
       },
@@ -147,12 +173,6 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '错题详情' },
       },
       {
-        path: 'assets',
-        name: 'assets3d-all',
-        component: () => import('@/views/Assets3DView.vue'),
-        meta: { title: '三维模型' },
-      },
-      {
         // 学习助手是全局页：检索整个语料库，不绑定课程。
         path: 'assistant',
         name: 'assistant',
@@ -173,20 +193,25 @@ const routes: RouteRecordRaw[] = [
       },
     ],
   },
-  { path: '/:pathMatch(.*)*', redirect: '/courses' },
+  {
+    path: '/:pathMatch(.*)*',
+    name: 'not-found',
+    component: () => import('@/views/NotFoundView.vue'),
+    meta: { title: '页面不存在' },
+  },
 ]
 
 const router = createRouter({
   history: createWebHashHistory(),
   routes,
+  scrollBehavior(to, from, savedPosition) {
+    if (savedPosition) return savedPosition
+    if (to.path === from.path) return false
+    return { top: 0 }
+  },
 })
 
 router.beforeEach((to) => {
-  // 整页加载没有来源页时，入口固定课程页；应用内从侧边栏进入三维模型
-  // 时 history.state.back 已有来源，不受影响。
-  if (to.name === 'assets3d-all' && !window.history.state?.back) {
-    return { name: 'courses' }
-  }
   const auth = useAuthStore()
   if (to.meta.public) {
     return true

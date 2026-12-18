@@ -22,7 +22,6 @@ import MarkdownView from '@/components/MarkdownView.vue'
 import AssistantChat from '@/components/AssistantChat.vue'
 import * as teachingApi from '@/api/teachingResources'
 import KnowledgeAssetSection from '@/components/teaching-resources/KnowledgeAssetSection.vue'
-import TeachingObservationDialog from '@/components/teaching-resources/TeachingObservationDialog.vue'
 import { splitContentSegments } from '@/utils/contentSplit'
 import { chapterStateLabel, chapterStateTone, masteryPercent } from '@/utils/learning'
 import { assistantPanelOpen } from '@/utils/assistantPanel'
@@ -61,14 +60,10 @@ onBeforeUnmount(() => autoObserver?.disconnect())
 
 const teachingResources = ref<TeachingResourceItem[]>([])
 const teachingExperiments = ref<TeachingExperimentItem[]>([])
-const activeResource = ref<TeachingResourceItem | null>(null)
-const observationOpen = ref(false)
 
 async function load(): Promise<void> {
   loading.value = true
   loadError.value = ''
-  activeResource.value = null
-  observationOpen.value = false
   try {
     // 章节正文、教学资源与进度记录无依赖：并行加载，失败项不废掉正文。
     const [chapter, progress, courseOverview, resources] = await Promise.all([
@@ -237,10 +232,18 @@ function displayContent(content: string, title: string): string {
   return lines.join('\n')
 }
 
-/** 点击教学资源卡片：在弹窗中进入现有三维查看器的教学观察模式。 */
+/** 点击教学资源卡片：进入三维教学中心并自动选中对应模型，保留原章节返回上下文。 */
 function openTeachingResource(item: TeachingResourceItem): void {
-  activeResource.value = item
-  observationOpen.value = true
+  const assetId = item.asset_id ?? item.asset.id
+  router.push({
+    name: 'tc-model-detail',
+    params: { assetId: String(assetId) },
+    query: {
+      from: 'chapter',
+      courseUuid: courseUuid.value,
+      kpId: String(knowledgePointId.value),
+    },
+  })
 }
 
 async function complete(): Promise<void> {
@@ -467,12 +470,9 @@ const RESOURCE_TONE: Record<string, string> = {
       <KnowledgeAssetSection
         :resources="teachingResources"
         :experiments="teachingExperiments"
+        :course-uuid="courseUuid"
+        :knowledge-point-id="knowledgePointId"
         @open="openTeachingResource"
-      />
-
-      <TeachingObservationDialog
-        v-model="observationOpen"
-        :resource="activeResource"
       />
 
       <!-- 章节练习 -->

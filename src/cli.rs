@@ -55,8 +55,18 @@ pub async fn run() -> ApiResult<()> {
             Ok(())
         }
         "user-create" => {
-            let email = args.get(1).map(|s| s.as_str()).unwrap_or("").trim().to_lowercase();
-            let username = args.get(2).map(|s| s.as_str()).unwrap_or("").trim().to_string();
+            let email = args
+                .get(1)
+                .map(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let username = args
+                .get(2)
+                .map(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let password = args.get(3).map(|s| s.as_str()).unwrap_or("");
             let role = args.get(4).map(|s| s.as_str()).unwrap_or("teacher");
             if email.is_empty() || username.is_empty() || password.is_empty() {
@@ -65,7 +75,9 @@ pub async fn run() -> ApiResult<()> {
                 ));
             }
             if !matches!(role, "teacher" | "student" | "admin") {
-                return Err(crate::error::ApiError::bad_request("role must be teacher/student/admin"));
+                return Err(crate::error::ApiError::bad_request(
+                    "role must be teacher/student/admin",
+                ));
             }
             let pool = db::connect_and_init(&config).await?;
             let hash = crate::auth::users::hash_password(password)?;
@@ -99,7 +111,10 @@ pub async fn run() -> ApiResult<()> {
                 .bind(&now)
                 .execute(&pool)
                 .await?;
-                println!("user created: id={} username={username} role={role}", res.last_insert_rowid());
+                println!(
+                    "user created: id={} username={username} role={role}",
+                    res.last_insert_rowid()
+                );
             }
             Ok(())
         }

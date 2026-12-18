@@ -28,7 +28,7 @@ async function submit(): Promise<void> {
     return
   }
   ElMessage.success(mode.value === 'login' ? '登录成功' : '注册成功')
-  // 登录后固定进入课程页，不回到登录前的三维模型等全局页。
+  // 登录后固定进入课程页，不回到登录前的三维教学中心等全局页。
   router.push({ name: 'courses' })
 }
 

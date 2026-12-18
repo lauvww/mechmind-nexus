@@ -379,7 +379,9 @@ async fn review_resource(
             .map(|s| s.to_string())
             .collect();
         if allowed.is_empty() {
-            return Err(ApiError::conflict("该资源引用列表缺少证据编号，不能通过审核"));
+            return Err(ApiError::conflict(
+                "该资源引用列表缺少证据编号，不能通过审核",
+            ));
         }
         // Citation markers in the stored text must belong to the stored citation list.
         let content: Value = serde_json::from_str(&row.content_json).unwrap_or_else(|_| json!({}));

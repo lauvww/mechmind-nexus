@@ -286,6 +286,12 @@ export interface Hotspot {
   position?: number[]
 }
 
+/** 模型列表摘要（不包含完整 manifest 与 hotspots，详情接口按需加载）。 */
+export type Asset3DSummary = Omit<Asset3D, 'manifest' | 'hotspots' | 'teaching_warnings'> & {
+  manifest?: Record<string, unknown>
+  hotspots?: Hotspot[]
+}
+
 export interface Asset3D {
   id: number
   course_uuid: string | null
@@ -295,6 +301,7 @@ export interface Asset3D {
   /** 服务端算好的权限：当前用户能否改/删这个模型 */
   can_edit: boolean
   name: string
+  description?: string
   glb_path: string
   manifest: Record<string, unknown>
   hotspots: Hotspot[]
@@ -504,6 +511,7 @@ export interface AssetTeachingLink {
   display_order: number
   learning_note: string
   focus_nodes: string[]
+  node_notes?: Record<string, string>
   can_manage: boolean
 }
 

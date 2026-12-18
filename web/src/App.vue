@@ -1,13 +1,21 @@
 <script setup lang="ts">
-import { RouterView } from 'vue-router'
+import { computed } from 'vue'
+import { RouterView, useRoute } from 'vue-router'
+
+const route = useRoute()
+
+/**
+ * 普通页面仍按 fullPath 重建，避免复用组件时保留上一门课程的旧状态。
+ * 三维教学中心内部切换模型/实验目录/历史时复用外层布局，不重建应用壳；
+ * 模型探索监听 assetId 变化按需加载，实验工作区则按完整路径独立重建。
+ */
+const viewKey = computed(() => {
+  if (route.name === 'tc-experiment-run') return route.fullPath
+  if (route.path.startsWith('/teaching-center')) return 'teaching-center'
+  return route.fullPath
+})
 </script>
 
 <template>
-  <!--
-    :key 让路由参数变化时强制重建页面组件。
-    没有它时，从 /courses/A/resources 切到 /courses/B/resources 会复用组件实例，
-    onMounted 不再执行，页面会留着上一门课程的数据——更危险的是
-    CourseDetail 的"发布/转草稿"会用旧课程的状态去改新课程。
-  -->
-  <RouterView :key="$route.fullPath" />
+  <RouterView :key="viewKey" />
 </template>

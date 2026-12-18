@@ -14,9 +14,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::teaching::effective_final_score;
 use crate::teaching::offerings::{get_offering_or_404, require_offering_teacher};
 use crate::teaching::submissions::SubmissionRow;
-use crate::teaching::tasks::{
-    parse_options, task_question_rows, task_stats, TaskRow, TaskStats,
-};
+use crate::teaching::tasks::{parse_options, task_question_rows, task_stats, TaskRow, TaskStats};
 
 pub fn router() -> Router<AppState> {
     Router::new()

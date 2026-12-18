@@ -151,8 +151,7 @@ pub async fn seed_builtin_experiments(
                     continue;
                 }
             };
-        let report =
-            validate_config_for_asset(pool, config, &normalized, asset_id, true).await?;
+        let report = validate_config_for_asset(pool, config, &normalized, asset_id, true).await?;
         let valid = report
             .get("valid")
             .and_then(|v| v.as_bool())

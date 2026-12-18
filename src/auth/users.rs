@@ -72,7 +72,11 @@ pub async fn ensure_seed_admin(
         return Ok(None);
     }
     let username = username.trim();
-    let username = if username.is_empty() { "管理员" } else { username };
+    let username = if username.is_empty() {
+        "管理员"
+    } else {
+        username
+    };
     let hash = hash_password(password)?;
     let now = crate::db::now_iso();
     let res = sqlx::query(

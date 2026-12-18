@@ -25,7 +25,7 @@ import { ExperimentRuntime, type RuntimeLive, type RuntimeState } from '@/experi
 
 const route = useRoute()
 const router = useRouter()
-const experimentId = computed(() => Number(route.params.id))
+const experimentId = computed(() => Number(route.params.experimentId))
 const taskId = computed(() => {
   const raw = route.query.taskId
   const value = Array.isArray(raw) ? raw[0] : raw
@@ -468,12 +468,59 @@ async function submitExperiment(): Promise<void> {
   }
 }
 
+const backLabel = computed(() => {
+  const from = String(route.query.from ?? '')
+  if (from === 'model') return '返回模型'
+  if (from === 'chapter') return '返回章节'
+  if (from === 'task') return '返回我的任务'
+  if (from === 'history') return '返回我的实验'
+  if (from === 'manage') return '返回实验管理'
+  return '返回实验目录'
+})
+
 function backToCenter(): void {
-  router.push({ name: 'experiments' })
+  const from = String(route.query.from ?? '')
+  const assetId = String(route.query.assetId ?? '')
+  if (from === 'model' && assetId) {
+    const query: Record<string, string> = {}
+    if (route.query.courseUuid) query.courseUuid = String(route.query.courseUuid)
+    if (route.query.kpId) query.kpId = String(route.query.kpId)
+    if (route.query.modelQ) query.q = String(route.query.modelQ)
+    if (route.query.modelCategory) query.category = String(route.query.modelCategory)
+    void router.push({ name: 'tc-model-detail', params: { assetId }, query })
+    return
+  }
+  if (from === 'chapter' && route.query.courseUuid && route.query.kpId) {
+    void router.push({
+      name: 'chapter-learn',
+      params: {
+        courseUuid: String(route.query.courseUuid),
+        knowledgePointId: String(route.query.kpId),
+      },
+    })
+    return
+  }
+  if (from === 'task') {
+    void router.push({ name: 'my-tasks' })
+    return
+  }
+  if (from === 'history') {
+    void router.push({ name: 'tc-history' })
+    return
+  }
+  if (from === 'manage') {
+    void router.push({ name: 'tc-manage-experiments' })
+    return
+  }
+  if (from === 'catalog' && window.history.state?.back) {
+    router.back()
+    return
+  }
+  void router.push({ name: 'tc-experiments' })
 }
 
 function goHistory(): void {
-  router.push({ name: 'experiment-history' })
+  router.push({ name: 'tc-history' })
 }
 
 function formatNumber(value: number | null | undefined, digits = 2): string {
@@ -497,7 +544,7 @@ function answerPlaceholder(q: ExperimentQuestion): string {
     <div v-if="loadError" class="exp-error">
       <el-result icon="error" title="实验加载失败" :sub-title="loadError">
         <template #extra>
-          <el-button type="primary" @click="backToCenter">返回实验大厅</el-button>
+          <el-button type="primary" @click="backToCenter">{{ backLabel }}</el-button>
         </template>
       </el-result>
     </div>
@@ -507,7 +554,7 @@ function answerPlaceholder(q: ExperimentQuestion): string {
       <header class="exp-header">
         <div class="exp-header-left">
           <el-button text size="small" @click="backToCenter">
-            <el-icon><ArrowLeft /></el-icon> 实验大厅
+            <el-icon><ArrowLeft /></el-icon> {{ backLabel }}
           </el-button>
           <span class="exp-title">{{ meta.title }}</span>
           <el-tag size="small" effect="dark" :type="meta.experiment_type === 'transmission' ? 'warning' : 'primary'">

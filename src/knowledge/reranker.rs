@@ -222,9 +222,8 @@ fn score_in_state(
         // ONNX Runtime can terminate an in-flight run from another thread via RunOptions;
         // a watcher thread triggers it on deadline or caller cancellation so timed-out
         // requests stop occupying the model worker instead of running to completion.
-        let run_options = Arc::new(
-            RunOptions::new().map_err(|e| format!("创建精排运行选项失败：{e}"))?,
-        );
+        let run_options =
+            Arc::new(RunOptions::new().map_err(|e| format!("创建精排运行选项失败：{e}"))?);
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let (watcher_options, watcher_done, watcher_cancel) = (
             Arc::clone(&run_options),

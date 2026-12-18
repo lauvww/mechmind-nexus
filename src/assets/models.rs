@@ -18,7 +18,9 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/assets3d/models",
-            get(list_models).post(post(upload_model).layer(DefaultBodyLimit::max(MAX_GLB_BYTES + 16 * 1024 * 1024))),
+            get(list_models).post(
+                post(upload_model).layer(DefaultBodyLimit::max(MAX_GLB_BYTES + 16 * 1024 * 1024)),
+            ),
         )
         .route("/assets3d/models/{*path}", get(download_model))
 }
@@ -95,10 +97,7 @@ async fn collect_glbs(base: &FsPath) -> Vec<String> {
     items
 }
 
-async fn list_models(
-    State(state): State<AppState>,
-    user: AuthUser,
-) -> ApiResult<Json<Value>> {
+async fn list_models(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
     // Only expose model files that belong to assets the user may see.
     let assets = crate::assets::all_assets(&state.db).await?;
     let mut items: Vec<String> = Vec::new();
@@ -188,7 +187,14 @@ async fn upload_model(
     let relative = normalize_relative(&requested)?;
     let base = state.config.uploaded_glb_dir();
     let mut target = base.join(&relative);
-    if target.exists() || state.config.assets_dir.join("models").join(&relative).exists() {
+    if target.exists()
+        || state
+            .config
+            .assets_dir
+            .join("models")
+            .join(&relative)
+            .exists()
+    {
         let stem = target
             .file_stem()
             .and_then(|s| s.to_str())
@@ -229,12 +235,10 @@ async fn download_model(
     let relative = normalize_relative(&path)?;
     // Raw GLB files follow the same visibility rules as asset details: the file
     // must be referenced by at least one asset visible to the caller.
-    let referencing: Vec<(i64,)> = sqlx::query_as(
-        "SELECT id FROM assets WHERE glb_path = ?",
-    )
-    .bind(&relative)
-    .fetch_all(&state.db)
-    .await?;
+    let referencing: Vec<(i64,)> = sqlx::query_as("SELECT id FROM assets WHERE glb_path = ?")
+        .bind(&relative)
+        .fetch_all(&state.db)
+        .await?;
     let mut allowed = false;
     for (asset_id,) in referencing {
         if let Ok(asset) = crate::assets::load_asset_by_id(&state.db, asset_id).await {
@@ -254,10 +258,10 @@ async fn download_model(
         .await
         .map_err(|_| ApiError::not_found("模型文件不存在"))?;
     let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "model/gltf-binary".parse().unwrap());
     headers.insert(
-        header::CONTENT_TYPE,
-        "model/gltf-binary".parse().unwrap(),
+        header::CACHE_CONTROL,
+        "private, max-age=300".parse().unwrap(),
     );
-    headers.insert(header::CACHE_CONTROL, "private, max-age=300".parse().unwrap());
     Ok((headers, data).into_response())
 }

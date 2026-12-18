@@ -373,7 +373,9 @@ pub fn validate_geometry_manifest(manifest: &Value) -> Vec<String> {
             errors.push(format!("{where_label} 必须是对象"));
             continue;
         };
-        let allowed = ["key", "label", "unit", "default", "min", "max", "step", "link"];
+        let allowed = [
+            "key", "label", "unit", "default", "min", "max", "step", "link",
+        ];
         for key in obj.keys() {
             if !allowed.contains(&key.as_str()) {
                 errors.push(format!("{where_label} 包含不允许的字段：{key}"));
@@ -408,11 +410,16 @@ pub fn validate_geometry_manifest(manifest: &Value) -> Vec<String> {
         let (Some(minimum), Some(maximum), Some(default), Some(step)) =
             (minimum, maximum, default, step)
         else {
-            errors.push(format!("{where_label} 的 min/max/default/step 必须为有限数字"));
+            errors.push(format!(
+                "{where_label} 的 min/max/default/step 必须为有限数字"
+            ));
             continue;
         };
-        if !(minimum.is_finite() && maximum.is_finite() && default.is_finite() && step.is_finite()) {
-            errors.push(format!("{where_label} 的 min/max/default/step 必须为有限数字"));
+        if !(minimum.is_finite() && maximum.is_finite() && default.is_finite() && step.is_finite())
+        {
+            errors.push(format!(
+                "{where_label} 的 min/max/default/step 必须为有限数字"
+            ));
         } else if minimum >= maximum || step <= 0.0 || default < minimum || default > maximum {
             errors.push(format!("{where_label} 的范围无效"));
         }
@@ -464,7 +471,9 @@ pub fn validate_geometry_manifest(manifest: &Value) -> Vec<String> {
                     continue;
                 };
                 if !keys.contains(key) {
-                    errors.push(format!("{where_label}.parameter 引用了未声明的几何参数「{key}」"));
+                    errors.push(format!(
+                        "{where_label}.parameter 引用了未声明的几何参数「{key}」"
+                    ));
                 }
             }
             let source_pivot = vec3_of(obj.get("source_pivot"));
@@ -474,7 +483,9 @@ pub fn validate_geometry_manifest(manifest: &Value) -> Vec<String> {
             let (Some(source_pivot), Some(source_tip), Some(target_pivot), Some(target_tip)) =
                 (source_pivot, source_tip, target_pivot, target_tip)
             else {
-                errors.push(format!("{where_label} 的 source_*/target_* 必须是三个有限数字"));
+                errors.push(format!(
+                    "{where_label} 的 source_*/target_* 必须是三个有限数字"
+                ));
                 continue;
             };
             pivots[index] = source_pivot;
@@ -531,10 +542,15 @@ pub fn validate_geometry_manifest(manifest: &Value) -> Vec<String> {
                 let d_min = (frame - l0).abs();
                 let d_max = frame + l0;
                 if d_max > l1 + l2 + 1e-6 {
-                    errors.push("geometry 当前杆长无法整周装配（曲柄端最大距离超过连杆+连架杆之和）".to_string());
+                    errors.push(
+                        "geometry 当前杆长无法整周装配（曲柄端最大距离超过连杆+连架杆之和）"
+                            .to_string(),
+                    );
                 }
                 if d_min < (l1 - l2).abs() - 1e-6 {
-                    errors.push("geometry 当前杆长无法整周装配（曲柄端最小距离小于两杆长度差）".to_string());
+                    errors.push(
+                        "geometry 当前杆长无法整周装配（曲柄端最小距离小于两杆长度差）".to_string(),
+                    );
                 }
             }
         }
@@ -543,7 +559,9 @@ pub fn validate_geometry_manifest(manifest: &Value) -> Vec<String> {
     if matches!(adapter, "crank_slider" | "parallelogram")
         && !matches!(manifest.get("primitive"), Some(Value::Object(_)))
     {
-        errors.push(format!("geometry.adapter={adapter} 需要参数化 primitive 资产"));
+        errors.push(format!(
+            "geometry.adapter={adapter} 需要参数化 primitive 资产"
+        ));
     }
 
     errors
