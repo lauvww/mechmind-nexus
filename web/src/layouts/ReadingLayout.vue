@@ -35,12 +35,12 @@ onMounted(() => {
 })
 onBeforeUnmount(() => observer?.disconnect())
 
-const narrow = computed(() => width.value < 1024)
+const narrow = computed(() => width.value < 960)
 const wide = computed(() => width.value >= 1280)
-const showInlineToc = computed(() => props.tocOpen && wide.value && !narrow.value)
+// 960px 以上允许目录与正文并排；960-1279 打开助教时自动收起目录，避免正文被挤成窄条。
+const showInlineToc = computed(() => props.tocOpen && !narrow.value)
 const showInlineAssistant = computed(() => props.assistantOpen && !narrow.value)
 
-// 1024-1279：打开助教时自动收起目录，保持正文+助教双列
 watch(
   () => props.assistantOpen,
   (open) => {
@@ -56,24 +56,38 @@ watch(
     if (open && !wide.value && !narrow.value && props.assistantOpen) {
       emit('update:assistant-open', false)
     }
-    if (open && narrow.value) {
-      assistantDrawer.value = false
-      tocDrawer.value = true
+    if (narrow.value) {
+      tocDrawer.value = open
+      if (open) assistantDrawer.value = false
+    } else {
+      tocDrawer.value = false
     }
-    if (!open) tocDrawer.value = false
   },
+  { immediate: true },
 )
 
 watch(
   () => props.assistantOpen,
   (open) => {
-    if (open && narrow.value) {
-      tocDrawer.value = false
-      assistantDrawer.value = true
+    if (narrow.value) {
+      assistantDrawer.value = open
+      if (open) tocDrawer.value = false
+    } else {
+      assistantDrawer.value = false
     }
-    if (!open) assistantDrawer.value = false
   },
+  { immediate: true },
 )
+
+watch(narrow, (isNarrow) => {
+  if (isNarrow) {
+    tocDrawer.value = props.tocOpen
+    assistantDrawer.value = props.assistantOpen
+  } else {
+    tocDrawer.value = false
+    assistantDrawer.value = false
+  }
+})
 
 function closeTocDrawer(): void {
   tocDrawer.value = false

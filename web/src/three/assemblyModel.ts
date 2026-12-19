@@ -21,6 +21,8 @@ export interface MotionSpec {
   type: 'rotate' | 'translate' | 'path' | 'fixed'
   node: string
   axis?: AxisSpec
+  /** 旋转中心（节点本地坐标）；缺省绕节点原点。用于铰点/轴孔不落在原点的 CAD 零件。 */
+  origin?: Vec3
   rpm?: number
   /** 公转载体节点名：行星轮随行星架公转 */
   parent?: string
@@ -190,6 +192,7 @@ function normalizeMotions(value: unknown): MotionSpec[] {
             : 'rotate'
     const motion: MotionSpec = { type, node }
     if (typeof record.axis === 'string' || isVec3(record.axis)) motion.axis = record.axis as AxisSpec
+    if (isVec3(record.origin)) motion.origin = record.origin
     if (typeof record.rpm === 'number' && Number.isFinite(record.rpm)) motion.rpm = record.rpm
     if (typeof record.scale === 'number' && Number.isFinite(record.scale)) motion.scale = record.scale
     if (Array.isArray(record.profile)) {

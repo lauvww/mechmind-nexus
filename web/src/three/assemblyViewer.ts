@@ -17,6 +17,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import {
   axisVector,
+  isVec3,
   type AssemblyManifest,
   type MotionSpec,
   type Vec3,
@@ -107,6 +108,10 @@ interface MotionState {
   homeQuaternion: THREE.Quaternion
   /** 父空间下的旋转轴 */
   axis: THREE.Vector3
+  /** 节点本地坐标下的旋转中心；null 表示绕节点原点 */
+  pivotLocal: THREE.Vector3 | null
+  /** 为了让 pivotLocal 保持不动而叠加到父空间 position 上的补偿 */
+  pivotOffset: THREE.Vector3
   rpm: number
   /** 公转补偿：载体当前世界矩阵相对装配姿态的增量，作用在节点装配世界位置上 */
   orbit: {
@@ -1704,6 +1709,7 @@ export class AssemblyViewer {
       }
       const axis = new THREE.Vector3(...axisVector(spec.axis ?? 'z', [0, 0, 1]))
       const rpm = (spec.rpm ?? 0) * (spec.scale ?? 1)
+      const pivotLocal = isVec3(spec.origin) ? new THREE.Vector3(...spec.origin) : null
 
       let orbit: MotionState['orbit'] = null
       const orbitSpec = spec.orbit
@@ -1743,6 +1749,8 @@ export class AssemblyViewer {
         node,
         homeQuaternion: node.quaternion.clone(),
         axis,
+        pivotLocal,
+        pivotOffset: new THREE.Vector3(),
         rpm,
         orbit,
         homeWorld: visualCenter.clone(),
@@ -2634,6 +2642,15 @@ export class AssemblyViewer {
       const quaternion = new THREE.Quaternion().setFromAxisAngle(state.axis, angle)
       // 父空间轴：premultiply，零件绕"装配上的轴"转，而不是绕自身局部轴
       state.node.quaternion.copy(quaternion).multiply(state.homeQuaternion)
+      if (state.pivotLocal) {
+        // 绕装配位姿下的铰点/轴孔旋转：把同一本地点在转前/转后的父空间位置差
+        // 补偿到 node.position，避免 CAD 节点原点不在轴上时零件整体漂移。
+        const before = state.pivotLocal.clone().applyQuaternion(state.homeQuaternion)
+        const after = state.pivotLocal.clone().applyQuaternion(state.node.quaternion)
+        state.pivotOffset.copy(before.sub(after))
+      } else {
+        state.pivotOffset.set(0, 0, 0)
+      }
     }
     if (this.motions.some((state) => state.orbit && state.node.parent)) {
       this.root.updateMatrixWorld(true)
@@ -2671,7 +2688,7 @@ export class AssemblyViewer {
     const orbitByNode = new Map<THREE.Object3D, THREE.Vector3>()
     for (const state of this.motions) {
       const current = orbitByNode.get(state.node) ?? new THREE.Vector3()
-      current.add(state.orbitOffset).add(state.translateOffset)
+      current.add(state.orbitOffset).add(state.translateOffset).add(state.pivotOffset)
       orbitByNode.set(state.node, current)
     }
     for (const unit of this.unitList) {

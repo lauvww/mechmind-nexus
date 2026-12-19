@@ -30,8 +30,23 @@
   "motions": [
     {
       "type": "rotate",
+      "node": "轴",
+      "axis": "z",
+      "origin": [0.239, -0.1475, 0],
+      "rpm": 20
+    },
+    {
+      "type": "rotate",
+      "node": "键",
+      "axis": "z",
+      "origin": [0.239, -0.1475, 0],
+      "rpm": 20
+    },
+    {
+      "type": "rotate",
       "node": "凸轮",
       "axis": "z",
+      "origin": [0, 0.0625, 0],
       "rpm": 20
     },
     {
